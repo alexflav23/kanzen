@@ -80,6 +80,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
     * state.
     */
   val ReadOnlyPostEndpoints: Set[String] = Set(
+    "POST /api/bank/accounts/{id}/csv/preview",
     "POST /api/fx/convert",
     "POST /api/fx/rollup",
     "POST /api/products/forecast",
@@ -152,9 +153,16 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/vendors/{id}/properties",
     "POST /api/brands",
     // Bank, Receipts, Reconciliation, Ledger, Expenses, Finance, Fx
+    "POST /api/bank/accounts/{id}/connect",
+    "POST /api/bank/accounts/{id}/disconnect",
     "POST /api/bank/accounts/{id}/import",
+    "POST /api/bank/accounts/{id}/csv/commit",
     "POST /api/bank/accounts/{id}/sync",
     "POST /api/receipts",
+    "POST /api/receipts/upload",
+    "PATCH /api/receipts/{id}",
+    "POST /api/receipts/{id}/reparse",
+    "POST /api/receipts/{id}/post-expense",
     "POST /api/receipts/{id}/lines/{lineId}/confirm",
     "POST /api/reconciliation/match",
     "POST /api/ledger/accounts",
@@ -171,6 +179,8 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/payments/{id}/mark-paid",
     "POST /api/payment-methods",
     "POST /api/fx/refresh-rates",
+    "POST /api/fx/refresh",
+    "POST /api/fx/overrides",
     // Tasks, Lists, Maintenance, Products
     "POST /api/task-projects",
     "POST /api/tasks",
@@ -234,6 +244,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/wealth/transactions",
     "POST /api/investments/securities",
     "POST /api/investments/securities/{id}/price",
+    "POST /api/investments/securities/{id}/price-override",
     "POST /api/investments/lots",
     "POST /api/investments/sell",
     "POST /api/investments/refresh-quotes",

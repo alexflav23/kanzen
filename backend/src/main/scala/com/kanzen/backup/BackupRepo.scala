@@ -109,6 +109,7 @@ object BackupRepo {
     "entity_comments",
     "entity_links",
     "financial_accounts",
+    "bank_connections",
     "bank_transactions",
     "payment_methods",
     "bills",
@@ -118,6 +119,8 @@ object BackupRepo {
     "approvals",
     "receipts",
     "receipt_line_items",
+    "receipt_parse_runs",
+    "merchant_category_hints",
     "reconciliation_matches",
     "match_members",
     "ledger_accounts",
@@ -125,6 +128,8 @@ object BackupRepo {
     "ledger_postings",
     "wealth_entities",
     "securities",
+    "tenant_fx_overrides",
+    "tenant_security_price_overrides",
     "investment_lots",
     "gl_accounts",
     "gl_transactions",
@@ -144,7 +149,8 @@ object BackupRepo {
     "list_items" -> List("substitute_for"),
     "teams" -> List("parent_team_id"),
     "wealth_entities" -> List("parent_entity_id"),
-    "gl_transactions" -> List("reverses_transaction_id")
+    "gl_transactions" -> List("reverses_transaction_id"),
+    "receipt_parse_runs" -> List("superseded_by_run_id")
   )
 
   /** Nullable text self-FK on `roles(name)`. */
@@ -163,6 +169,7 @@ object BackupRepo {
     ),
     "documents" -> List("property_id" -> "properties"),
     "document_links" -> List("document_id" -> "documents"),
+    "bank_connections" -> List("account_id" -> "financial_accounts"),
     "bank_transactions" -> List("account_id" -> "financial_accounts"),
     "bills" -> List("property_id" -> "properties"),
     "expenses" -> List("property_id" -> "properties", "category_id" -> "categories"),
@@ -170,7 +177,9 @@ object BackupRepo {
     "shopping_lists" -> List("property_id" -> "properties"),
     "list_items" -> List("list_id" -> "shopping_lists"),
     "products" -> List("property_id" -> "properties"),
-    "receipts" -> List("document_id" -> "documents", "property_id" -> "properties"),
+    "receipts" -> List("document_id" -> "documents", "property_id" -> "properties", "posted_expense_id" -> "expenses"),
+    "receipt_parse_runs" -> List("receipt_id" -> "receipts"),
+    "tenant_security_price_overrides" -> List("security_id" -> "securities"),
     "gl_accounts" -> List("entity_id" -> "wealth_entities"),
     "gl_splits" -> List("account_id" -> "gl_accounts", "transaction_id" -> "gl_transactions")
   )

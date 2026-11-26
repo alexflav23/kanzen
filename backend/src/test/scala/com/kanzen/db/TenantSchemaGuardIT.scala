@@ -14,7 +14,7 @@ object TenantSchemaGuardIT extends IOSuite {
   type Res = Transactor[IO]
   override def sharedResource = TestDb.transactor
 
-  /** All 96 strictly tenant-owned tables: MUST carry `tenant_id uuid NOT NULL`. */
+  /** All strictly tenant-owned tables: MUST carry `tenant_id uuid NOT NULL`. */
   val TenantOwnedNotNullTables: Set[String] = Set(
     "agent_actions",
     "approvals",
@@ -31,6 +31,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "asset_warranties",
     "assets",
     "audit_log_entries",
+    "bank_connections",
     "bank_transactions",
     "bill_payments",
     "bills",
@@ -76,6 +77,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "maintenance_logs",
     "maintenance_plans",
     "match_members",
+    "merchant_category_hints",
     "net_worth_snapshots",
     "notification_subscriptions",
     "notifications",
@@ -84,6 +86,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "products",
     "properties",
     "receipt_line_items",
+    "receipt_parse_runs",
     "receipts",
     "reconciliation_matches",
     "restore_jobs",
@@ -101,7 +104,9 @@ object TenantSchemaGuardIT extends IOSuite {
     "team_property_scopes",
     "team_roles",
     "teams",
+    "tenant_fx_overrides",
     "tenant_preferences",
+    "tenant_security_price_overrides",
     "tenant_setup",
     "trust_settings",
     "user_property_scopes",

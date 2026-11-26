@@ -116,3 +116,113 @@ export const getIncomeEstimate = (token: string | null, incomeMinor: number) =>
   api(`/api/tax/income-estimate?income=${incomeMinor}`, IncomeEstimateSchema, { token });
 export const getDeductibleReport = (token: string | null) =>
   api("/api/tax/deductible-report", DeductibleReportSchema, { token });
+
+/** #13 — GoCardless AIS bank connection status & lifecycle (strictly read-only AIS; never moves money). */
+export const BankConnectionSchema = z.object({
+  accountId: z.string(),
+  connected: z.boolean(),
+  provider: z.string().nullable(),
+  institutionId: z.string().nullable(),
+  institutionName: z.string().nullable(),
+  requisitionId: z.string().nullable(),
+  consentUrl: z.string().nullable(),
+  consentExpiresAt: z.string().nullable(),
+  lastSyncedAt: z.string().nullable(),
+  cursorDate: z.string().nullable(),
+  status: z.string(),
+  lastError: z.string().nullable(),
+});
+export type BankConnection = z.infer<typeof BankConnectionSchema>;
+
+export const getBankConnection = (token: string | null, accountId: string) =>
+  api(`/api/bank/accounts/${accountId}/connection`, BankConnectionSchema, { token });
+
+export const connectBankAccount = (
+  token: string | null,
+  accountId: string,
+  req: { institutionId: string; redirectUrl?: string | null },
+) =>
+  api(`/api/bank/accounts/${accountId}/connect`, BankConnectionSchema, {
+    method: "POST",
+    body: { institutionId: req.institutionId, redirectUrl: req.redirectUrl ?? null },
+    token,
+  });
+
+export const disconnectBankAccount = (token: string | null, accountId: string) =>
+  api(`/api/bank/accounts/${accountId}/disconnect`, BankConnectionSchema, { method: "POST", token });
+
+/** #13 — CSV column mapping, validation preview, and idempotent commit. */
+export type CsvColumnMapping = {
+  dateCol: string;
+  descriptionCol: string;
+  amountCol?: string | null;
+  debitCol?: string | null;
+  creditCol?: string | null;
+  currencyCol?: string | null;
+  merchantCol?: string | null;
+  providerTxIdCol?: string | null;
+  dateFormat?: string | null;
+  defaultCurrency?: string | null;
+  amountInMinorUnits?: boolean | null;
+  hasHeader?: boolean | null;
+};
+
+export const CsvPreviewRowSchema = z.object({
+  rowNumber: z.number(),
+  postedOn: z.string().nullable(),
+  description: z.string().nullable(),
+  merchant: z.string().nullable(),
+  signedAmountMinor: z.number().nullable(),
+  amountMinor: z.number().nullable(),
+  direction: z.string().nullable(),
+  currency: z.string().nullable(),
+  providerTxId: z.string().nullable(),
+  dedupFingerprint: z.string().nullable(),
+  duplicateInFile: z.boolean(),
+  duplicateInDb: z.boolean(),
+  errors: z.array(z.string()),
+  status: z.string(),
+});
+export type CsvPreviewRow = z.infer<typeof CsvPreviewRowSchema>;
+
+export const CsvPreviewResultSchema = z.object({
+  rows: z.array(CsvPreviewRowSchema),
+  validCount: z.number(),
+  duplicateCount: z.number(),
+  errorCount: z.number(),
+});
+export type CsvPreviewResult = z.infer<typeof CsvPreviewResultSchema>;
+
+export type CsvCommitRow = {
+  postedOn: string;
+  description: string;
+  merchant?: string | null;
+  signedAmountMinor?: number | null;
+  amountMinor?: number | null;
+  direction?: string | null;
+  currency: string;
+  providerTxId?: string | null;
+};
+
+export const previewBankCsv = (
+  token: string | null,
+  accountId: string,
+  csv: string,
+  mapping: CsvColumnMapping,
+) =>
+  api(`/api/bank/accounts/${accountId}/csv/preview`, CsvPreviewResultSchema, {
+    method: "POST",
+    body: { csv, mapping },
+    token,
+  });
+
+export const commitBankCsv = (
+  token: string | null,
+  accountId: string,
+  rows: CsvCommitRow[],
+) =>
+  api(`/api/bank/accounts/${accountId}/csv/commit`, z.object({ parsed: z.number(), inserted: z.number() }), {
+    method: "POST",
+    body: { rows },
+    token,
+  });

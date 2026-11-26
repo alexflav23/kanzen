@@ -44,7 +44,7 @@ export const IncomeStatementSchema = z.object({
 });
 export type IncomeStatement = z.infer<typeof IncomeStatementSchema>;
 
-/** F40 — investment holdings at market with unrealised gain. */
+/** F40 / #16 — investment holdings at market with unrealised gain + quote provenance & freshness. */
 export const HoldingSchema = z.object({
   securityId: z.string(),
   symbol: z.string(),
@@ -52,8 +52,41 @@ export const HoldingSchema = z.object({
   costBasisMinor: z.number(),
   marketValueMinor: z.number(),
   unrealizedGainMinor: z.number(),
+  priceMinor: z.number().nullable().optional(),
+  priceEffectiveDate: z.string().nullable().optional(),
+  priceObservedAt: z.string().nullable().optional(),
+  priceProvider: z.string().nullable().optional(),
+  freshness: z.string().optional(),
+  isOverride: z.boolean().optional(),
 });
 export type Holding = z.infer<typeof HoldingSchema>;
+
+export const SecurityQuoteSchema = z.object({
+  securityId: z.string(),
+  symbol: z.string(),
+  name: z.string(),
+  currency: z.string(),
+  priceMinor: z.number().nullable(),
+  effectiveDate: z.string().nullable(),
+  observedAt: z.string().nullable(),
+  provider: z.string().nullable(),
+  freshness: z.string(),
+  isOverride: z.boolean(),
+  overrideReason: z.string().nullable(),
+});
+export type SecurityQuote = z.infer<typeof SecurityQuoteSchema>;
+
+export const PriceOverrideSchema = z.object({
+  id: z.string(),
+  securityId: z.string(),
+  priceMinor: z.number(),
+  currency: z.string(),
+  effectiveDate: z.string(),
+  reason: z.string(),
+  createdBy: z.string(),
+  createdAt: z.string(),
+});
+export type PriceOverride = z.infer<typeof PriceOverrideSchema>;
 
 const entityQs = (entity?: string | null) => (entity ? `?entity=${encodeURIComponent(entity)}` : "");
 
@@ -85,8 +118,13 @@ export const getNetWorth = (token: string | null, entity?: string | null) =>
   api(`/api/wealth/net-worth${entityQs(entity)}`, NetWorthSchema, { token });
 export const getBalanceSheet = (token: string | null, entity?: string | null) =>
   api(`/api/wealth/balance-sheet${entityQs(entity)}`, BalanceSheetSchema, { token });
-export const listHoldings = (token: string | null, entity?: string | null) =>
-  api(`/api/investments/holdings${entityQs(entity)}`, z.array(HoldingSchema), { token });
+export const listHoldings = (token: string | null, entity?: string | null, asOf?: string | null) => {
+  const qs = new URLSearchParams();
+  if (entity) qs.set("entity", entity);
+  if (asOf) qs.set("asOf", asOf);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return api(`/api/investments/holdings${suffix}`, z.array(HoldingSchema), { token });
+};
 
 /** F40 — securities + record-a-trade (records investments; never executes trades). Principal-private. */
 export const SecuritySchema = z.object({ id: z.string(), symbol: z.string(), name: z.string(), currency: z.string(), assetClass: z.string() });
@@ -95,6 +133,26 @@ export const SellResultSchema = z.object({ quantitySold: z.number(), proceedsMin
 export type SellResult = z.infer<typeof SellResultSchema>;
 
 export const listSecurities = (token: string | null) => api("/api/investments/securities", z.array(SecuritySchema), { token });
+
+export const listSecurityQuotes = (token: string | null, asOf?: string | null) => {
+  const suffix = asOf ? `?asOf=${encodeURIComponent(asOf)}` : "";
+  return api(`/api/investments/quotes${suffix}`, z.array(SecurityQuoteSchema), { token });
+};
+
+export const overrideSecurityPrice = (
+  securityId: string,
+  req: { priceMinor: number; effectiveDate?: string | null; reason: string },
+  token: string | null,
+) =>
+  api(`/api/investments/securities/${securityId}/price-override`, PriceOverrideSchema, {
+    method: "POST",
+    body: {
+      priceMinor: req.priceMinor,
+      effectiveDate: req.effectiveDate ?? null,
+      reason: req.reason,
+    },
+    token,
+  });
 
 /** F40 — refresh every security's quote from market data (Principal-only). Returns how many were updated. */
 export const refreshQuotes = (token: string | null) =>
