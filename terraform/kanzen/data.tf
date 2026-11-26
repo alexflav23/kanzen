@@ -1,5 +1,5 @@
 # RDS Postgres 16 (the double-entry ledger + all domain data, ADR-001) and the S3 buckets:
-# documents (versioned/encrypted originals; hard immutability is not configured) + release packages.
+# documents (versioned, encrypted, and Object-Lock-governed originals; #7) + versioned release packages (#9).
 
 resource "aws_db_subnet_group" "main" {
   name       = "${local.name}-db"
@@ -26,15 +26,30 @@ resource "aws_db_instance" "main" {
   apply_immediately         = !local.is_prod
 }
 
-# Source documents (F05). The bucket is versioned + encrypted; application policy treats originals
-# as immutable, but S3 Object Lock and annual locked snapshots are not configured yet (#7/#6).
+# Source documents (F05 / #7). Versioned + AES-256 encrypted + S3 Object Lock (GOVERNANCE mode)
+# so write-once immutability is enforced at both the API (If-None-Match: "*") and storage layers.
 resource "aws_s3_bucket" "documents" {
-  bucket = "${local.name}-documents"
+  bucket              = "${local.name}-documents"
+  object_lock_enabled = var.documents_object_lock_enabled
 }
 
 resource "aws_s3_bucket_versioning" "documents" {
   bucket = aws_s3_bucket.documents.id
   versioning_configuration { status = "Enabled" }
+}
+
+resource "aws_s3_bucket_object_lock_configuration" "documents" {
+  count  = var.documents_object_lock_enabled ? 1 : 0
+  bucket = aws_s3_bucket.documents.id
+
+  rule {
+    default_retention {
+      mode = "GOVERNANCE"
+      days = var.documents_retention_days
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.documents]
 }
 
 resource "aws_s3_bucket_server_side_encryption_configuration" "documents" {
@@ -52,9 +67,21 @@ resource "aws_s3_bucket_public_access_block" "documents" {
   restrict_public_buckets = true
 }
 
-# Release packages (Universal/packageXzTarball) the NixOS hosts pull on deploy.
+# Release packages (immutable Universal/packageXzTarball + sha256) pulled by NixOS hosts (#9).
 resource "aws_s3_bucket" "pkgs" {
   bucket = "${local.name}-pkgs"
+}
+
+resource "aws_s3_bucket_versioning" "pkgs" {
+  bucket = aws_s3_bucket.pkgs.id
+  versioning_configuration { status = "Enabled" }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "pkgs" {
+  bucket = aws_s3_bucket.pkgs.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
+  }
 }
 
 resource "aws_s3_bucket_public_access_block" "pkgs" {

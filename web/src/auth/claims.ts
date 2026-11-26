@@ -12,6 +12,8 @@ export type TokenClaims = {
   userId: string | null;
   /** The real admin's email when this session is an admin acting-as another user. */
   impersonatedBy: string | null;
+  /** JWT expiry timestamp in Unix seconds (`exp`), if present. */
+  exp: number | null;
 };
 
 function base64UrlDecode(segment: string): string {
@@ -31,11 +33,13 @@ export function decodeToken(token: string | null): TokenClaims | null {
   try {
     const json = JSON.parse(base64UrlDecode(parts[1])) as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === "string" && v.length > 0 ? v : null);
+    const exp = typeof json.exp === "number" && Number.isFinite(json.exp) ? json.exp : null;
     return {
       email: str(json.email),
       role: str(json["custom:role"]),
       userId: str(json.sub),
       impersonatedBy: str(json.impersonated_by),
+      exp,
     };
   } catch {
     return null;

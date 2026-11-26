@@ -1,13 +1,28 @@
 import { defineConfig, devices } from "@playwright/test";
 
-// Playwright drives the real Vite dev server against the real backend API (:28080).
-// A `setup` project signs in (dev token → storageState); every test runs authenticated.
-// CI must have the backend + seeded Postgres up before the web e2e job (see .gitlab-ci.yml).
+// Playwright drives the real Vite server (:23020) against the real backend API (:28080).
+// #8 / #25 — Retains traces, screenshots, videos, and HTML report on failure for CI diagnostics,
+// and configures deterministic screenshot comparisons for visual regression baselines.
 export default defineConfig({
   testDir: "./e2e",
   timeout: 30_000,
   fullyParallel: true,
-  use: { baseURL: "http://localhost:23020", trace: "on-first-retry" },
+  outputDir: "./e2e/.artifacts/test-results",
+  reporter: process.env.CI
+    ? [["list"], ["html", { open: "never", outputFolder: "./e2e/.artifacts/html-report" }]]
+    : "list",
+  expect: {
+    toHaveScreenshot: {
+      maxDiffPixelRatio: 0.025,
+      animations: "disabled",
+    },
+  },
+  use: {
+    baseURL: "http://localhost:23020",
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
+    video: "retain-on-failure",
+  },
   webServer: {
     command: "npm run dev",
     port: 23020,

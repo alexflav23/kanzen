@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { can as canFor, devToken, getMe, impersonate as impersonateSvc, type Me, type Persona } from "../services/auth";
+import { cognitoEnabled, cognitoHostedEnabled, refreshCognitoSession } from "../services/cognito";
 import { decodeToken } from "../auth/claims";
 import { ApiError } from "../services/http";
 
@@ -45,32 +46,85 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return raw ? (JSON.parse(raw) as Persona) : null;
   });
   const [me, setMe] = useState<Me | null>(null);
-  const [meLoading, setMeLoading] = useState(false);
+  const [meLoading, setMeLoading] = useState<boolean>(() => Boolean(localStorage.getItem(TOKEN_KEY)));
+
+  const clearSession = useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(PERSONA_KEY);
+    localStorage.removeItem(ADMIN_KEY);
+    setTokenState(null);
+    setPersona(null);
+    setMe(null);
+    setMeLoading(false);
+  }, []);
 
   // On any token change (sign-in, impersonation swap, reload) resolve the effective principal +
   // its permissions. Failure (no backend / bad token) leaves `me` null = default-deny.
   useEffect(() => {
-    if (!token) { setMe(null); return; }
+    if (!token) {
+      setMe(null);
+      setMeLoading(false);
+      return;
+    }
     let live = true;
     setMeLoading(true);
     getMe(token)
       .then((m) => { if (live) setMe(m); })
-      .catch((e) => {
+      .catch(async (e) => {
         if (!live) return;
         setMe(null);
-        // A stale/invalid token (e.g. the backend restarted with a new dev signing key) → drop it
-        // so the user lands on sign-in, instead of every page showing "Couldn't load this".
+        // A stale/expired/revoked token → attempt silent Cognito refresh once if configured;
+        // otherwise drop the session so the user lands cleanly on sign-in.
         if (e instanceof ApiError && e.unauthorized) {
-          localStorage.removeItem(TOKEN_KEY);
-          localStorage.removeItem(PERSONA_KEY);
-          localStorage.removeItem(ADMIN_KEY);
-          setTokenState(null);
-          setPersona(null);
+          if (cognitoEnabled || cognitoHostedEnabled) {
+            const refreshed = await refreshCognitoSession();
+            if (!live) return;
+            if (refreshed && refreshed !== token) {
+              localStorage.setItem(TOKEN_KEY, refreshed);
+              setTokenState(refreshed);
+              return;
+            }
+          }
+          clearSession();
         }
       })
       .finally(() => { if (live) setMeLoading(false); });
     return () => { live = false; };
-  }, [token]);
+  }, [token, clearSession]);
+
+  const claims = useMemo(() => decodeToken(token), [token]);
+
+  // Proactive token expiry & silent refresh lifecycle (#11): refresh 2 minutes before `exp`,
+  // or sign out cleanly if already expired and unrefreshable.
+  useEffect(() => {
+    if (!token || !claims?.exp) return;
+    let cancelled = false;
+    const msUntilRefresh = claims.exp * 1000 - Date.now() - 120_000;
+    const runRefreshOrExpire = async () => {
+      if (cancelled) return;
+      if (cognitoEnabled || cognitoHostedEnabled) {
+        const refreshed = await refreshCognitoSession();
+        if (cancelled) return;
+        if (refreshed) {
+          localStorage.setItem(TOKEN_KEY, refreshed);
+          setTokenState(refreshed);
+          return;
+        }
+      }
+      if (claims.exp! * 1000 <= Date.now()) {
+        clearSession();
+      }
+    };
+    if (claims.exp * 1000 <= Date.now()) {
+      void runRefreshOrExpire();
+      return () => { cancelled = true; };
+    }
+    const timer = setTimeout(() => { void runRefreshOrExpire(); }, Math.max(1_000, msUntilRefresh));
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [token, claims?.exp, clearSession]);
 
   const setToken = useCallback((t: string | null) => {
     if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY);
@@ -92,13 +146,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const signOut = useCallback(() => {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(PERSONA_KEY);
-    localStorage.removeItem(ADMIN_KEY);
-    setTokenState(null);
-    setPersona(null);
-    setMe(null);
-  }, []);
+    clearSession();
+  }, [clearSession]);
 
   const impersonate = useCallback(async (email: string) => {
     const current = localStorage.getItem(TOKEN_KEY);
@@ -121,7 +170,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // The token *is* the identity: decode its claims so the effective role + impersonation state
   // recalibrate synchronously with the bearer (no lag waiting on /api/me). This is what drives
   // coarse, role-scoped UI gating; `can()` still uses the authoritative permissions from /api/me.
-  const claims = useMemo(() => decodeToken(token), [token]);
   const role = claims?.role ?? me?.role ?? null;
   // userId comes from /api/me (authoritative resolution); the JWT's sub is the email in dev tokens.
   const userId = me?.userId ?? null;

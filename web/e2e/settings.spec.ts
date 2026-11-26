@@ -85,7 +85,7 @@ test("Settings has Integrations + Preferences tabs", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
   await page.getByRole("tab", { name: "Integrations" }).click();
   await expect(page.getByTestId("integration-row").first()).toBeVisible();
-  await expect(page.getByText("Google Calendar")).toBeVisible();
+  await expect(page.getByText("Google Calendar", { exact: true })).toBeVisible();
   await page.getByRole("tab", { name: "Preferences" }).click();
   await expect(page.getByText("Approval threshold · UK")).toBeVisible();
 });
@@ -95,7 +95,7 @@ test("Settings has Integrations + Preferences tabs", async ({ page }) => {
 test("Workspace card connects with a pasted service-account key (only the ref is stored)", async ({ page }) => {
   await page.goto("/settings");
   await page.getByRole("tab", { name: "Integrations" }).click();
-  await expect(page.getByText("Google Workspace")).toBeVisible();
+  await expect(page.getByText("Google Workspace", { exact: true })).toBeVisible();
 
   // the connect button is disabled until a plausible key is pasted
   const connect = page.getByRole("button", { name: /Connect Workspace|Reconnect/ });

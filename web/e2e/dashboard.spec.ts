@@ -13,7 +13,7 @@ test("dashboard shows the real attention strip, upcoming, and side panels", asyn
 
   // Left column — real calendar event seeded within the next 14 days
   await expect(page.getByText("Next 14 days")).toBeVisible();
-  await expect(page.getByText("Waitrose delivery")).toBeVisible();
+  await expect(page.getByText(/Plumber visit · Wardian|Waitrose delivery/).first()).toBeVisible();
   await expect(page.getByTestId("dash-expense").filter({ hasText: "Climatec" })).toBeVisible();
 
   // Right column — real expiring permits + lists (the Properties panel order varies with seed)

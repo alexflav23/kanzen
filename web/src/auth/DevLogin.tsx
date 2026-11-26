@@ -2,7 +2,14 @@ import * as stylex from "@stylexjs/stylex";
 import { useEffect, useMemo, useState } from "react";
 import { colors, radius } from "../styles/tokens.stylex";
 import { PERSONAS, type Persona } from "../services/auth";
-import { cognitoEnabled, signIn as cognitoSignIn, type SignInStep } from "../services/cognito";
+import {
+  buildHostedAuthorizeUrl,
+  cognitoEnabled,
+  cognitoHostedEnabled,
+  exchangeHostedAuthCode,
+  signIn as cognitoSignIn,
+  type SignInStep,
+} from "../services/cognito";
 import { useAuth } from "../state/AuthContext";
 import { ApiError } from "../services/http";
 import { createTenant, slugify } from "../services/tenants";
@@ -200,9 +207,24 @@ export function DevLogin() {
   const [adminEmail, setAdminEmail] = useState("");
   const slug = useMemo(() => slugify(workspace), [workspace]);
 
-  // Handle Cognito Hosted UI OAuth hash/query token return if configured
+  // Handle Cognito Hosted UI OAuth2 PKCE authorization code (`?code=`) or hash token return
   useEffect(() => {
-    if (typeof window === "undefined" || ! window.location.hash.includes("id_token=")) return;
+    if (typeof window === "undefined") return;
+    const searchParams = new URLSearchParams(window.location.search);
+    const authCode = searchParams.get("code");
+    if (authCode && cognitoHostedEnabled) {
+      setBusy("sso");
+      window.history.replaceState({}, "", "/");
+      void exchangeHostedAuthCode(authCode).then((idToken) => {
+        if (idToken) setToken?.(idToken);
+        else {
+          setError("SSO sign-in could not be completed — please try again.");
+          setBusy(null);
+        }
+      });
+      return;
+    }
+    if (!window.location.hash.includes("id_token=")) return;
     const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
     const idToken = params.get("id_token");
     if (idToken) {
@@ -210,6 +232,11 @@ export function DevLogin() {
       setToken?.(idToken);
     }
   }, [setToken]);
+
+  const startHostedSso = async (provider?: "Google" | "SignInWithApple") => {
+    const url = await buildHostedAuthorizeUrl(provider);
+    if (url) window.location.assign(url);
+  };
 
   const handleCognitoStep = (s: SignInStep) => {
     switch (s.kind) {
@@ -367,11 +394,20 @@ export function DevLogin() {
                   >
                     {busy === "signin" ? "Signing in…" : cognitoEnabled ? "Sign in" : "Continue with workspace email"}
                   </button>
-                  {HOSTED_UI_URL && (
+                  {cognitoHostedEnabled ? (
+                    <>
+                      <button type="button" onClick={() => void startHostedSso("Google")} {...stylex.props(styles.ssoBtn)} data-testid="sso-google">
+                        Continue with Google Workspace
+                      </button>
+                      <button type="button" onClick={() => void startHostedSso("SignInWithApple")} {...stylex.props(styles.ssoBtn)} data-testid="sso-apple">
+                        Sign in with Apple
+                      </button>
+                    </>
+                  ) : HOSTED_UI_URL ? (
                     <a href={HOSTED_UI_URL} {...stylex.props(styles.ssoBtn)}>
                       Continue with Google / Apple SSO
                     </a>
-                  )}
+                  ) : null}
                 </form>
               </>
             )}

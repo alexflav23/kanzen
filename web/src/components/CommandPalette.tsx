@@ -1,11 +1,12 @@
 import * as stylex from "@stylexjs/stylex";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Pill } from "./Pill";
 import { useAuth } from "../state/AuthContext";
 import { search, type SearchHit } from "../services/inbox";
 import { nlQuery, type NlAnswer } from "../services/nl";
 import { AgentRibbon } from "./AgentRibbon";
+import { useFocusTrap } from "./useFocusTrap";
 
 const styles = stylex.create({
   overlay: { position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.35)", display: "flex", justifyContent: "center", alignItems: "flex-start", paddingTop: "12vh", zIndex: 100 },
@@ -39,21 +40,25 @@ export function CommandPalette() {
   const [answer, setAnswer] = useState<NlAnswer | null>(null);
   const [asking, setAsking] = useState(false);
   const [askErr, setAskErr] = useState(false);
+  const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const canAsk = can("*", "admin"); // NL is Principal-only in v1
+  const closePalette = useCallback(() => setOpen(false), []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpen((o) => !o);
-      } else if (e.key === "Escape") setOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  useEffect(() => { if (open) inputRef.current?.focus(); else { setQ(""); setHits([]); setAnswer(null); setAskErr(false); } }, [open]);
+  useFocusTrap({ open, containerRef: panelRef, initialFocusRef: inputRef, onEscape: closePalette });
+
+  useEffect(() => { if (!open) { setQ(""); setHits([]); setAnswer(null); setAskErr(false); } }, [open]);
   useEffect(() => { setAnswer(null); setAskErr(false); }, [q]); // a new query clears the prior answer
 
   const ask = () => {
@@ -74,8 +79,16 @@ export function CommandPalette() {
 
   if (!open) return null;
   return (
-    <div {...stylex.props(styles.overlay)} onClick={() => setOpen(false)} data-testid="command-palette">
-      <div {...stylex.props(styles.panel)} onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Command palette">
+    <div {...stylex.props(styles.overlay)} onClick={closePalette} data-testid="command-palette">
+      <div
+        ref={panelRef}
+        tabIndex={-1}
+        {...stylex.props(styles.panel)}
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command palette"
+      >
         <input
           ref={inputRef}
           {...stylex.props(styles.input)}

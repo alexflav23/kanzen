@@ -1,0 +1,106 @@
+# Operator-triggered, versioned, rollback-safe deployment workflow (#9).
+# Builds immutable SHA-stamped backend & web artifacts, initializes/applies Terraform in order,
+# publishes artifacts, refreshes the ASG, verifies health, and rolls back automatically on failure.
+
+name: Deploy Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target AWS environment (Terraform workspace)"
+        required: true
+        type: choice
+        options: [staging, prod]
+        default: staging
+      rollback_to:
+        description: "Optional rollback target SHA or artifact name (if set, skips build and runs rollback-release.sh)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy-${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-west-1
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Execute rollback (when rollback_to is provided)
+        if: ${{ inputs.rollback_to != '' }}
+        run: |
+          chmod +x scripts/rollback-release.sh
+          ./scripts/rollback-release.sh --env "${{ inputs.environment }}" --to "${{ inputs.rollback_to }}"
+
+      - uses: actions/setup-java@v4
+        if: ${{ inputs.rollback_to == '' }}
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+
+      - uses: actions/setup-node@v4
+        if: ${{ inputs.rollback_to == '' }}
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Package immutable backend tarball
+        if: ${{ inputs.rollback_to == '' }}
+        working-directory: backend
+        run: sbt -batch Universal/packageXzTarball
+
+      - name: Initialize Terraform workspace & resolve Cognito/API build variables
+        if: ${{ inputs.rollback_to == '' }}
+        id: tf_vars
+        env:
+          TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+        run: |
+          terraform -chdir=terraform/kanzen init -input=false
+          terraform -chdir=terraform/kanzen workspace select "${{ inputs.environment }}" || terraform -chdir=terraform/kanzen workspace new "${{ inputs.environment }}"
+          terraform -chdir=terraform/kanzen apply -input=false -auto-approve -var-file="terraform/kanzen/${{ inputs.environment }}.tfvars"
+          echo "api_url=$(terraform -chdir=terraform/kanzen output -raw api_url)" >> "$GITHUB_OUTPUT"
+          echo "pool_id=$(terraform -chdir=terraform/kanzen output -raw cognito_user_pool_id)" >> "$GITHUB_OUTPUT"
+          echo "client_id=$(terraform -chdir=terraform/kanzen output -raw cognito_web_client_id)" >> "$GITHUB_OUTPUT"
+          echo "hosted_domain=$(terraform -chdir=terraform/kanzen output -raw cognito_hosted_domain)" >> "$GITHUB_OUTPUT"
+
+      - name: Build production SPA with environment endpoints & enforce bundle budget
+        if: ${{ inputs.rollback_to == '' }}
+        working-directory: web
+        env:
+          VITE_API_URL: ${{ steps.tf_vars.outputs.api_url }}
+          VITE_COGNITO_USER_POOL_ID: ${{ steps.tf_vars.outputs.pool_id }}
+          VITE_COGNITO_CLIENT_ID: ${{ steps.tf_vars.outputs.client_id }}
+          VITE_COGNITO_HOSTED_DOMAIN: ${{ steps.tf_vars.outputs.hosted_domain }}
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run budget
+
+      - name: Publish versioned release, refresh ASG, verify health (auto-rollback on failure)
+        if: ${{ inputs.rollback_to == '' }}
+        run: |
+          chmod +x scripts/deploy-release.sh scripts/rollback-release.sh
+          ./scripts/deploy-release.sh \
+            --env "${{ inputs.environment }}" \
+            --version "${{ github.sha }}" \
+            --skip-tf-apply

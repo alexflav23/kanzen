@@ -115,7 +115,7 @@ export function Dashboard() {
   }, {});
   const triageBreakdown = Object.entries(byCat).map(([c, n]) => plural(n, c.toLowerCase())).join(" · ") || "Nothing waiting";
 
-  const upcoming = (events.data ?? []).filter((e) => e.startOn).sort((a, b) => a.startOn!.localeCompare(b.startOn!)).slice(0, 6);
+  const upcoming = (events.data ?? []).filter((e) => e.startOn).sort((a, b) => a.startOn!.localeCompare(b.startOn!)).slice(0, 8);
 
   // Expiring within 60 days — real permits + staff review cycles.
   const expiring = (people.data ?? []).flatMap((p) => {

@@ -99,6 +99,20 @@ resource "aws_security_group" "app" {
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
   }
+  ingress {
+    description     = "Admin health/readiness from ALB"
+    from_port       = 9990
+    to_port         = 9990
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+  ingress {
+    description = "Prometheus /metrics from VPC and ops scrapers (#10)"
+    from_port   = 9464
+    to_port     = 9464
+    protocol    = "tcp"
+    cidr_blocks = distinct(concat([var.vpc_cidr], var.metrics_cidr_blocks))
+  }
   dynamic "ingress" {
     for_each = length(var.ssh_cidr_blocks) > 0 ? [1] : []
     content {

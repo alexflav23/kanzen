@@ -205,7 +205,7 @@ test("an asset can be added to and removed from a group", async ({ page }) => {
 test("creating from Vehicles offers a catalogue-backed car-brand autocomplete", async ({ page }) => {
   await page.goto("/vehicles");
   await expect(page.getByRole("heading", { name: "Vehicles" })).toBeVisible();
-  await page.getByRole("button", { name: "New vehicle" }).click();
+  await page.getByRole("button", { name: /Add vehicle|New vehicle/ }).click();
   const modal = page.getByTestId("new-asset");
   await expect(modal).toBeVisible();
 

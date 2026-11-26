@@ -8,9 +8,12 @@ const jwt = (payload: Record<string, unknown>) => {
 };
 
 describe("decodeToken", () => {
-  it("reads email + role (+ sub as userId) from the bearer's claims", () => {
+  it("reads email + role (+ sub as userId and exp) from the bearer's claims", () => {
     const c = decodeToken(jwt({ sub: "u1", email: "flavian@kanzen.local", "custom:role": "principal" }));
-    expect(c).toEqual({ email: "flavian@kanzen.local", role: "principal", userId: "u1", impersonatedBy: null });
+    expect(c).toEqual({ email: "flavian@kanzen.local", role: "principal", userId: "u1", impersonatedBy: null, exp: null });
+
+    const withExp = decodeToken(jwt({ sub: "u1", email: "flavian@kanzen.local", "custom:role": "principal", exp: 1893456000 }));
+    expect(withExp?.exp).toBe(1893456000);
   });
 
   it("surfaces the real admin when impersonating", () => {

@@ -24,14 +24,27 @@ export default defineConfig(({ command }) => {
   const allowedHosts = ["kanzen.local", "localhost"];
 
   return {
-    // amazon-cognito-identity-js (via its `buffer` dep) references the Node global `global`, which
-    // doesn't exist in the browser. Alias it to `globalThis` — both for app code (`define`) and for
-    // the pre-bundled dependency where the reference actually lives (`optimizeDeps.esbuildOptions`).
     define: { global: "globalThis" },
     optimizeDeps: { esbuildOptions: { define: { global: "globalThis" } } },
     plugins: [react({ babel: { plugins: [stylexBabel] } })],
     server: { port: 23020, allowedHosts },
     preview: { port: 23020, allowedHosts },
+    build: {
+      rollupOptions: {
+        output: {
+          // #25 — deterministic vendor splitting keeps the entry shell chunk + lazy route chunks tight and cacheable.
+          manualChunks(id) {
+            if (!id.includes("node_modules")) return undefined;
+            if (id.includes("lexical") || id.includes("@lexical")) return "vendor-lexical";
+            if (id.includes("amazon-cognito-identity-js") || id.includes("buffer")) return "vendor-cognito";
+            if (id.includes("react-dom") || id.includes("react-router") || id.includes("/react/") || id.includes("@tanstack/react-query")) {
+              return "vendor-react";
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     test: {
       environment: "jsdom",
       globals: true,

@@ -2,6 +2,7 @@ import * as stylex from "@stylexjs/stylex";
 import { useCallback, useEffect, useRef } from "react";
 import { colors, radius } from "../styles/tokens.stylex";
 import { X, ChevronRight, Trash } from "./icons";
+import { useFocusTrap } from "./useFocusTrap";
 
 const styles = stylex.create({
   overlay: { position: "fixed", inset: 0, zIndex: 100, backgroundColor: colors.scrimHeavy, display: "grid", gridTemplateRows: "auto 1fr auto", padding: "16px" },
@@ -40,27 +41,17 @@ export function Lightbox({
     [index, photos.length, onIndex],
   );
 
+  useFocusTrap({ open, containerRef: dialogRef, onEscape: onClose });
+
   useEffect(() => {
     if (!open) return;
-    const prev = document.activeElement as HTMLElement | null;
-    dialogRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-      else if (e.key === "ArrowRight") go(1);
+      if (e.key === "ArrowRight") go(1);
       else if (e.key === "ArrowLeft") go(-1);
-      else if (e.key === "Tab") {
-        // simple focus trap: keep focus inside the dialog
-        const f = dialogRef.current?.querySelectorAll<HTMLElement>("button");
-        if (f && f.length) {
-          const first = f[0], last = f[f.length - 1];
-          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-        }
-      }
     };
     document.addEventListener("keydown", onKey);
-    return () => { document.removeEventListener("keydown", onKey); prev?.focus?.(); };
-  }, [open, go, onClose]);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, go]);
 
   if (!open) return null;
   const photo = photos[index!];

@@ -1,6 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { BrowserRouter, Link, Route, Routes, useLocation } from "react-router-dom";
-import { lazy, Suspense, type ComponentType } from "react";
+import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
 import { useIsFetching, useQuery } from "@tanstack/react-query";
 import { colors, radius } from "./styles/tokens.stylex";
 // Route-level code-splitting (perf): each page is its own chunk, so the initial bundle is small and first paint is
@@ -112,9 +112,115 @@ const NAV_RESOURCE: Record<string, string> = {
 };
 
 const styles = stylex.create({
-  app: { display: "grid", gridTemplateColumns: "248px 1fr", gridTemplateRows: "100vh", backgroundColor: colors.bg, color: colors.ink },
+  app: {
+    display: "grid",
+    gridTemplateColumns: "248px 1fr",
+    gridTemplateRows: "100vh",
+    backgroundColor: colors.bg,
+    color: colors.ink,
+    "@media (max-width: 820px)": {
+      gridTemplateColumns: "1fr",
+    },
+  },
+  appMobileStage: {
+    minHeight: "100vh",
+    display: "grid",
+    placeItems: "center",
+    backgroundColor: colors.bgSunken,
+    padding: "20px 12px",
+    boxSizing: "border-box",
+  },
+  appMobileFrame: {
+    width: "390px",
+    maxWidth: "100%",
+    height: "min(844px, calc(100vh - 40px))",
+    borderRadius: "28px",
+    border: `2px solid ${colors.lineStrong}`,
+    boxShadow: colors.shadowPop,
+    backgroundColor: colors.bg,
+    color: colors.ink,
+    overflow: "hidden",
+    position: "relative",
+    display: "flex",
+    flexDirection: "column",
+  },
   // sidebar
-  sidebar: { borderRight: `1px solid ${colors.line}`, backgroundColor: colors.bg, padding: "22px 14px", display: "flex", flexDirection: "column", gap: "16px", height: "100vh", position: "sticky", top: 0, overflowY: "auto" },
+  sidebar: {
+    borderRight: `1px solid ${colors.line}`,
+    backgroundColor: colors.bg,
+    padding: "22px 14px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "16px",
+    height: "100vh",
+    position: "sticky",
+    top: 0,
+    overflowY: "auto",
+    "@media (max-width: 820px)": {
+      display: "none",
+    },
+  },
+  sidebarDrawer: {
+    display: "flex",
+    position: "absolute",
+    top: 0,
+    bottom: 0,
+    left: 0,
+    width: "248px",
+    height: "100%",
+    zIndex: 40,
+    boxShadow: colors.shadowPop,
+    "@media (max-width: 820px)": {
+      display: "flex",
+      position: "fixed",
+    },
+  },
+  sidebarHiddenInPreview: {
+    display: "none",
+  },
+  drawerScrim: {
+    position: "absolute",
+    inset: 0,
+    backgroundColor: colors.scrim,
+    zIndex: 35,
+  },
+  mobileMenuBtn: {
+    display: "none",
+    width: "34px",
+    height: "34px",
+    borderRadius: "8px",
+    border: `1px solid ${colors.line}`,
+    backgroundColor: colors.bgElev,
+    color: colors.ink2,
+    cursor: "pointer",
+    placeItems: "center",
+    flexShrink: 0,
+    "@media (max-width: 820px)": {
+      display: "inline-grid",
+    },
+  },
+  mobileMenuBtnVisible: {
+    display: "inline-grid",
+  },
+  previewBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "6px",
+    height: "30px",
+    padding: "0 10px",
+    borderRadius: radius.pill,
+    border: `1px solid ${colors.line}`,
+    backgroundColor: colors.bgElev,
+    color: colors.ink3,
+    fontSize: "11.5px",
+    fontWeight: 500,
+    cursor: "pointer",
+  },
+  previewBtnActive: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentSoft,
+    color: colors.accent,
+  },
   brand: { display: "flex", alignItems: "center", gap: "10px", padding: "4px 8px 2px" },
   mark: { width: "26px", height: "26px", borderRadius: "7px", backgroundColor: colors.ink, color: colors.bg, display: "grid", placeItems: "center", fontWeight: 700, fontSize: "13px" },
   brandName: { fontWeight: 600, fontSize: "15px", letterSpacing: "-0.01em" },
@@ -137,9 +243,12 @@ const styles = stylex.create({
   impersonateLabel: { fontSize: "10.5px", letterSpacing: "0.08em", textTransform: "uppercase", color: colors.ink3, fontWeight: 600 },
   impersonateSelect: { width: "100%", padding: "6px 8px", borderRadius: "7px", border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, fontSize: "12.5px", cursor: "pointer" },
   // main
-  main: { display: "flex", flexDirection: "column", height: "100vh", overflow: "hidden" },
-  topbar: { height: "56px", display: "flex", alignItems: "center", gap: "12px", padding: "0 28px", borderBottom: `1px solid ${colors.line}`, backgroundColor: colors.bgOverlay, position: "sticky", top: 0, zIndex: 10, backdropFilter: "saturate(180%) blur(20px)" },
-  search: { display: "flex", alignItems: "center", gap: "8px", height: "34px", padding: "0 12px", borderRadius: "10px", backgroundColor: colors.bgSunken, color: colors.ink3, fontSize: "13px", width: "320px", cursor: "text", border: `1px solid transparent`, textAlign: "left" },
+  main: { display: "flex", flexDirection: "column", height: "100vh", overflow: "hidden", minWidth: 0 },
+  mainPreview: { height: "100%", flex: 1 },
+  topbar: { height: "56px", display: "flex", alignItems: "center", gap: "12px", padding: "0 28px", borderBottom: `1px solid ${colors.line}`, backgroundColor: colors.bgOverlay, position: "sticky", top: 0, zIndex: 10, backdropFilter: "saturate(180%) blur(20px)", "@media (max-width: 820px)": { padding: "0 14px", gap: "8px" } },
+  topbarPreview: { padding: "0 14px", gap: "8px" },
+  search: { display: "flex", alignItems: "center", gap: "8px", height: "34px", padding: "0 12px", borderRadius: "10px", backgroundColor: colors.bgSunken, color: colors.ink3, fontSize: "13px", width: "320px", maxWidth: "100%", cursor: "text", border: `1px solid transparent`, textAlign: "left", "@media (max-width: 820px)": { flex: 1, width: "auto" } },
+  searchPreview: { flex: 1, width: "auto" },
   kbd: { marginLeft: "auto", fontSize: "11px", color: colors.ink3, backgroundColor: colors.bgElev, border: `1px solid ${colors.line}`, borderRadius: "4px", padding: "1px 5px" },
   topRight: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "10px" },
   demoChip: {
@@ -169,7 +278,8 @@ const styles = stylex.create({
     padding: 0,
   },
   content: { overflowY: "auto", flex: 1 },
-  page: { maxWidth: "1280px", margin: "0 auto", padding: "40px 40px 80px" },
+  page: { maxWidth: "1280px", margin: "0 auto", padding: "40px 40px 80px", "@media (max-width: 820px)": { padding: "20px 16px 56px" } },
+  pagePreview: { padding: "20px 16px 56px" },
   // impersonation banner
   banner: { display: "flex", alignItems: "center", gap: "12px", padding: "10px 16px", backgroundColor: colors.warnSoft, color: colors.warn, fontSize: "13px", borderRadius: radius.sm, marginBottom: "20px", fontWeight: 500 },
   routeFallback: { minHeight: "60vh" }, // a quiet placeholder while a route chunk loads (no flash of spinner)
@@ -201,6 +311,23 @@ function Shell() {
   const { token, persona, signOut, can, meLoading, me, role, impersonating, impersonate, stopImpersonating, refreshMe } = useAuth();
   const { theme, toggle } = useTheme();
   const { pathname } = useLocation();
+  const [mobilePreview, setMobilePreview] = useState<boolean>(() => localStorage.getItem("kanzen.mobilePreview") === "1");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [pathname]);
+
+  const toggleMobilePreview = () => {
+    setMobilePreview((prev) => {
+      const next = !prev;
+      if (next) localStorage.setItem("kanzen.mobilePreview", "1");
+      else localStorage.removeItem("kanzen.mobilePreview");
+      setDrawerOpen(false);
+      return next;
+    });
+  };
+
   const canImpersonate = !impersonating && can("*", "admin");
   const workspaceUsersQ = useQuery({
     queryKey: ["rbac-users", token],
@@ -224,10 +351,22 @@ function Shell() {
     const resource = NAV_RESOURCE[label];
     return !resource || (!meLoading && can(resource));
   };
-  return (
-    <>
-      <div {...stylex.props(styles.app)}>
-        <nav {...stylex.props(styles.sidebar)} aria-label="Primary">
+  const shellBody = (
+      <div
+        {...stylex.props(mobilePreview ? styles.appMobileFrame : styles.app)}
+        data-testid={mobilePreview ? "mobile-preview-frame" : "app-shell"}
+      >
+        {drawerOpen && (
+          <div {...stylex.props(styles.drawerScrim)} onClick={() => setDrawerOpen(false)} data-testid="mobile-nav-scrim" />
+        )}
+        <nav
+          {...stylex.props(
+            styles.sidebar,
+            mobilePreview && !drawerOpen && styles.sidebarHiddenInPreview,
+            drawerOpen && styles.sidebarDrawer,
+          )}
+          aria-label="Primary"
+        >
           <div {...stylex.props(styles.brand)}>
             <KanzenCrestBadge size={26} />
             <span {...stylex.props(styles.brandName)}>Kanzen</span>
@@ -300,13 +439,23 @@ function Shell() {
           )}
         </nav>
 
-        <main {...stylex.props(styles.main)}>
-          <div {...stylex.props(styles.topbar)}>
-            <button type="button" {...stylex.props(styles.search)} onClick={openPalette} aria-label="Search Kanzen">
-              <I.Search size={14} /> <span>Search Kanzen…</span><span {...stylex.props(styles.kbd)}>⌘K</span>
+        <main {...stylex.props(styles.main, mobilePreview && styles.mainPreview)}>
+          <div {...stylex.props(styles.topbar, mobilePreview && styles.topbarPreview)}>
+            <button
+              type="button"
+              {...stylex.props(styles.mobileMenuBtn, mobilePreview && styles.mobileMenuBtnVisible)}
+              aria-label="Toggle navigation menu"
+              aria-expanded={drawerOpen}
+              data-testid="mobile-nav-toggle"
+              onClick={() => setDrawerOpen((o) => !o)}
+            >
+              <I.Layers size={15} />
+            </button>
+            <button type="button" {...stylex.props(styles.search, mobilePreview && styles.searchPreview)} onClick={openPalette} aria-label="Search Kanzen">
+              <I.Search size={14} /> <span>Search Kanzen…</span>{!mobilePreview && <span {...stylex.props(styles.kbd)}>⌘K</span>}
             </button>
             <span {...stylex.props(styles.topRight)}>
-              {isDemoHousehold && (
+              {isDemoHousehold && !mobilePreview && (
                 <span {...stylex.props(styles.demoChip)} data-testid="demo-session-chip">
                   <span {...stylex.props(styles.demoDot)} />
                   <span>Demo household</span>
@@ -316,12 +465,23 @@ function Shell() {
                   </button>
                 </span>
               )}
+              <button
+                type="button"
+                {...stylex.props(styles.previewBtn, mobilePreview && styles.previewBtnActive)}
+                aria-pressed={mobilePreview}
+                aria-label="Toggle mobile preview"
+                data-testid="mobile-preview-toggle"
+                onClick={toggleMobilePreview}
+                title={mobilePreview ? "Exit mobile preview" : "Preview mobile viewport (390px)"}
+              >
+                <span>{mobilePreview ? "Desktop view" : "Mobile"}</span>
+              </button>
               <NotificationsBell />
             </span>
           </div>
 
           <div {...stylex.props(styles.content)}>
-            <div {...stylex.props(styles.page)}>
+            <div {...stylex.props(styles.page, mobilePreview && styles.pagePreview)}>
               {impersonating && (
                 <div {...stylex.props(styles.banner)} role="status" data-testid="impersonation-banner">
                   <span {...stylex.props(styles.bannerGrow)}>Viewing as <strong>{me?.email}</strong> ({role}) — admin impersonation</span>
@@ -365,6 +525,13 @@ function Shell() {
             </div>
           </div>
         </main>
+      </div>
+  );
+
+  return (
+    <>
+      <div {...stylex.props(mobilePreview && styles.appMobileStage)}>
+        {shellBody}
       </div>
       <CommandPalette />
     </>

@@ -1,11 +1,7 @@
-# NixOS module — runs the Kanzen backend on an EC2 host (CLAUDE.md: EC2 autoscaling + NixOS; the host pulls the packaged
-# Universal tarball from S3 `pkgs`). The release is NOT baked into the AMI: on start the host pulls the latest tarball
-# from `s3://kanzen-${env}-pkgs/`, unpacks it, and renders a 0600 systemd EnvironmentFile from SSM (/kanzen/${env}/*) +
-# Secrets Manager (kanzen/${env}/*). The env-var names match the `${?VAR}` fallbacks in the backend's reference.conf, so
-# no application change is needed. Updating the app = publish a new tarball + restart (an ASG instance refresh).
-#
-# Validated by the CI `nixos-validate` job (a Linux Nix builder evaluates this module); the backend it runs is the
-# sandbox-complete service unchanged.
+# NixOS module — runs the Kanzen backend on an EC2 host (CLAUDE.md: EC2 autoscaling + NixOS).
+# #9: Pulls the exact immutable versioned release pinned in SSM `/kanzen/${env}/release-version`
+#     (`kanzen-backend-<git-sha>.txz`), verifies its `.sha256` digest before unpacking, and keeps
+#     `app.prev` on disk for instant host-level inspection/recovery alongside SSM rollback.
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.kanzen-backend;
@@ -47,28 +43,41 @@ in
         umask 077
         cd /var/lib/kanzen
 
-        # 1) pull the latest published release from S3 pkgs and unpack it
-        latest=$(aws s3 ls "s3://kanzen-${cfg.env}-pkgs/" | awk '{print $4}' | grep '\.txz$' | sort | tail -1)
-        test -n "$latest"
-        aws s3 cp "s3://kanzen-${cfg.env}-pkgs/$latest" release.txz
-        rm -rf app && mkdir -p app
-        tar -xJf release.txz -C app --strip-components=1
-
-        # 2) render the systemd EnvironmentFile from SSM (non-secret) + Secrets Manager (secret). The KEY names match the
-        #    ${?VAR} fallbacks in reference.conf; systemd reads each value to end-of-line (no quoting needed).
         ssm() { aws ssm get-parameter --name "/kanzen/${cfg.env}/$1" --query 'Parameter.Value' --output text; }
         sec() { aws secretsmanager get-secret-value --secret-id "kanzen/${cfg.env}/$1" --query 'SecretString' --output text; }
+
+        # 1) Read the pinned immutable release artifact from SSM (#9 — never lexical latest)
+        artifact="$(ssm release-version)"
+        test -n "$artifact"
+        if [ "$artifact" = "bootstrap" ]; then
+          echo "ERROR: /kanzen/${cfg.env}/release-version is still 'bootstrap'; publish a versioned release first." >&2
+          exit 1
+        fi
+
+        aws s3 cp "s3://kanzen-${cfg.env}-pkgs/$artifact" "$artifact"
+        aws s3 cp "s3://kanzen-${cfg.env}-pkgs/$artifact.sha256" "$artifact.sha256"
+        sha256sum -c "$artifact.sha256"
+
+        rm -rf app.next
+        mkdir -p app.next
+        tar -xJf "$artifact" -C app.next --strip-components=1
+        if [ -d app ]; then
+          rm -rf app.prev
+          mv app app.prev
+        fi
+        mv app.next app
+        rm -f "$artifact" "$artifact.sha256"
+
+        # 2) Render 0600 systemd EnvironmentFile from SSM + Secrets Manager
         {
           echo "KANZEN_ENV=${cfg.env}"
-          # Pin the conventional bind ports in prod — the reference.conf defaults are the local
-          # +20000 Docker ports. The ALB target group forwards to :8080 and health-checks :9990
-          # (terraform/kanzen/compute.tf), so the service must bind those here.
           echo "PORT=8080"
           echo "ADMIN_PORT=9990"
           echo "METRICS_PORT=9464"
           echo "PUBLIC_BASE_URL=$(ssm public-base-url)"
+          echo "CORS_ALLOWED_ORIGINS=$(ssm web-origin)"
           echo "COGNITO_ISSUER=$(ssm cognito/issuer)"
-          echo "COGNITO_AUDIENCE=$(ssm cognito/audience)"
+          echo "COGNITO_AUDIENCE=$(ssm cognito/audiences)"
           echo "COGNITO_JWKS_URI=$(ssm cognito/jwks-uri)"
           echo "S3_BUCKET=$(ssm s3/bucket)"
           echo "S3_REGION=$(ssm s3/region)"
@@ -76,7 +85,7 @@ in
           echo "DB_USER=$(ssm db/user)"
           echo "DB_PASSWORD=$(sec db-password)"
           echo "BLOB_SECRET=$(sec blob-secret)"
-          # override the dev-only defaults so prod talks to real AWS S3 via the EC2 instance role (no static keys)
+          # Prod/staging talks to real AWS S3 via EC2 instance IAM role (#7 DefaultCredentialsProvider)
           echo "S3_ENDPOINT="
           echo "S3_ACCESS_KEY="
           echo "S3_SECRET_KEY="
@@ -92,7 +101,6 @@ in
         ExecStart = "/var/lib/kanzen/app/bin/kanzen-backend";
         Restart = "on-failure";
         RestartSec = 5;
-        # hardening
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;

@@ -1,6 +1,19 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../services/auth", async (orig) => ({
+  ...(await orig<typeof import("../services/auth")>()),
+  getMe: vi.fn(async () => ({
+    userId: "u1",
+    name: "Flavian",
+    email: "flavian@kanzen.local",
+    role: "principal",
+    permissions: [{ resource: "*", field: null, level: "admin" }],
+    impersonatedBy: null,
+  })),
+}));
+
 import { App } from "../App";
 import { ThemeProvider } from "../theme/ThemeContext";
 import { AuthProvider } from "../state/AuthContext";
@@ -13,9 +26,9 @@ const seedSession = () => {
   );
 };
 
-const renderApp = () =>
-  render(
-    <QueryClientProvider client={new QueryClient()}>
+const renderApp = async () => {
+  const view = render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <AuthProvider>
         <ThemeProvider>
           <App />
@@ -23,6 +36,10 @@ const renderApp = () =>
       </AuthProvider>
     </QueryClientProvider>,
   );
+  await waitFor(() => expect(screen.getByTestId("theme-toggle")).toBeInTheDocument());
+  await screen.findByText("Inventory");
+  return view;
+};
 
 describe("Theme engine", () => {
   beforeEach(() => {
@@ -30,8 +47,8 @@ describe("Theme engine", () => {
     seedSession();
   });
 
-  it("defaults to kanzen, cycles kanzen -> light -> dark -> kanzen, and persists", () => {
-    const { container } = renderApp();
+  it("defaults to kanzen, cycles kanzen -> light -> dark -> kanzen, and persists", async () => {
+    const { container } = await renderApp();
     const root = container.querySelector("[data-theme]")!;
     expect(root.getAttribute("data-theme")).toBe("kanzen");
 
@@ -48,8 +65,8 @@ describe("Theme engine", () => {
     expect(localStorage.getItem("kanzen-theme")).toBe("kanzen");
   });
 
-  it("switches directly via the sidebar appearance quickbar", () => {
-    const { container } = renderApp();
+  it("switches directly via the sidebar appearance quickbar", async () => {
+    const { container } = await renderApp();
     const root = container.querySelector("[data-theme]")!;
 
     fireEvent.click(screen.getByTestId("theme-opt-dark"));
@@ -63,14 +80,14 @@ describe("Theme engine", () => {
     expect(root.getAttribute("data-theme")).toBe("kanzen");
   });
 
-  it("restores the saved theme on mount", () => {
+  it("restores the saved theme on mount", async () => {
     localStorage.setItem("kanzen-theme", "dark");
-    const { container, unmount } = renderApp();
+    const { container, unmount } = await renderApp();
     expect(container.querySelector("[data-theme]")!.getAttribute("data-theme")).toBe("dark");
     unmount();
 
     localStorage.setItem("kanzen-theme", "light");
-    const second = renderApp();
+    const second = await renderApp();
     expect(second.container.querySelector("[data-theme]")!.getAttribute("data-theme")).toBe("light");
   });
 });

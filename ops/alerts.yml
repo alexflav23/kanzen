@@ -1,0 +1,88 @@
+# Prometheus alerting rules for Kanzen (#10).
+# Scrapes `:9464 /metrics` on backend instances; each rule links to its section in `ops/RUNBOOKS.md`.
+groups:
+  - name: kanzen-availability-and-http
+    interval: 30s
+    rules:
+      - alert: KanzenBackendDown
+        expr: up{job="kanzen-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kanzen backend instance is unreachable"
+          description: "Prometheus cannot scrape {{ $labels.instance }} (:9464/metrics) or /ready is failing."
+          runbook: "ops/RUNBOOKS.md#1-availability--readiness-kanzenbackenddown--kanzennotready"
+
+      - alert: KanzenNotReady
+        expr: kanzen_readiness_status == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kanzen readiness probe failing (PostgreSQL or S3 degraded)"
+          description: "Instance {{ $labels.instance }} reports kanzen_readiness_status=0."
+          runbook: "ops/RUNBOOKS.md#1-availability--readiness-kanzenbackenddown--kanzennotready"
+
+      - alert: KanzenHighHttp5xxRate
+        expr: |
+          (
+            sum(rate(kanzen_http_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(kanzen_http_requests_total[5m])), 0.01)
+          ) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Kanzen HTTP 5xx error rate above 2%"
+          description: "5xx ratio over 5m is {{ $value | humanizePercentage }}."
+          runbook: "ops/RUNBOOKS.md#2-elevated-http-5xx--latency-kanzenhighhttp5xxrate"
+
+      - alert: KanzenHighHttpLatencyP95
+        expr: histogram_quantile(0.95, sum(rate(kanzen_http_request_duration_seconds_bucket[5m])) by (le)) > 1.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kanzen HTTP p95 latency above 1.5s"
+          runbook: "ops/RUNBOOKS.md#2-elevated-http-5xx--latency-kanzenhighhttp5xxrate"
+
+  - name: kanzen-queues-storage-and-backups
+    interval: 60s
+    rules:
+      - alert: KanzenOutboxBacklogGrowing
+        expr: kanzen_queue_backlog_rows{queue="outbox"} > 250
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional outbox backlog exceeds 250 undelivered events"
+          runbook: "ops/RUNBOOKS.md#3-queue--delivery-backlog-kanzenoutboxbackloggrowing--kanzendeliverydlqnonzero"
+
+      - alert: KanzenDeliveryDlqNonZero
+        expr: sum(kanzen_queue_backlog_rows{queue=~".*_dlq|.*_failed"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dead-letter / failed delivery rows present in outbound queues"
+          runbook: "ops/RUNBOOKS.md#3-queue--delivery-backlog-kanzenoutboxbackloggrowing--kanzendeliverydlqnonzero"
+
+      - alert: KanzenObjectStoreErrors
+        expr: increase(kanzen_s3_operations_total{outcome="error"}[5m]) > 2
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "S3 object store operations failing"
+          runbook: "ops/RUNBOOKS.md#4-object-storage-failures-kanzenobjectstoreerrors"
+
+      - alert: KanzenBackupStaleOrFailed
+        expr: (time() - kanzen_backup_last_success_timestamp_seconds) > 93600 or increase(kanzen_backup_jobs_total{outcome="error"}[24h]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No successful encrypted tenant backup in >26h or recent backup error"
+          runbook: "ops/RUNBOOKS.md#5-backup--restore-incidents-kanzenbackupstaleorfailed"

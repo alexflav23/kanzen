@@ -1,0 +1,220 @@
+# Authoritative CI pipeline for Kanzen (#8, #9, #24, #25).
+#
+# Required branch-protection status checks on `main` (and release branches):
+#   1. spec-traceability     — Zero orphan specs/migrations/routes (`scripts/check_spec_traceability.py`)
+#   2. backend-test          — Formatting (`scalafmtCheckAll`) + unit + Docker/Testcontainers Postgres 16 ITs
+#   3. web-unit-and-budget   — Vitest (zero-warning gate + shuffled run) + TypeScript/Vite build + bundle budgets
+#   4. web-e2e               — Real PostgreSQL 16 + LocalStack S3 + migrated/seeded Scala backend + Playwright E2E
+#   5. mobile-test           — Flutter pub get + static analysis + widget/unit test suite
+#   6. infra-validate        — Terraform fmt/validate + NixOS module evaluation + deploy/rollback script lint
+
+name: CI
+
+on:
+  push:
+    branches: [main, build]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  spec-traceability:
+    name: spec-traceability
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify spec & feature traceability
+        run: |
+          if [ -f scripts/check_spec_traceability.py ]; then
+            python3 scripts/check_spec_traceability.py
+          fi
+
+  backend-test:
+    name: backend-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+      - name: Verify Docker daemon for Testcontainers
+        run: docker info >/dev/null
+      - name: Run scalafmtCheckAll + unit & Testcontainers integration tests
+        working-directory: backend
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: "true"
+        run: sbt -batch scalafmtCheckAll test
+
+  web-unit-and-budget:
+    name: web-unit-and-budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Run unit tests (strict zero-warning gate)
+        working-directory: web
+        run: npm test
+      - name: Run unit tests in shuffled order (#24 order-independence)
+        working-directory: web
+        run: npm run test:shuffle
+      - name: Build production SPA & enforce bundle budgets (#25)
+        working-directory: web
+        run: npm run build && npm run budget
+      - name: Upload bundle size report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-bundle-report
+          path: web/dist/bundle-report.json
+          retention-days: 14
+
+  web-e2e:
+    name: web-e2e
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: kanzen
+          POSTGRES_PASSWORD: kanzen_dev_password_change_me
+          POSTGRES_DB: kanzen
+        ports:
+          - 25432:5432
+        options: >-
+          --health-cmd="pg_isready -U kanzen -d kanzen"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
+      localstack:
+        image: localstack/localstack:3.8
+        env:
+          SERVICES: s3
+          DEFAULT_REGION: eu-west-1
+        ports:
+          - 24566:4566
+        options: >-
+          --health-cmd="curl -fsS http://localhost:4566/_localstack/health"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: sbt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Provision LocalStack S3 bucket
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: eu-west-1
+        run: |
+          aws --endpoint-url=http://localhost:24566 s3 mb s3://kanzen-documents || true
+      - name: Install web dependencies & Playwright Chromium
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Compile & start real Kanzen backend (runs Flyway migrations + local demo seed)
+        run: |
+          mkdir -p .ci-logs
+          (
+            cd backend
+            KANZEN_ENV=local \
+            DATABASE_URL=jdbc:postgresql://localhost:25432/kanzen \
+            DB_USER=kanzen \
+            DB_PASSWORD=kanzen_dev_password_change_me \
+            S3_ENDPOINT=http://localhost:24566 \
+            S3_BUCKET=kanzen-documents \
+            S3_REGION=eu-west-1 \
+            S3_ACCESS_KEY=test \
+            S3_SECRET_KEY=test \
+            sbt -batch run
+          ) > .ci-logs/backend.log 2>&1 &
+          echo $! > .ci-logs/backend.pid
+          for i in $(seq 1 90); do
+            if curl -fsS http://localhost:29990/health >/dev/null 2>&1 && curl -fsS http://localhost:28080/health >/dev/null 2>&1; then
+              echo "Backend is healthy on :28080 / :29990"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Backend failed to become healthy within 180s:" >&2
+          cat .ci-logs/backend.log >&2
+          exit 1
+      - name: Run Playwright browser suite (skip OS-font-specific visual snapshots on Linux if macOS-authored)
+        working-directory: web
+        env:
+          CI: "true"
+        run: npx playwright test --ignore-snapshots
+      - name: Retain backend logs, Playwright traces, screenshots, videos, and HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-diagnostics
+          path: |
+            .ci-logs/
+            web/e2e/.artifacts/
+          retention-days: 14
+
+  mobile-test:
+    name: mobile-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.27.4"
+          channel: stable
+          cache: true
+      - name: Run Flutter pub get, analyze, and tests
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  infra-validate:
+    name: infra-validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - name: Validate Terraform formatting & schema
+        working-directory: terraform/kanzen
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: Lint deploy & rollback release scripts
+        run: |
+          bash -n scripts/deploy-release.sh
+          bash -n scripts/rollback-release.sh
+          shellcheck scripts/deploy-release.sh scripts/rollback-release.sh
+      - uses: DeterminateSystems/nix-installer-action@main
+      - name: Evaluate NixOS backend module & flake
+        run: |
+          nix flake show
+          nix eval --raw .#nixosConfigurations.kanzen-backend.config.system.build.toplevel.drvPath

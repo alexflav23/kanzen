@@ -67,3 +67,75 @@ variable "ssh_cidr_blocks" {
   type        = list(string)
   default     = []
 }
+
+variable "metrics_cidr_blocks" {
+  description = "Additional CIDRs (e.g. ops Prometheus scraper) allowed to scrape :9464 /metrics beyond vpc_cidr (#10)."
+  type        = list(string)
+  default     = []
+}
+
+variable "documents_object_lock_enabled" {
+  description = "Enable S3 Object Lock on the source documents bucket so write-once immutability is backed by S3 retention (#7)."
+  type        = bool
+  default     = true
+}
+
+variable "documents_retention_days" {
+  description = "Default S3 Object Lock GOVERNANCE retention period in days for source documents (default 2555 = 7 years, #7)."
+  type        = number
+  default     = 2555
+}
+
+variable "cognito_mfa_configuration" {
+  description = "Cognito pool MFA enforcement ('ON' requires TOTP authenticator for every password sign-in; #11)."
+  type        = string
+  default     = "ON"
+  validation {
+    condition     = contains(["ON", "OPTIONAL"], var.cognito_mfa_configuration)
+    error_message = "cognito_mfa_configuration must be ON or OPTIONAL."
+  }
+}
+
+variable "cognito_domain_prefix" {
+  description = "Optional custom Cognito Hosted UI prefix; defaults to `kanzen-<workspace>` (#11)."
+  type        = string
+  default     = ""
+}
+
+variable "google_oauth_client_id" {
+  description = "Optional Google Workspace OAuth2 client ID for federated Cognito SSO (#11)."
+  type        = string
+  default     = ""
+}
+
+variable "google_oauth_client_secret" {
+  description = "Optional Google Workspace OAuth2 client secret for federated Cognito SSO (#11)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "apple_services_id" {
+  description = "Optional Sign in with Apple Services ID for federated Cognito SSO (#11)."
+  type        = string
+  default     = ""
+}
+
+variable "apple_team_id" {
+  description = "Optional Apple Developer Team ID for Sign in with Apple (#11)."
+  type        = string
+  default     = ""
+}
+
+variable "apple_key_id" {
+  description = "Optional Apple Sign-In private key ID (#11)."
+  type        = string
+  default     = ""
+}
+
+variable "apple_private_key" {
+  description = "Optional Apple Sign-In private key PEM (#11)."
+  type        = string
+  default     = ""
+  sensitive   = true
+}

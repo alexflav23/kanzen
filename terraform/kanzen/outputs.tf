@@ -38,8 +38,18 @@ output "cognito_issuer" {
   value       = "https://cognito-idp.${var.region}.amazonaws.com/${aws_cognito_user_pool.main.id}"
 }
 
+output "cognito_hosted_domain" {
+  description = "Cognito Hosted UI domain for OAuth2 PKCE + federated Google/Apple SSO (#11)."
+  value       = "${aws_cognito_user_pool_domain.main.domain}.auth.${var.region}.amazoncognito.com"
+}
+
 output "cognito_web_client_id" {
   value = aws_cognito_user_pool_client.web.id
+}
+
+output "cognito_mobile_client_id" {
+  description = "Native Flutter PKCE Cognito app client ID (#11 / #23)."
+  value       = aws_cognito_user_pool_client.mobile.id
 }
 
 output "documents_bucket" {
@@ -53,4 +63,19 @@ output "pkgs_bucket" {
 output "web_bucket" {
   description = "S3 bucket the Vite build is synced to before CloudFront invalidation."
   value       = aws_s3_bucket.web.id
+}
+
+output "asg_name" {
+  description = "Backend Auto Scaling Group name for rolling instance refreshes (#9)."
+  value       = aws_autoscaling_group.app.name
+}
+
+output "alb_target_group_arn" {
+  description = "ALB target group ARN for target-health verification during deploy/rollback (#9)."
+  value       = aws_lb_target_group.app.arn
+}
+
+output "release_version_ssm_param" {
+  description = "SSM parameter holding the pinned immutable backend release artifact name (#9)."
+  value       = aws_ssm_parameter.release_version.name
 }

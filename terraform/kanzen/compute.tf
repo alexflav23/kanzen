@@ -34,6 +34,11 @@ data "aws_iam_policy_document" "app" {
     actions   = ["ssm:GetParameter", "ssm:GetParametersByPath", "secretsmanager:GetSecretValue"]
     resources = ["arn:aws:ssm:${var.region}:*:parameter/kanzen/${local.env}/*", "arn:aws:secretsmanager:${var.region}:*:secret:kanzen/${local.env}/*"]
   }
+  statement {
+    sid       = "OutboundEmailSes"
+    actions   = ["ses:SendEmail", "ses:SendRawEmail"]
+    resources = ["*"]
+  }
 }
 
 resource "aws_iam_role_policy" "app" {
@@ -80,11 +85,13 @@ resource "aws_lb_target_group" "app" {
   vpc_id   = aws_vpc.main.id
 
   health_check {
-    path     = "/health"
-    port     = "9990" # admin server
-    matcher  = "200"
-    interval = 15
-    timeout  = 5
+    path                = "/ready"
+    port                = "9990" # admin server readiness check (DB + object store, #10)
+    matcher             = "200"
+    interval            = 15
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
   }
   lifecycle { create_before_destroy = true }
 }
@@ -114,6 +121,14 @@ resource "aws_autoscaling_group" "app" {
   launch_template {
     id      = aws_launch_template.app.id
     version = "$Latest"
+  }
+
+  instance_refresh {
+    strategy = "Rolling"
+    preferences {
+      min_healthy_percentage = 50
+      instance_warmup        = 60
+    }
   }
 
   tag {

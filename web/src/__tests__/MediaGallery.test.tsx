@@ -56,6 +56,7 @@ describe("MediaGallery", () => {
 
   it("ignores non-image files", async () => {
     renderGallery();
+    await screen.findByRole("img", { name: "fridge.jpg" });
     const input = screen.getByLabelText("Upload photos") as HTMLInputElement;
     const pdf = new File(["x"], "receipt.pdf", { type: "application/pdf" });
     fireEvent.change(input, { target: { files: [pdf] } });

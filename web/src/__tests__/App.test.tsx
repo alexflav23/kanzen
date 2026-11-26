@@ -34,10 +34,11 @@ const renderApp = () =>
   );
 
 describe("App shell", () => {
-  it("shows the Kanzen brand + the signed-in persona", () => {
+  it("shows the Kanzen brand + the signed-in persona", async () => {
     (getMe as Mock).mockResolvedValue(me([{ resource: "*", field: null, level: "admin" }]));
     renderApp();
     const nav = within(screen.getByRole("navigation", { name: "Primary" }));
+    expect(await nav.findByText("Inventory")).toBeInTheDocument();
     expect(nav.getByText("Kanzen")).toBeInTheDocument(); // brand in the sidebar (the boot splash also shows the wordmark)
     expect(nav.getByText("Flavian")).toBeInTheDocument();
     expect(nav.getByText("Sign out")).toBeInTheDocument();

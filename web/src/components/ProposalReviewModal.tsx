@@ -1,5 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import { useEffect } from "react";
+import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { colors, radius } from "../styles/tokens.stylex";
 import { AgentRibbon } from "./AgentRibbon";
@@ -7,6 +7,7 @@ import { Check, X } from "./icons";
 import { Loading, ErrorState } from "./states";
 import { useAuth } from "../state/AuthContext";
 import { proposalDetail } from "../services/collabInbox";
+import { useFocusTrap } from "./useFocusTrap";
 
 function money(minor: number | null | undefined, currency: string | null | undefined): string {
   if (minor == null) return "—";
@@ -28,18 +29,15 @@ export function ProposalReviewModal(props: {
 }) {
   const { proposalId, onConfirm, onDismiss, onClose, confirming } = props;
   const { token } = useAuth();
+  const modalRef = useRef<HTMLDivElement>(null);
   const q = useQuery({ queryKey: ["proposal-detail", proposalId, token], queryFn: () => proposalDetail(proposalId, token) });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useFocusTrap({ open: true, containerRef: modalRef, onEscape: onClose });
 
   const d = q.data;
   return (
     <div {...stylex.props(styles.overlay)} role="dialog" aria-modal="true" aria-label="Review suggestion" onClick={onClose}>
-      <div {...stylex.props(styles.modal)} onClick={(e) => e.stopPropagation()} data-testid="proposal-modal">
+      <div ref={modalRef} tabIndex={-1} {...stylex.props(styles.modal)} onClick={(e) => e.stopPropagation()} data-testid="proposal-modal">
         {q.isPending ? <Loading /> : q.isError || !d ? <ErrorState error={q.error} /> : (
           <>
             <div {...stylex.props(styles.head)}>

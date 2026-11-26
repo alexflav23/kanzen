@@ -163,8 +163,8 @@ export function Inbox() {
   };
 
   const threads = threadsQ.data ?? [];
-  const railItem = (label: string, on: boolean, onClick: () => void, testId = "inbox-rail-item") => (
-    <button type="button" {...stylex.props(styles.railItem, on && styles.railItemOn)} onClick={onClick} data-testid={testId} aria-current={on ? "true" : undefined}>
+  const railItem = (key: string, label: string, on: boolean, onClick: () => void, testId = "inbox-rail-item") => (
+    <button key={key} type="button" {...stylex.props(styles.railItem, on && styles.railItemOn)} onClick={onClick} data-testid={testId} aria-current={on ? "true" : undefined}>
       <span {...stylex.props(styles.railGrow)}>{label}</span>
     </button>
   );
@@ -201,9 +201,9 @@ export function Inbox() {
         <div {...stylex.props(styles.pane)} data-testid="inbox-pane">
           <nav {...stylex.props(styles.rail)} aria-label="Folders">
             <div {...stylex.props(styles.railSection)}>Folders</div>
-            {FOLDERS.map(([f, label]) => railItem(label, railSel === f, () => { setSelected(null); setRailSel(f); }, `folder-${f}`))}
+            {FOLDERS.map(([f, label]) => railItem(f, label, railSel === f, () => { setSelected(null); setRailSel(f); }, `folder-${f}`))}
             <div {...stylex.props(styles.railSection)}>Views</div>
-            {railItem("Assigned to me", railSel === "mine", () => { setSelected(null); setRailSel("mine"); }, "view-mine")}
+            {railItem("mine", "Assigned to me", railSel === "mine", () => { setSelected(null); setRailSel("mine"); }, "view-mine")}
           </nav>
 
           <div {...stylex.props(styles.listCol)}>

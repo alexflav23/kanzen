@@ -65,9 +65,9 @@ test("the agenda lists the seeded events and the category filter narrows it", as
   await expect(page.getByText("Plumber visit · Wardian")).toBeHidden();
 });
 
-test("New event creates an event that appears (today → today's cell)", async ({ page }) => {
-  const title = `E2E Event ${Date.now()}`;
-  await page.goto("/calendar");
+test("New event creates an event that appears (today → today's cell)", async ({ page, isolatedWorkspace, ns }) => {
+  const title = ns("E2E Event");
+  await isolatedWorkspace.open(page, "/calendar");
   await page.getByRole("button", { name: "New event" }).click();
   const modal = page.getByTestId("new-event");
   await expect(modal).toBeVisible();
