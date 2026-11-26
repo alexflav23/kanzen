@@ -1,22 +1,21 @@
 package com.kanzen.events
 
 import cats.syntax.all._
-import com.kanzen.authz.{Authz, Authorizer}
+import com.kanzen.authz.{Authorizer, Authz}
 import com.kanzen.notify.{NotificationRepo, Subscription, SubscriptionRepo}
 import doobie.ConnectionIO
-import io.circe.Json
 
 import java.util.UUID
 
 /** F34 — fans a domain event out to in-app notifications (+ push/email channels, mocked in sandbox) for every matching
-  * subscription, **honouring F02 at delivery** (AC5): a recipient is never told about a subject they cannot read. The
-  * fan-out is idempotent (dedup by event+user), so redelivery never double-notifies.
+  * subscription **in the same tenant**, **honouring F02 at delivery** (AC5): a recipient is never told about a subject
+  * they cannot read, and events never cross tenant boundaries.
   */
 object NotificationFanout extends Consumer {
   val name = "NotificationFanout"
 
   /** The F02 resource a recipient must be able to read to be told about this event. `None` ⇒ a platform event with no
-    * subject gate (everyone subscribed may receive it).
+    * subject gate (everyone subscribed in the tenant may receive it).
     */
   private def gateResource(eventType: String): Option[String] =
     eventType.takeWhile(_ != '.') match {
@@ -46,12 +45,15 @@ object NotificationFanout extends Consumer {
     val gate = gateResource(evt.eventType)
 
     ownerId match {
-      case None => ().pure[ConnectionIO] // not a unified envelope (low-level emit) — nothing to fan out
+      case None => ().pure[ConnectionIO]
       case Some(owner) =>
         for {
-          subs <- SubscriptionRepo.matching(evt.eventType)
-          // resolve each distinct role's authorizer once
-          byRole <- subs.map(_.role).distinct.traverse(r => Authz.authorizer(r).map(r -> _)).map(_.toMap)
+          subs <- SubscriptionRepo.matching(evt.eventType, evt.tenantId)
+          byRole <- subs
+            .map(_.role)
+            .distinct
+            .traverse(r => Authz.authorizer(r, evt.tenantId).map(r -> _))
+            .map(_.toMap)
           _ <- subs.traverse_(s => fanOne(evt, owner, subjType, subjId, gate, s, byRole))
         } yield ()
     }
@@ -67,17 +69,26 @@ object NotificationFanout extends Consumer {
       byRole: Map[String, Authorizer]
   ): ConnectionIO[Unit] = {
     val visible = gate.forall(res => byRole.get(s.role).exists(_.canRead(res)))
-    if (!visible) ().pure[ConnectionIO] // F02: recipient can't see the subject → no notification (AC5)
+    if (!visible) ().pure[ConnectionIO]
     else
       NotificationRepo
-        .insert(s.userId, owner, evt.id, evt.eventType, title(evt.eventType), None, subjType, subjId, s.channels)
-        .void // channels recorded; real APNs/FCM/SES delivery is infra (deferred)
+        .insert(
+          s.userId,
+          owner,
+          evt.id,
+          evt.eventType,
+          title(evt.eventType),
+          None,
+          subjType,
+          subjId,
+          s.channels,
+          evt.tenantId
+        )
+        .void
   }
 }
 
-/** The standard sandbox consumer set wired into the relay (more land with their features: SearchIndexer F28,
-  * LedgerPoster F18, ReminderScheduler F11).
-  */
+/** The standard sandbox consumer set wired into the relay. */
 object Consumers {
   val sandbox: List[Consumer] =
     List(NotificationFanout, com.kanzen.index.IndexConsumer, com.kanzen.calendar.CalendarSyncConsumer)

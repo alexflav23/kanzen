@@ -2,13 +2,24 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
-import com.kanzen.wealth.{Holding, InvestmentRepo, InvestmentService, QuoteRefresher, Security, StubQuoteSource}
+import com.kanzen.wealth.{
+  Holding,
+  InvestmentRepo,
+  InvestmentService,
+  QuoteRefresher,
+  Security,
+  StubQuoteSource,
+  WealthRepo
+}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -67,89 +78,188 @@ object Investments {
   private val createA = Actions.byKey("wealth:create")
   private val editA = Actions.byKey("wealth:edit")
 
-  private def principal[A](p: Principal, action: Action = viewA)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
+  private def principalRead[A](p: Principal)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
-      .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a => if (a.can(viewA)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
+
+  private def principalWrite[A](
+      p: Principal,
+      action: Action,
+      auditAction: String,
+      targetType: String,
+      targetId: Option[UUID] = None,
+      deniedDetail: Json = Json.obj()
+  )(q: ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a =>
+        if (a.can(action)) q
+        else MutationBoundary.deny(p, auditAction, targetType, targetId, deniedDetail, forbidden)
+      )
 
   def securities(xa: Transactor[IO], p: Principal): IO[Out[List[SecurityView]]] =
-    principal(p)(InvestmentRepo.securities.map(_.map(sv))).transact(xa)
+    principalRead(p)(InvestmentRepo.securities(p.tenantId).map(_.map(sv))).transact(xa)
+
   def createSecurity(xa: Transactor[IO], p: Principal, r: CreateSecurityReq): IO[Out[SecurityView]] =
     if (r.symbol.trim.isEmpty) IO.pure(Left(badReq("symbol required")))
     else
-      principal(p, createA)(
-        InvestmentRepo
-          .createSecurity(r.symbol, r.name, r.currency.getOrElse("GBP"), r.assetClass.getOrElse("equity"))
-          .map(id => SecurityView(id, r.symbol, r.name, r.currency.getOrElse("GBP"), r.assetClass.getOrElse("equity")))
+      principalWrite(
+        p,
+        createA,
+        "investment.security.create",
+        "security",
+        deniedDetail = Json.obj("symbol" -> r.symbol.asJson)
+      )(
+        MutationBoundary
+          .auditedResult(p, "investment.security.create", "security")(
+            InvestmentRepo
+              .createSecurity(
+                r.symbol,
+                r.name,
+                r.currency.getOrElse("GBP"),
+                r.assetClass.getOrElse("equity"),
+                Some(p.tenantId)
+              )
+              .map(id =>
+                SecurityView(id, r.symbol, r.name, r.currency.getOrElse("GBP"), r.assetClass.getOrElse("equity"))
+              )
+          )(
+            targetIdOf = v => Some(v.id),
+            detailOf = v => Json.obj("symbol" -> v.symbol.asJson, "currency" -> v.currency.asJson)
+          )
+          .map(Right(_): Out[SecurityView])
       ).transact(xa)
 
   def setPrice(xa: Transactor[IO], p: Principal, securityId: UUID, r: PriceReq): IO[Out[Ok]] = {
-    val tx = for {
-      a <- Authz.forUser(p.userId, p.role)
-      exists <- InvestmentRepo.securityExists(securityId)
-      res <-
-        if (!a.can(editA)) (Left(forbidden): Out[Ok]).pure[ConnectionIO]
-        else if (!exists) (Left(notFound): Out[Ok]).pure[ConnectionIO]
-        else
-          InvestmentRepo
-            .setPrice(securityId, r.priceMinor, r.asOf.getOrElse(LocalDate.now()))
-            .as(Right(Ok(securityId)): Out[Ok])
-    } yield res
-    tx.transact(xa)
+    val asOf = r.asOf.getOrElse(LocalDate.now())
+    principalWrite(
+      p,
+      editA,
+      "investment.security.price",
+      "security",
+      Some(securityId),
+      Json.obj("priceMinor" -> r.priceMinor.asJson)
+    )(
+      InvestmentRepo.securityExists(securityId, p.tenantId).flatMap {
+        case false => (Left(notFound): Out[Ok]).pure[ConnectionIO]
+        case true =>
+          MutationBoundary
+            .audited(
+              p,
+              "investment.security.price",
+              "security",
+              Some(securityId),
+              Json.obj("priceMinor" -> r.priceMinor.asJson, "asOf" -> asOf.toString.asJson)
+            )(InvestmentRepo.setPrice(securityId, r.priceMinor, asOf).as(Ok(securityId)))
+            .map(Right(_): Out[Ok])
+      }
+    ).transact(xa)
   }
 
   def buy(xa: Transactor[IO], p: Principal, r: BuyReq): IO[Out[Ok]] =
     if (r.quantity <= 0) IO.pure(Left(badReq("quantity must be > 0")))
     else
-      principal(p)(
-        InvestmentRepo
-          .buy(
-            p.userId,
-            r.entityId,
-            r.securityId,
-            r.quantity,
-            r.costBasisMinor,
-            r.acquiredOn.getOrElse(LocalDate.now())
-          )
-          .map(Ok)
+      principalWrite(
+        p,
+        editA,
+        "investment.buy",
+        "investment_lot",
+        deniedDetail = Json.obj("entityId" -> r.entityId.asJson, "securityId" -> r.securityId.asJson)
+      )(
+        for {
+          entityOk <- WealthRepo.entityOwnedBy(r.entityId, p.userId, p.tenantId)
+          secOk <- InvestmentRepo.securityExists(r.securityId, p.tenantId)
+          res <-
+            if (!entityOk || !secOk) (Left(notFound): Out[Ok]).pure[ConnectionIO]
+            else
+              MutationBoundary
+                .auditedResult(p, "investment.buy", "investment_lot")(
+                  InvestmentRepo
+                    .buy(
+                      p.userId,
+                      r.entityId,
+                      r.securityId,
+                      r.quantity,
+                      r.costBasisMinor,
+                      r.acquiredOn.getOrElse(LocalDate.now()),
+                      p.tenantId
+                    )
+                    .map(Ok)
+                )(
+                  targetIdOf = ok => Some(ok.id),
+                  detailOf = _ =>
+                    Json.obj(
+                      "entityId" -> r.entityId.asJson,
+                      "securityId" -> r.securityId.asJson,
+                      "quantity" -> r.quantity.asJson,
+                      "costBasisMinor" -> r.costBasisMinor.asJson
+                    )
+                )
+                .map(Right(_): Out[Ok])
+        } yield res
       ).transact(xa)
 
   /** FIFO sell across open lots → realised gain = proceeds − cost of the closed quantity. */
   def sell(xa: Transactor[IO], p: Principal, r: SellReq): IO[Out[SellResult]] = {
     if (r.quantity <= 0) IO.pure(Left(badReq("quantity must be > 0")))
     else {
-      val tx = for {
-        a <- Authz.forUser(p.userId, p.role)
-        lots <- InvestmentRepo.openLots(r.entityId, r.securityId)
-        res <-
-          if (!a.can(editA)) (Left(forbidden): Out[SellResult]).pure[ConnectionIO]
-          else {
-            val available = lots.map(_.quantity).sum
-            if (available + 1e-9 < r.quantity)
-              (Left(conflict(s"only $available units held")): Out[SellResult]).pure[ConnectionIO]
-            else {
-              val allocations = InvestmentService.fifoClose(lots, r.quantity)
-              val on = r.on.getOrElse(LocalDate.now())
-              allocations
-                .traverse { case (lotId, qtyClosed, costClosed) =>
-                  val proceedsForQty = math.round(r.proceedsMinor * (qtyClosed / r.quantity))
-                  val gain = proceedsForQty - costClosed
-                  InvestmentRepo.closeLot(lotId, qtyClosed, proceedsForQty, gain, on).as((qtyClosed, costClosed, gain))
+      principalWrite(
+        p,
+        editA,
+        "investment.sell",
+        "security",
+        Some(r.securityId),
+        Json.obj("entityId" -> r.entityId.asJson, "quantity" -> r.quantity.asJson)
+      )(
+        for {
+          entityOk <- WealthRepo.entityOwnedBy(r.entityId, p.userId, p.tenantId)
+          secOk <- InvestmentRepo.securityExists(r.securityId, p.tenantId)
+          res <-
+            if (!entityOk || !secOk) (Left(notFound): Out[SellResult]).pure[ConnectionIO]
+            else
+              InvestmentRepo.openLots(r.entityId, r.securityId, p.tenantId).flatMap { lots =>
+                val available = lots.map(_.quantity).sum
+                if (available + 1e-9 < r.quantity)
+                  (Left(conflict(s"only $available units held")): Out[SellResult]).pure[ConnectionIO]
+                else {
+                  val allocations = InvestmentService.fifoClose(lots, r.quantity)
+                  val on = r.on.getOrElse(LocalDate.now())
+                  MutationBoundary
+                    .auditedResult(p, "investment.sell", "security")(
+                      allocations
+                        .traverse { case (lotId, qtyClosed, costClosed) =>
+                          val proceedsForQty = math.round(r.proceedsMinor * (qtyClosed / r.quantity))
+                          val gain = proceedsForQty - costClosed
+                          InvestmentRepo
+                            .closeLot(lotId, qtyClosed, proceedsForQty, gain, on, p.tenantId)
+                            .as((qtyClosed, costClosed, gain))
+                        }
+                        .map { parts =>
+                          val cost = parts.map(_._2).sum
+                          val gain = parts.map(_._3).sum
+                          SellResult(r.quantity, r.proceedsMinor, cost, gain)
+                        }
+                    )(
+                      targetIdOf = _ => Some(r.securityId),
+                      detailOf = sr =>
+                        Json.obj(
+                          "entityId" -> r.entityId.asJson,
+                          "quantitySold" -> sr.quantitySold.asJson,
+                          "proceedsMinor" -> sr.proceedsMinor.asJson,
+                          "realizedGainMinor" -> sr.realizedGainMinor.asJson
+                        )
+                    )
+                    .map(Right(_): Out[SellResult])
                 }
-                .map { parts =>
-                  val cost = parts.map(_._2).sum
-                  val gain = parts.map(_._3).sum
-                  Right(SellResult(r.quantity, r.proceedsMinor, cost, gain)): Out[SellResult]
-                }
-            }
-          }
-      } yield res
-      tx.transact(xa)
+              }
+        } yield res
+      ).transact(xa)
     }
   }
 
   def holdings(xa: Transactor[IO], p: Principal, entity: Option[UUID]): IO[Out[List[HoldingView]]] =
-    principal(p)(InvestmentRepo.holdings(p.userId, entity).map(_.map(hv))).transact(xa)
+    principalRead(p)(InvestmentRepo.holdings(p.userId, entity, p.tenantId).map(_.map(hv))).transact(xa)
 
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()
@@ -199,10 +309,22 @@ object Investments {
   // F40 — refresh every security's quote through the market-data seam (StubQuoteSource now; a real quotes API later).
   final case class RefreshResult(updated: Int)
   def refreshQuotes(xa: Transactor[IO], p: Principal): IO[Out[RefreshResult]] =
-    Authz.forUser(p.userId, p.role).transact(xa).flatMap { a =>
-      if (!a.can(editA)) IO.pure(Left(forbidden): Out[RefreshResult])
-      else QuoteRefresher.refreshAll(xa, StubQuoteSource).map(n => Right(RefreshResult(n)))
+    Authz.forUser(p.userId, p.role, p.tenantId).transact(xa).flatMap { a =>
+      if (!a.can(editA))
+        MutationBoundary
+          .deny[ApiError, RefreshResult](p, "investment.refresh_quotes", "security_quotes", err = forbidden)
+          .transact(xa)
+      else
+        QuoteRefresher.refreshAll(xa, StubQuoteSource).flatMap { n =>
+          MutationBoundary
+            .audited(p, "investment.refresh_quotes", "security_quotes", None, Json.obj("updated" -> n.asJson))(
+              RefreshResult(n).pure[ConnectionIO]
+            )
+            .transact(xa)
+            .map(Right(_): Out[RefreshResult])
+        }
     }
+
   val refreshEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
     .in("api" / "investments" / "refresh-quotes")

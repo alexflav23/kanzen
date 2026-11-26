@@ -3,6 +3,7 @@ package com.kanzen.api
 import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.property.PropertyRepo
@@ -10,7 +11,9 @@ import com.kanzen.vendor.{Vendor, VendorRepo}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -20,10 +23,7 @@ import sttp.tapir.server.ServerEndpoint
 import java.time.LocalDate
 import java.util.UUID
 
-/** F09 — vendors & contacts, with property-scoped approval (F02). Principal/Manager write; Staff read only vendors
-  * approved for a property in their scope. A vendor is assignable only while its insurance is current (selectable
-  * list).
-  */
+/** F09 — vendors & contacts, with property-scoped approval (F02), strictly scoped to `p.tenantId`. */
 object Vendors {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -60,12 +60,14 @@ object Vendors {
 
   def list(xa: Transactor[IO], p: Principal): IO[Out[List[VendorView]]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedIds(p)
       rows <-
         if (!authz.can(Actions.byKey("vendor:view"))) List.empty[Vendor].pure[ConnectionIO]
         else if (p.role == "staff")
-          NonEmptyList.fromList(scoped.toList).fold(List.empty[Vendor].pure[ConnectionIO])(VendorRepo.listForProperties)
+          NonEmptyList
+            .fromList(scoped.toList)
+            .fold(List.empty[Vendor].pure[ConnectionIO])(nel => VendorRepo.listForProperties(nel, p.tenantId))
         else VendorRepo.listAll(p.tenantId)
     } yield if (!authz.can(Actions.byKey("vendor:view"))) Left(forbidden) else Right(rows.map(view))
     tx.transact(xa)
@@ -73,10 +75,10 @@ object Vendors {
 
   def detail(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[VendorDetail]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedIds(p)
       vendor <- VendorRepo.find(id, p.tenantId)
-      props <- vendor.fold(List.empty[UUID].pure[ConnectionIO])(v => VendorRepo.propertiesOf(v.id))
+      props <- vendor.fold(List.empty[UUID].pure[ConnectionIO])(v => VendorRepo.propertiesOf(v.id, p.tenantId))
     } yield
       if (!authz.can(Actions.byKey("vendor:view"))) Left(forbidden)
       else
@@ -84,52 +86,84 @@ object Vendors {
           case None => Left(notFound)
           case Some(v) =>
             val approvedInScope = props.exists(scoped.contains)
-            if (p.role == "staff" && !approvedInScope) Left(forbidden) // not approved for any of their properties
+            if (p.role == "staff" && !approvedInScope) Left(forbidden)
             else Right(VendorDetail(view(v), props))
         }
     tx.transact(xa)
   }
 
   def create(xa: Transactor[IO], p: Principal, req: CreateReq): IO[Out[VendorView]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("vendor:create"))) (Left(forbidden): Out[VendorView]).pure[ConnectionIO]
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+      if (!authz.can(Actions.byKey("vendor:create")))
+        MutationBoundary.deny[ApiError, VendorView](
+          p,
+          "vendor.create",
+          "vendor",
+          detail = Json.obj("name" -> req.name.asJson),
+          err = forbidden
+        )
       else
-        VendorRepo
-          .insert(
-            p.userId,
-            p.tenantId,
-            req.name,
-            req.`type`.getOrElse("business"),
-            req.trade,
-            req.ndaUntil,
-            req.insuranceUntil,
-            req.rating
+        MutationBoundary
+          .auditedResult(p, "vendor.create", "vendor")(
+            VendorRepo
+              .insert(
+                p.userId,
+                p.tenantId,
+                req.name,
+                req.`type`.getOrElse("business"),
+                req.trade,
+                req.ndaUntil,
+                req.insuranceUntil,
+                req.rating
+              )
+              .map(view)
+          )(
+            targetIdOf = v => Some(v.id),
+            detailOf = v => Json.obj("name" -> v.name.asJson, "trade" -> v.trade.asJson)
           )
-          .map(v => Right(view(v)): Out[VendorView])
+          .map(Right(_): Out[VendorView])
     }
     tx.transact(xa)
   }
 
   def approve(xa: Transactor[IO], p: Principal, vendorId: UUID, propertyId: UUID): IO[Out[OkResult]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedIds(p)
       vendor <- VendorRepo.find(vendorId, p.tenantId)
       res <-
-        if (!authz.can(Actions.byKey("vendor:edit"))) (Left(forbidden): Out[OkResult]).pure[ConnectionIO]
+        if (!authz.can(Actions.byKey("vendor:edit")))
+          MutationBoundary.deny[ApiError, OkResult](
+            p,
+            "vendor.approve_property",
+            "vendor",
+            Some(vendorId),
+            Json.obj("propertyId" -> propertyId.asJson),
+            forbidden
+          )
         else if (vendor.isEmpty) (Left(notFound): Out[OkResult]).pure[ConnectionIO]
         else if (!scoped.contains(propertyId)) (Left(notFound): Out[OkResult]).pure[ConnectionIO]
-        else VendorRepo.approveForProperty(vendorId, propertyId).as(Right(OkResult(true)): Out[OkResult])
+        else
+          MutationBoundary
+            .audited(
+              p,
+              "vendor.approve_property",
+              "vendor",
+              Some(vendorId),
+              Json.obj("propertyId" -> propertyId.asJson)
+            )(VendorRepo.approveForProperty(vendorId, propertyId, p.tenantId).as(OkResult(true)))
+            .map(Right(_): Out[OkResult])
     } yield res
     tx.transact(xa)
   }
 
   def selectable(xa: Transactor[IO], p: Principal, propertyId: UUID): IO[Out[List[VendorView]]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedIds(p)
       rows <-
-        if (authz.can(Actions.byKey("vendor:view")) && scoped.contains(propertyId)) VendorRepo.selectableFor(propertyId)
+        if (authz.can(Actions.byKey("vendor:view")) && scoped.contains(propertyId))
+          VendorRepo.selectableFor(propertyId, p.tenantId)
         else List.empty[Vendor].pure[ConnectionIO]
     } yield
       if (!authz.can(Actions.byKey("vendor:view"))) Left(forbidden)

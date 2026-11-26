@@ -2,14 +2,16 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
+import com.kanzen.events.Events
 import com.kanzen.lists.{ListItem, ListRepo, ShoppingList}
 import com.kanzen.people.{AssigneeScope, PeopleRepo}
+import com.kanzen.property.PropertyRepo
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
 import io.circe.Json
 import io.circe.generic.auto._
 import io.circe.syntax._
@@ -23,7 +25,7 @@ import java.time.LocalDate
 import java.util.UUID
 
 /** F08 — shopping lists + items. Staff propose (non-recurring proposals need approval); Manager/Principal manage +
-  * approve. Items carry a buy URL (never a payment).
+  * approve. Items carry a buy URL (never a payment). Strictly scoped to `p.tenantId`.
   */
 object Lists {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -102,8 +104,6 @@ object Lists {
     (StatusCode.Forbidden, ApiError(403, "forbidden", "no access to lists"))
   private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such list item."))
 
-  // F02 v2 — list actions (view/create/edit + the operational verbs approve/order). `write` defaults to list:edit;
-  // specific endpoints pass their own verb so a permission set can grant e.g. order-only without edit.
   private val viewA = Actions.byKey("list:view")
   private val editA = Actions.byKey("list:edit")
   private val createA = Actions.byKey("list:create")
@@ -112,135 +112,220 @@ object Lists {
 
   private def read[A](p: Principal, q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a => if (a.can(viewA)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
-  private def write[A](p: Principal, q: ConnectionIO[A], action: Action = editA): ConnectionIO[Out[A]] =
+
+  private def write[A](
+      p: Principal,
+      auditAction: String,
+      targetType: String,
+      targetId: Option[UUID] = None,
+      deniedDetail: Json = Json.obj(),
+      action: Action = editA
+  )(q: ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
-      .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a =>
+        if (a.can(action)) q
+        else MutationBoundary.deny(p, auditAction, targetType, targetId, deniedDetail, forbidden)
+      )
 
   // Staff are scoped to runs assigned to them (or unassigned in their property); Manager/Principal see all.
   private def staffScope(p: Principal): ConnectionIO[Option[AssigneeScope]] =
-    if (p.role == "staff") PeopleRepo.assigneeScope(p.userId) else Option.empty[AssigneeScope].pure[ConnectionIO]
+    if (p.role == "staff") PeopleRepo.assigneeScope(p.userId, p.tenantId)
+    else Option.empty[AssigneeScope].pure[ConnectionIO]
 
   def lists(xa: Transactor[IO], p: Principal): IO[Out[List[ListView]]] =
     read(p, staffScope(p).flatMap(sc => ListRepo.lists(p.tenantId, sc)).map(_.map(lv))).transact(xa)
+
   def createList(xa: Transactor[IO], p: Principal, r: CreateListReq): IO[Out[ListView]] =
     write(
       p,
-      ListRepo
-        .createList(p.tenantId, r.propertyId, r.name, r.vendor)
-        .flatMap(id =>
-          EventRepo
-            .emit(
-              Envelope(
-                Events.ListItem.ListCreated,
-                Actor.user(p.userId),
-                Subject("list", id),
-                p.userId,
-                r.propertyId,
-                Json.obj("name" -> r.name.asJson)
+      "list.create",
+      "list",
+      deniedDetail = Json.obj("name" -> r.name.asJson),
+      action = createA
+    )(
+      r.propertyId
+        .fold(true.pure[ConnectionIO])(pid => PropertyRepo.findProperty(pid, p.tenantId).map(_.isDefined))
+        .flatMap {
+          case false => (Left(notFound): Out[ListView]).pure[ConnectionIO]
+          case true =>
+            MutationBoundary
+              .auditedResult(p, "list.create", "list")(
+                ListRepo
+                  .createList(p.tenantId, r.propertyId, r.name, r.vendor)
+                  .map(id =>
+                    ListView(id, r.name, r.vendor, r.propertyId, "grocery", None, None, "active", "normal", None)
+                  )
+              )(
+                targetIdOf = v => Some(v.id),
+                detailOf = v => Json.obj("name" -> v.name.asJson, "vendor" -> v.vendor.asJson),
+                emitEventOf =
+                  v => Some((Events.ListItem.ListCreated, v.id, r.propertyId, Json.obj("name" -> r.name.asJson)))
               )
-            )
-            .as(ListView(id, r.name, r.vendor, r.propertyId, "grocery", None, None, "active", "normal", None))
-        ),
-      createA
+              .map(Right(_): Out[ListView])
+        }
     ).transact(xa)
 
   /** Reconfigure a list (Manager+). */
   def update(xa: Transactor[IO], p: Principal, listId: UUID, r: EditListReq): IO[Out[ListView]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       exists <- ListRepo.listExists(listId, p.tenantId)
       res <-
-        if (!authz.can(editA)) (Left(forbidden): Out[ListView]).pure[ConnectionIO]
+        if (!authz.can(editA))
+          MutationBoundary.deny[ApiError, ListView](
+            p,
+            "list.update",
+            "list",
+            Some(listId),
+            Json.obj("name" -> r.name.asJson),
+            forbidden
+          )
         else if (!exists) (Left(notFound): Out[ListView]).pure[ConnectionIO]
         else {
           val pr = normPriority(r.priority)
-          ListRepo
-            .update(listId, r.name, r.propertyId, r.vendor, r.cycle, r.nextOrder, r.`type`, pr, r.assigneeId)
-            .as(
-              Right(
-                ListView(
+          MutationBoundary
+            .audited(
+              p,
+              "list.update",
+              "list",
+              Some(listId),
+              Json.obj("name" -> r.name.asJson, "type" -> r.`type`.asJson, "priority" -> pr.asJson)
+            )(
+              ListRepo
+                .update(
                   listId,
                   r.name,
-                  r.vendor,
                   r.propertyId,
-                  r.`type`,
+                  r.vendor,
                   r.cycle,
                   r.nextOrder,
-                  "active",
+                  r.`type`,
                   pr,
-                  r.assigneeId
+                  r.assigneeId,
+                  p.tenantId
                 )
-              ): Out[ListView]
+                .as(
+                  ListView(
+                    listId,
+                    r.name,
+                    r.vendor,
+                    r.propertyId,
+                    r.`type`,
+                    r.cycle,
+                    r.nextOrder,
+                    "active",
+                    pr,
+                    r.assigneeId
+                  )
+                )
             )
+            .map(Right(_): Out[ListView])
         }
     } yield res
     tx.transact(xa)
   }
 
   def items(xa: Transactor[IO], p: Principal, listId: UUID): IO[Out[List[ItemView]]] =
-    read(p, ListRepo.items(listId).map(_.map(iv))).transact(xa)
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(viewA)) (Left(forbidden): Out[List[ItemView]]).pure[ConnectionIO]
+        else
+          ListRepo.listExists(listId, p.tenantId).flatMap {
+            case false => (Left(notFound): Out[List[ItemView]]).pure[ConnectionIO]
+            case true => ListRepo.items(listId, p.tenantId).map(is => Right(is.map(iv)): Out[List[ItemView]])
+          }
+      }
+      .transact(xa)
 
   /** Add an item; a Staff-proposed non-recurring item lands as needs_approval. */
   def addItem(xa: Transactor[IO], p: Principal, listId: UUID, r: AddItemReq): IO[Out[ItemView]] =
     write(
       p,
-      ListRepo
-        .addItem(
-          listId,
-          r.name,
-          r.qty.getOrElse(1),
-          r.recurring.getOrElse(false),
-          r.url,
-          r.category,
-          r.note,
-          r.estPriceMinor,
-          Some(p.userId),
-          p.role == "staff",
-          r.substituteFor
-        )
-        .map(iv)
+      "list_item.add",
+      "list",
+      Some(listId),
+      Json.obj("name" -> r.name.asJson)
+    )(
+      ListRepo.listExists(listId, p.tenantId).flatMap {
+        case false => (Left(notFound): Out[ItemView]).pure[ConnectionIO]
+        case true =>
+          MutationBoundary
+            .auditedResult(p, "list_item.add", "list_item")(
+              ListRepo
+                .addItem(
+                  listId,
+                  r.name,
+                  r.qty.getOrElse(1),
+                  r.recurring.getOrElse(false),
+                  r.url,
+                  r.category,
+                  r.note,
+                  r.estPriceMinor,
+                  Some(p.userId),
+                  p.role == "staff",
+                  r.substituteFor,
+                  p.tenantId
+                )
+                .map(iv)
+            )(
+              targetIdOf = i => Some(i.id),
+              detailOf = i => Json.obj("listId" -> listId.asJson, "name" -> i.name.asJson, "status" -> i.status.asJson)
+            )
+            .map(Right(_): Out[ItemView])
+      }
     ).transact(xa)
 
   /** Approve/decline — Manager/Principal only (Staff can't approve their own proposals). */
-  private def decide(xa: Transactor[IO], p: Principal, itemId: UUID, op: UUID => ConnectionIO[Int]): IO[Out[Unit]] = {
+  private def decide(
+      xa: Transactor[IO],
+      p: Principal,
+      itemId: UUID,
+      auditAction: String,
+      op: (UUID, UUID) => ConnectionIO[Int]
+  ): IO[Out[Unit]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
-      exists <- ListRepo.itemExists(itemId)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      exists <- ListRepo.itemExists(itemId, p.tenantId)
       res <-
-        if (!authz.can(approveA) || p.role == "staff") (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+        if (!authz.can(approveA) || p.role == "staff")
+          MutationBoundary.deny[ApiError, Unit](p, auditAction, "list_item", Some(itemId), err = forbidden)
         else if (!exists) (Left(notFound): Out[Unit]).pure[ConnectionIO]
-        else op(itemId).as(Right(()): Out[Unit])
+        else
+          MutationBoundary
+            .audited(p, auditAction, "list_item", Some(itemId))(op(itemId, p.tenantId).void)
+            .map(Right(_): Out[Unit])
     } yield res
     tx.transact(xa)
   }
-  def approve(xa: Transactor[IO], p: Principal, itemId: UUID): IO[Out[Unit]] = decide(xa, p, itemId, ListRepo.approve)
-  def decline(xa: Transactor[IO], p: Principal, itemId: UUID): IO[Out[Unit]] = decide(xa, p, itemId, ListRepo.decline)
+
+  def approve(xa: Transactor[IO], p: Principal, itemId: UUID): IO[Out[Unit]] =
+    decide(xa, p, itemId, "list_item.approve", ListRepo.approve)
+  def decline(xa: Transactor[IO], p: Principal, itemId: UUID): IO[Out[Unit]] =
+    decide(xa, p, itemId, "list_item.decline", ListRepo.decline)
 
   /** Place the order — rolls next-order forward by the list's cycle (Manager+). */
   def placeOrder(xa: Transactor[IO], p: Principal, listId: UUID): IO[Out[Unit]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       exists <- ListRepo.listExists(listId, p.tenantId)
       res <-
-        if (!authz.can(orderA)) (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+        if (!authz.can(orderA))
+          MutationBoundary.deny[ApiError, Unit](p, "list.order", "list", Some(listId), err = forbidden)
         else if (!exists) (Left(notFound): Out[Unit]).pure[ConnectionIO]
         else
-          ListRepo.placeOrder(listId) *>
-            EventRepo
-              .emit(
-                Envelope(
-                  Events.ListItem.Ordered,
-                  Actor.user(p.userId),
-                  Subject("list", listId),
-                  p.userId,
-                  None,
-                  Json.obj()
-                )
-              )
-              .as(Right(()): Out[Unit])
+          MutationBoundary
+            .audited(
+              p,
+              "list.order",
+              "list",
+              Some(listId),
+              emitEvent = Some((Events.ListItem.Ordered, None, Json.obj()))
+            )(ListRepo.placeOrder(listId, p.tenantId).void)
+            .map(Right(_): Out[Unit])
     } yield res
     tx.transact(xa)
   }

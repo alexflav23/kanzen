@@ -2,13 +2,16 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.bank.{BankAccount, BankRepo, BankTx, TxIn}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -19,9 +22,7 @@ import java.time.LocalDate
 import java.util.UUID
 import scala.util.Try
 
-/** F12 — bank accounts + transactions (AIS read-only; CSV import for marvis). Finance is Principal-private with the
-  * Manager operational carve-out: Manager/Principal read + import; Staff have no access. Kanzen never moves money.
-  */
+/** F12 — bank accounts + transactions (AIS read-only; CSV import), strictly tenant-scoped. */
 object Bank {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -58,7 +59,6 @@ object Bank {
   private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such account."))
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
 
-  /** CSV: `provider_tx_id,booked_on,amount_minor,currency,direction,description` (header optional). */
   def parseCsv(text: String): Either[String, List[TxIn]] = {
     val lines = text.split("\r?\n").toList.map(_.trim).filter(_.nonEmpty)
     val rows = lines match {
@@ -77,18 +77,22 @@ object Bank {
   }
 
   def accounts(xa: Transactor[IO], p: Principal): IO[Out[List[AccountView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       if (!authz.can(Actions.byKey("bank_account:view"))) (Left(forbidden): Out[List[AccountView]]).pure[ConnectionIO]
-      else BankRepo.listAccounts.map(as => Right(as.map(av)): Out[List[AccountView]])
+      else BankRepo.listAccounts(p.tenantId).map(as => Right(as.map(av)): Out[List[AccountView]])
     }
     tx.transact(xa)
   }
 
   def transactions(xa: Transactor[IO], p: Principal, accountId: UUID): IO[Out[List[TxView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("bank_account:view"))) (Left(forbidden): Out[List[TxView]]).pure[ConnectionIO]
-      else BankRepo.list(accountId).map(ts => Right(ts.map(tv)): Out[List[TxView]])
-    }
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      exists <- BankRepo.accountExists(accountId, p.tenantId)
+      res <-
+        if (!authz.can(Actions.byKey("bank_account:view"))) (Left(forbidden): Out[List[TxView]]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[List[TxView]]).pure[ConnectionIO]
+        else BankRepo.list(accountId, p.tenantId).map(ts => Right(ts.map(tv)): Out[List[TxView]])
+    } yield res
     tx.transact(xa)
   }
 
@@ -97,28 +101,59 @@ object Bank {
       case Left(err) => IO.pure(Left(badReq(err)))
       case Right(txs) =>
         val tx = for {
-          authz <- Authz.forUser(p.userId, p.role)
-          exists <- BankRepo.accountExists(accountId)
+          authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+          exists <- BankRepo.accountExists(accountId, p.tenantId)
           res <-
-            if (!authz.can(Actions.byKey("bank_account:sync"))) (Left(forbidden): Out[ImportResult]).pure[ConnectionIO]
+            if (!authz.can(Actions.byKey("bank_account:sync")))
+              MutationBoundary.deny[ApiError, ImportResult](
+                p,
+                "bank.import_csv",
+                "bank_account",
+                Some(accountId),
+                err = forbidden
+              )
             else if (!exists) (Left(notFound): Out[ImportResult]).pure[ConnectionIO]
-            else BankRepo.ingest(accountId, txs).map(n => Right(ImportResult(txs.size, n)): Out[ImportResult])
+            else
+              MutationBoundary
+                .auditedResult(p, "bank.import_csv", "bank_account")(
+                  BankRepo.ingest(accountId, txs, p.tenantId).map(n => ImportResult(txs.size, n))
+                )(
+                  targetIdOf = _ => Some(accountId),
+                  detailOf = r => Json.obj("parsed" -> r.parsed.asJson, "inserted" -> r.inserted.asJson)
+                )
+                .map(Right(_): Out[ImportResult])
         } yield res
         tx.transact(xa)
     }
 
-  // F12 — pull transactions from the connected bank feed (AIS, read-only) and ingest them (idempotent on providerTxId).
   def sync(xa: Transactor[IO], p: Principal, accountId: UUID, feed: com.kanzen.bank.BankFeed): IO[Out[ImportResult]] = {
     val precheck = for {
-      authz <- Authz.forUser(p.userId, p.role)
-      exists <- BankRepo.accountExists(accountId)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      exists <- BankRepo.accountExists(accountId, p.tenantId)
     } yield (authz.can(Actions.byKey("bank_account:sync")), exists)
     precheck.transact(xa).flatMap {
-      case (false, _) => IO.pure(Left(forbidden): Out[ImportResult])
+      case (false, _) =>
+        MutationBoundary
+          .deny[ApiError, ImportResult](
+            p,
+            "bank.sync",
+            "bank_account",
+            Some(accountId),
+            err = forbidden
+          )
+          .transact(xa)
       case (_, false) => IO.pure(Left(notFound): Out[ImportResult])
       case (true, true) =>
         feed.fetch(accountId, java.time.LocalDate.now().minusDays(60)).flatMap { txs =>
-          BankRepo.ingest(accountId, txs).transact(xa).map(n => Right(ImportResult(txs.size, n)): Out[ImportResult])
+          MutationBoundary
+            .auditedResult(p, "bank.sync", "bank_account")(
+              BankRepo.ingest(accountId, txs, p.tenantId).map(n => ImportResult(txs.size, n))
+            )(
+              targetIdOf = _ => Some(accountId),
+              detailOf = r => Json.obj("parsed" -> r.parsed.asJson, "inserted" -> r.inserted.asJson)
+            )
+            .transact(xa)
+            .map(Right(_): Out[ImportResult])
         }
     }
   }

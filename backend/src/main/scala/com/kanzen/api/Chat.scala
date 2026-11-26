@@ -2,11 +2,14 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.chat.{ChatRepo, ChatRow}
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -15,11 +18,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F48 RT.4 — direct/group chat. A chat is an entity (`entity_type='chat'`) whose members live in `entity_links` and
-  * whose messages are `entity_comments` — so it reuses the generic CollabPanel (`/api/comments` with
-  * `entityType='chat'`) and rides the F34 `comment.created` event + the F48 realtime layer for live messages. Auth is
-  * membership; everything is tenant-scoped.
-  */
+/** F48 RT.4 — direct/group chat, strictly tenant-scoped and audited via `MutationBoundary`. */
 object Chat {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -37,11 +36,19 @@ object Chat {
       IO.pure(Left((StatusCode.BadRequest, ApiError(400, "bad_request", "a chat needs at least one other member"))))
     else {
       val chatId = UUID.randomUUID()
-      (for {
-        _ <- ChatRepo.create(p.tenantId, p.userId, chatId, others)
-        // re-read so the view carries the resolved member names
-        mine <- ChatRepo.listFor(p.tenantId, p.userId)
-      } yield mine.find(_.id == chatId).map(view))
+      MutationBoundary
+        .audited(
+          p,
+          "chat.create",
+          "chat",
+          Some(chatId),
+          Json.obj("memberUserIds" -> others.asJson)
+        )(
+          for {
+            _ <- ChatRepo.create(p.tenantId, p.userId, chatId, others)
+            mine <- ChatRepo.listFor(p.tenantId, p.userId)
+          } yield mine.find(_.id == chatId).map(view)
+        )
         .transact(xa)
         .map(_.toRight((StatusCode.InternalServerError, ApiError(500, "error", "chat not created"))))
     }

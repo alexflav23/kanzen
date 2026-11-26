@@ -33,7 +33,7 @@ object Tax {
     if (grossMinor < 0L) IO.pure(Left(badReq("income must be ≥ 0")))
     else
       Authz
-        .forUser(p.userId, p.role)
+        .forUser(p.userId, p.role, p.tenantId)
         .map { authz =>
           if (!authz.can(Actions.byKey("ledger:view"))) Left(forbidden)
           else {
@@ -46,7 +46,7 @@ object Tax {
 
   def deductibleReport(xa: Transactor[IO], p: Principal): IO[Out[DeductibleReport]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       summary <-
         if (authz.can(Actions.byKey("ledger:view"))) ExpenseRepo.deductibleSummary(p.tenantId)
         else (0L, 0L, 0).pure[ConnectionIO]

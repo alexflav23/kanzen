@@ -2,13 +2,16 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.fx.{Currency, FxRepo, FxService}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -48,13 +51,12 @@ object Fx {
   )
 
   private val forbidden: (StatusCode, ApiError) = (StatusCode.Forbidden, ApiError(403, "forbidden", "no access"))
-  private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
   private val noRate: (StatusCode, ApiError) =
     (StatusCode.UnprocessableEntity, ApiError(422, "no_rate", "No FX rate available for that pair/date."))
 
   private def gate[A](p: Principal)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a =>
         if (a.can(Actions.byKey("fx:view"))) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO]
       )
@@ -67,7 +69,7 @@ object Fx {
   def convert(xa: Transactor[IO], p: Principal, r: ConvertReq): IO[Out[Conversion]] = {
     val on = r.on.getOrElse(LocalDate.now())
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { a =>
         if (!a.can(Actions.byKey("fx:view"))) (Left(forbidden): Out[Conversion]).pure[ConnectionIO]
         else
@@ -93,7 +95,7 @@ object Fx {
   def rollup(xa: Transactor[IO], p: Principal, r: RollupReq): IO[Out[Rollup]] = {
     val on = r.on.getOrElse(LocalDate.now())
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { a =>
         if (!a.can(Actions.byKey("fx:view"))) (Left(forbidden): Out[Rollup]).pure[ConnectionIO]
         else {
@@ -130,8 +132,25 @@ object Fx {
   final case class RefreshResult(updated: Int)
   def refreshRates(xa: Transactor[IO], p: Principal): IO[Out[RefreshResult]] =
     if (p.role != "principal" && p.role != "manager")
-      IO.pure(Left((StatusCode.Forbidden, ApiError(403, "forbidden", "Only a manager can refresh FX rates."))))
-    else com.kanzen.fx.FxRefresher.refreshAll(xa, com.kanzen.fx.StubFxRates).map(n => Right(RefreshResult(n)))
+      MutationBoundary
+        .deny[ApiError, RefreshResult](
+          p,
+          "fx.refresh_rates",
+          "fx_rates",
+          err = (StatusCode.Forbidden, ApiError(403, "forbidden", "Only a manager can refresh FX rates."))
+        )
+        .transact(xa)
+    else
+      com.kanzen.fx.FxRefresher
+        .refreshAll(xa, com.kanzen.fx.StubFxRates)
+        .flatMap { n =>
+          MutationBoundary
+            .audited(p, "fx.refresh_rates", "fx_rates", None, Json.obj("updated" -> n.asJson))(
+              RefreshResult(n).pure[ConnectionIO]
+            )
+            .transact(xa)
+            .map(Right(_): Out[RefreshResult])
+        }
 
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()

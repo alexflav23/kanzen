@@ -1,5 +1,6 @@
 package com.kanzen.agent
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -27,34 +28,46 @@ object AgentService {
 }
 
 object AgentRepo {
-  def ingest(mailbox: String, from: String, subject: String): ConnectionIO[(UUID, String)] = {
+  def ingest(
+      mailbox: String,
+      from: String,
+      subject: String,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[(UUID, String)] = {
     val category = AgentService.classify(subject)
-    sql"""insert into incoming_emails (mailbox, from_addr, subject, category)
-          values ($mailbox, $from, $subject, $category) returning id""".query[UUID].unique.map(id => (id, category))
+    sql"""insert into incoming_emails (tenant_id, mailbox, from_addr, subject, category)
+          values ($tenantId, $mailbox, $from, $subject, $category) returning id"""
+      .query[UUID]
+      .unique
+      .map(id => (id, category))
   }
 
-  def propose(emailId: UUID, actionType: String): ConnectionIO[UUID] =
-    sql"insert into agent_actions (email_id, action_type) values ($emailId, $actionType) returning id"
+  def propose(emailId: UUID, actionType: String, tenantId: UUID = Tenant.DefaultId): ConnectionIO[UUID] =
+    sql"insert into agent_actions (tenant_id, email_id, action_type) values ($tenantId, $emailId, $actionType) returning id"
       .query[UUID]
       .unique
 
-  def confirm(actionId: UUID): ConnectionIO[Int] =
-    sql"update agent_actions set status = 'executed' where id = $actionId".update.run
+  def confirm(actionId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update agent_actions set status = 'executed' where id = $actionId and tenant_id = $tenantId".update.run
 
-  def reject(actionId: UUID): ConnectionIO[Int] =
-    sql"update agent_actions set status = 'rejected' where id = $actionId".update.run
+  def reject(actionId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update agent_actions set status = 'rejected' where id = $actionId and tenant_id = $tenantId".update.run
 
   /** Proposed actions joined to their email's category/subject (the Triage stream). */
   def listActions(tenantId: UUID, status: String): ConnectionIO[List[AgentActionRow]] =
     sql"""select a.id, a.email_id, a.action_type, a.status, e.category, e.subject
-          from agent_actions a join incoming_emails e on e.id = a.email_id
+          from agent_actions a join incoming_emails e on e.id = a.email_id and e.tenant_id = $tenantId
           where a.status = $status and a.tenant_id = $tenantId
           order by a.created_at desc""".query[AgentActionRow].to[List]
 
-  /** (category, current status) of the email behind an action — drives F27 trust enforcement. */
-  def actionCategory(actionId: UUID): ConnectionIO[Option[(String, String)]] =
+  /** (category, current status) of the email behind an action within `tenantId` — drives F27 trust enforcement. */
+  def actionCategory(
+      actionId: UUID,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[Option[(String, String)]] =
     sql"""select coalesce(e.category, 'Other'), a.status from agent_actions a
-          join incoming_emails e on e.id = a.email_id where a.id = $actionId""".query[(String, String)].option
+          join incoming_emails e on e.id = a.email_id and e.tenant_id = $tenantId
+          where a.id = $actionId and a.tenant_id = $tenantId""".query[(String, String)].option
 }
 
 final case class AgentActionRow(

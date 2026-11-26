@@ -5,15 +5,14 @@ import cats.syntax.all._
 import com.kanzen.events.{Consumer, EventRepo}
 import doobie.ConnectionIO
 import doobie.implicits._
+import doobie.postgres.implicits._
 import doobie.util.transactor.Transactor
 
 import java.util.UUID
 import scala.concurrent.duration._
 
-/** F32 / NL-2 — the RAG indexer. Two freshness paths: (1) this F34 Consumer re-indexes on any event whose subject is an
-  * indexable entity (immediate, for entity types that emit events); (2) the [[IndexReconcile]] loop re-renders on a
-  * cadence (the complete safety net — assets currently write via the audit trail, not F34, so the reconcile is their
-  * path). Idempotent upsert, so redelivery / overlap is harmless.
+/** F32 / NL-2 — the RAG indexer. Preserves the real `tenant_id` of every rendered entity and verifies outbox events
+  * never cross tenant boundaries.
   */
 object IndexConsumer extends Consumer {
   val name = "EntityIndexer"
@@ -23,13 +22,19 @@ object IndexConsumer extends Consumer {
     val subjType = c.downField("subject").get[String]("type").toOption
     val subjId = c.downField("subject").get[UUID]("id").toOption
     (subjType, subjId) match {
-      case (Some("asset"), Some(id)) => index(AssetDocRenderer.render(id))
-      case (Some("person"), Some(id)) => index(PersonDocRenderer.render(id))
-      case (Some("property"), Some(id)) => index(PropertyDocRenderer.render(id))
-      case (Some("document"), Some(id)) => index(DocumentDocRenderer.render(id))
-      case _ => ().pure[ConnectionIO] // expense/finance retrieval lands later (Principal-private, ledger-hidden)
+      case (Some("asset"), Some(id)) => indexForTenant(AssetDocRenderer.render(id), evt.tenantId)
+      case (Some("person"), Some(id)) => indexForTenant(PersonDocRenderer.render(id), evt.tenantId)
+      case (Some("property"), Some(id)) => indexForTenant(PropertyDocRenderer.render(id), evt.tenantId)
+      case (Some("document"), Some(id)) => indexForTenant(DocumentDocRenderer.render(id), evt.tenantId)
+      case _ => ().pure[ConnectionIO]
     }
   }
+
+  private def indexForTenant(rendered: ConnectionIO[Option[RenderedDoc]], expectedTenantId: UUID): ConnectionIO[Unit] =
+    rendered.flatMap {
+      case Some(doc) if doc.tenantId == expectedTenantId => EntityDocRepo.upsert(doc).void
+      case _ => ().pure[ConnectionIO]
+    }
 
   /** Render → upsert (idempotent); a renderer returning None (deleted/missing) is a no-op. */
   def index(rendered: ConnectionIO[Option[RenderedDoc]]): ConnectionIO[Unit] =
@@ -41,13 +46,8 @@ object IndexConsumer extends Consumer {
   def indexAsset(id: UUID): ConnectionIO[Unit] = index(AssetDocRenderer.render(id))
 }
 
-/** F32 / NL-2 — keep the RAG index complete. `run` re-renders + upserts every indexable entity (idempotent); the first
-  * pass at boot is the backfill, and the `loop` keeps it fresh thereafter — so every new asset and every update lands
-  * in the index within one cycle, regardless of whether the write emitted an F34 event. (At scale this becomes an
-  * `updated_at`-delta pass; full re-render is ample at household scale and guarantees completeness.)
-  */
+/** F32 / NL-2 — keep the RAG index complete across all tenants (preserving each entity's own `tenant_id`). */
 object IndexReconcile {
-  // each indexable group: its id source + its renderer. Add a group here and the reconcile pass picks it up.
   private val groups: List[(ConnectionIO[List[UUID]], UUID => ConnectionIO[Option[RenderedDoc]])] = List(
     (AssetDocRenderer.allIds, AssetDocRenderer.render),
     (PersonDocRenderer.allIds, PersonDocRenderer.render),
@@ -65,6 +65,33 @@ object IndexReconcile {
       }
       .map(_.size)
       .transact(xa)
+
+  def runForTenant(xa: Transactor[IO], tenantId: UUID): IO[Int] = {
+    val tenantGroups: List[(ConnectionIO[List[UUID]], UUID => ConnectionIO[Option[RenderedDoc]])] = List(
+      (AssetDocRenderer.allIdsForTenant(tenantId), AssetDocRenderer.render),
+      (
+        sql"select id from employment_records where deleted_at is null and tenant_id = $tenantId".query[UUID].to[List],
+        PersonDocRenderer.render
+      ),
+      (
+        sql"select id from properties where deleted_at is null and tenant_id = $tenantId".query[UUID].to[List],
+        PropertyDocRenderer.render
+      ),
+      (
+        sql"select id from documents where deleted_at is null and tenant_id = $tenantId".query[UUID].to[List],
+        DocumentDocRenderer.render
+      )
+    )
+    tenantGroups
+      .flatTraverse { case (ids, render) =>
+        for {
+          xs <- ids
+          _ <- xs.traverse_(id => IndexConsumer.index(render(id)))
+        } yield xs
+      }
+      .map(_.size)
+      .transact(xa)
+  }
 
   def loop(xa: Transactor[IO], every: FiniteDuration = 15.seconds)(implicit T: Temporal[IO]): IO[Unit] =
     (run(xa).attempt *> T.sleep(every)).foreverM

@@ -35,8 +35,8 @@ object CalendarSyncIT extends IOSuite {
       .unique
       .transact(xa)
 
-  private def outbox(eventType: String, eventId: UUID): EventRepo.OutboxRow =
-    EventRepo.OutboxRow(UUID.randomUUID(), eventType, "calendar_event", Some(eventId), Json.obj(), 0L)
+  private def outbox(eventType: String, eventId: UUID, tenantId: UUID): EventRepo.OutboxRow =
+    EventRepo.OutboxRow(UUID.randomUUID(), eventType, "calendar_event", Some(eventId), Json.obj(), 0L, tenantId)
 
   private def queueStatus(xa: Transactor[IO], eventId: UUID): IO[Option[(String, Option[String])]] =
     sql"select status, google_event_id from calendar_sync_queue where event_id = $eventId"
@@ -55,11 +55,11 @@ object CalendarSyncIT extends IOSuite {
       t <- freshTenant(xa)
       eid <- freshEvent(xa, t)
       // no mapping yet → the consumer does nothing
-      _ <- CalendarSyncConsumer.handle(outbox("calendar_event.created", eid)).transact(xa)
+      _ <- CalendarSyncConsumer.handle(outbox("calendar_event.created", eid, t)).transact(xa)
       before <- queueStatus(xa, eid)
       // operator connects a Google calendar for this tenant
       _ <- WorkspaceCalendarMapRepo.connect(t, "all", "primary@group.calendar.google.com", "push", admin).transact(xa)
-      _ <- CalendarSyncConsumer.handle(outbox("calendar_event.updated", eid)).transact(xa)
+      _ <- CalendarSyncConsumer.handle(outbox("calendar_event.updated", eid, t)).transact(xa)
       after <- queueStatus(xa, eid)
     } yield expect(before.isEmpty) and expect(after.isDefined)
   }

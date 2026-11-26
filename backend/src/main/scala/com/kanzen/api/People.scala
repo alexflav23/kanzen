@@ -2,10 +2,12 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.docs.DocumentRepo
-import com.kanzen.people.{Person, PeopleRepo}
+import com.kanzen.events.Events
+import com.kanzen.people.{PeopleRepo, Person}
 import com.kanzen.property.PropertyRepo
 import com.kanzen.s3.ObjectStore
 import doobie.ConnectionIO
@@ -13,8 +15,6 @@ import doobie.implicits._
 import doobie.postgres.implicits._
 import doobie.util.transactor.Transactor
 import io.circe.{Decoder, Json}
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
-import io.circe.Json
 import io.circe.generic.auto._
 import io.circe.syntax._
 import sttp.model.StatusCode
@@ -27,8 +27,7 @@ import java.time.LocalDate
 import java.util.UUID
 
 /** F10 — people/HR. Principal admin; Manager writes (HR ops); Staff read their **own** record only (own-only enforced
-  * server-side). Manager/Principal see the roster, scoped by property. Permit/review expiry is surfaced for the
-  * Inbox/dashboard (F11).
+  * server-side). Manager/Principal see the roster, scoped by property and `p.tenantId`.
   */
 object People {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -50,7 +49,6 @@ object People {
       emergencyContacts: List[EmergencyContact],
       payrollRef: Option[String],
       notes: Option[String],
-      // F47 — the identity colour of the underlying login user (palette key / hex). Drives the avatar glow.
       colour: Option[String],
       photoUrl: Option[String] = None
   )
@@ -112,13 +110,13 @@ object People {
       case _ => IO.pure(Map.empty)
     }
 
-  /** Batch-fetch the F47 identity colour for each unique user_id we're about to render. One small query per request. */
-  private def colourMap(ids: Set[UUID]): ConnectionIO[Map[UUID, String]] =
+  /** Batch-fetch the F47 identity colour for each unique user_id within `tenantId`. */
+  private def colourMap(ids: Set[UUID], tenantId: UUID): ConnectionIO[Map[UUID, String]] =
     if (ids.isEmpty) Map.empty[UUID, String].pure[ConnectionIO]
     else {
       import doobie.util.fragments.in
       val nel = cats.data.NonEmptyList.fromListUnsafe(ids.toList)
-      (fr"select id, colour from users where" ++ in(fr"id", nel))
+      (fr"select id, colour from users where tenant_id = $tenantId and" ++ in(fr"id", nel))
         .query[(UUID, String)]
         .to[List]
         .map(_.collect { case (u, c) if c.nonEmpty => u -> c }.toMap)
@@ -133,13 +131,13 @@ object People {
 
   def list(xa: Transactor[IO], p: Principal, store: Option[ObjectStore] = None): IO[Out[List[PersonView]]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedSet(p)
       rows <-
         if (!authz.can(Actions.byKey("person:view"))) List.empty[Person].pure[ConnectionIO]
-        else if (p.role == "staff") PeopleRepo.listForUser(p.userId)
+        else if (p.role == "staff") PeopleRepo.listForUser(p.userId, p.tenantId)
         else PeopleRepo.list(p.tenantId).map(_.filter(_.propertyId.forall(scoped.contains)))
-      colours <- colourMap(rows.flatMap(_.userId).toSet)
+      colours <- colourMap(rows.flatMap(_.userId).toSet, p.tenantId)
     } yield if (!authz.can(Actions.byKey("person:view"))) Left(forbidden) else Right((rows, colours))
     tx.transact(xa).flatMap {
       case Left(e) => IO.pure(Left(e))
@@ -151,10 +149,10 @@ object People {
 
   def detail(xa: Transactor[IO], p: Principal, id: UUID, store: Option[ObjectStore] = None): IO[Out[PersonView]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedSet(p)
       person <- PeopleRepo.find(id, p.tenantId)
-      colours <- colourMap(person.flatMap(_.userId).toSet)
+      colours <- colourMap(person.flatMap(_.userId).toSet, p.tenantId)
     } yield
       if (!authz.can(Actions.byKey("person:view"))) Left(forbidden)
       else
@@ -176,33 +174,49 @@ object People {
   }
 
   def create(xa: Transactor[IO], p: Principal, req: CreateReq): IO[Out[PersonView]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("person:create"))) (Left(forbidden): Out[PersonView]).pure[ConnectionIO]
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+      if (!authz.can(Actions.byKey("person:create")))
+        MutationBoundary.deny[ApiError, PersonView](
+          p,
+          "person.create",
+          "person",
+          detail = Json.obj("name" -> req.name.asJson),
+          err = forbidden
+        )
       else
-        PeopleRepo
-          .insert(
-            p.userId,
-            p.tenantId,
-            req.userId,
-            req.name,
-            req.role,
-            req.jurisdiction,
-            req.propertyId,
-            req.permitExpiry,
-            req.reviewDue
-          )
-          .flatMap(per =>
-            EventRepo.emit(
-              Envelope(
-                Events.Person.Created,
-                Actor.user(p.userId),
-                Subject("person", per.id),
-                p.userId,
-                req.propertyId,
-                Json.obj("name" -> req.name.asJson, "role" -> req.role.asJson)
-              )
-            ) *> colourMap(per.userId.toSet).map(c => Right(view(per, c)): Out[PersonView])
-          )
+        req.propertyId
+          .fold(true.pure[ConnectionIO])(pid => PropertyRepo.findProperty(pid, p.tenantId).map(_.isDefined))
+          .flatMap {
+            case false => (Left(notFound): Out[PersonView]).pure[ConnectionIO]
+            case true =>
+              MutationBoundary
+                .auditedResult(p, "person.create", "person")(
+                  PeopleRepo.insert(
+                    p.userId,
+                    p.tenantId,
+                    req.userId,
+                    req.name,
+                    req.role,
+                    req.jurisdiction,
+                    req.propertyId,
+                    req.permitExpiry,
+                    req.reviewDue
+                  )
+                )(
+                  targetIdOf = per => Some(per.id),
+                  detailOf = _ => Json.obj("name" -> req.name.asJson, "role" -> req.role.asJson),
+                  emitEventOf = per =>
+                    Some(
+                      (
+                        Events.Person.Created,
+                        per.id,
+                        req.propertyId,
+                        Json.obj("name" -> req.name.asJson, "role" -> req.role.asJson)
+                      )
+                    )
+                )
+                .flatMap(per => colourMap(per.userId.toSet, p.tenantId).map(c => Right(view(per, c)): Out[PersonView]))
+          }
     }
     tx.transact(xa)
   }
@@ -214,12 +228,12 @@ object People {
       store: Option[ObjectStore] = None
   ): IO[Out[List[PersonView]]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedSet(p)
       rows <-
         if (authz.can(Actions.byKey("person:view"))) PeopleRepo.expiringPermits(p.tenantId, days)
         else List.empty[Person].pure[ConnectionIO]
-      colours <- colourMap(rows.flatMap(_.userId).toSet)
+      colours <- colourMap(rows.flatMap(_.userId).toSet, p.tenantId)
     } yield
       if (!authz.can(Actions.byKey("person:view"))) Left(forbidden)
       else {
@@ -244,7 +258,7 @@ object People {
       store: Option[ObjectStore] = None
   ): IO[Out[PersonView]] = {
     val tx: ConnectionIO[Out[Unit]] = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- scopedSet(p)
       person <- PeopleRepo.find(id, p.tenantId)
       docOk <- req.documentId.fold(true.pure[ConnectionIO])(did => DocumentRepo.find(did, p.tenantId).map(_.isDefined))
@@ -253,11 +267,28 @@ object People {
         case Some(per) =>
           val isSelf = per.userId.contains(p.userId)
           val canEdit = isSelf || (authz.can(Actions.byKey("person:create")) && per.propertyId.forall(scoped.contains))
-          if (!canEdit) (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+          if (!canEdit)
+            MutationBoundary.deny[ApiError, Unit](
+              p,
+              "person.photo",
+              "person",
+              Some(id),
+              Json.obj("documentId" -> req.documentId.asJson),
+              forbidden
+            )
           else if (!docOk)
             (Left((StatusCode.BadRequest, ApiError(400, "bad_request", "Document not found."))): Out[Unit])
               .pure[ConnectionIO]
-          else PeopleRepo.setPhoto(id, p.tenantId, req.documentId).as(Right(()): Out[Unit])
+          else
+            MutationBoundary
+              .audited(
+                p,
+                "person.photo",
+                "person",
+                Some(id),
+                Json.obj("documentId" -> req.documentId.asJson)
+              )(PeopleRepo.setPhoto(id, p.tenantId, req.documentId).void)
+              .map(Right(_): Out[Unit])
       }
     } yield res
     tx.transact(xa).flatMap {

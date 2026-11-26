@@ -1,5 +1,6 @@
 package com.kanzen.asset
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -30,19 +31,21 @@ object AssetEventRepo {
       note: Option[String],
       party: Option[String] = None,
       occurredAt: Option[String] = None, // ISO date/timestamp; None = now() (so backdated events re-sort, F19 AC5)
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[AssetEvent] =
     (fr"""insert into asset_events (tenant_id, asset_id, type, cost_minor, currency, note, party, occurred_at)
           values ($tenantId, $assetId, $eventType, $costMinor, $currency, $note, $party,
                   coalesce($occurredAt::timestamptz, now()))
           returning""" ++ cols).query[AssetEvent].unique
 
-  def timeline(assetId: UUID): ConnectionIO[List[AssetEvent]] =
-    (fr"select" ++ cols ++ fr"from asset_events where asset_id = $assetId order by occurred_at desc")
+  def timeline(assetId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[AssetEvent]] =
+    (fr"select" ++ cols ++ fr"from asset_events where asset_id = $assetId and tenant_id = $tenantId order by occurred_at desc")
       .query[AssetEvent]
       .to[List]
 
-  /** Lifetime cost = sum of all cost-bearing events (acquisition modelled as an 'acquired' event). */
-  def lifetimeCostMinor(assetId: UUID): ConnectionIO[Long] =
-    sql"select coalesce(sum(cost_minor), 0) from asset_events where asset_id = $assetId".query[Long].unique
+  /** Lifetime cost = sum of all cost-bearing events within `tenantId`. */
+  def lifetimeCostMinor(assetId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Long] =
+    sql"select coalesce(sum(cost_minor), 0) from asset_events where asset_id = $assetId and tenant_id = $tenantId"
+      .query[Long]
+      .unique
 }

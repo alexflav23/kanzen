@@ -1,5 +1,6 @@
 package com.kanzen.docs
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -23,7 +24,7 @@ final case class Document(
 )
 
 /** F05 — in-house evidence store metadata. Originals are immutable (no update path); documents attach polymorphically
-  * to any entity.
+  * to any entity within `tenantId`.
   */
 object DocumentRepo {
   private val cols =
@@ -79,16 +80,33 @@ object DocumentRepo {
   def softDelete(id: UUID, tenantId: UUID): ConnectionIO[Int] =
     sql"update documents set deleted_at = now() where id = $id and tenant_id = $tenantId and deleted_at is null".update.run
 
-  def link(documentId: UUID, targetType: String, targetId: UUID, role: Option[String]): ConnectionIO[Int] =
-    sql"""insert into document_links (document_id, target_type, target_id, role)
-          values ($documentId, $targetType, $targetId, $role)
+  def link(
+      documentId: UUID,
+      targetType: String,
+      targetId: UUID,
+      role: Option[String],
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[Int] =
+    sql"""insert into document_links (tenant_id, document_id, target_type, target_id, role)
+          values ($tenantId, $documentId, $targetType, $targetId, $role)
           on conflict (document_id, target_type, target_id) do update set role = excluded.role""".update.run
 
-  def unlink(documentId: UUID, targetType: String, targetId: UUID): ConnectionIO[Int] =
-    sql"delete from document_links where document_id = $documentId and target_type = $targetType and target_id = $targetId".update.run
+  def unlink(
+      documentId: UUID,
+      targetType: String,
+      targetId: UUID,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[Int] =
+    sql"""delete from document_links
+          where document_id = $documentId and target_type = $targetType and target_id = $targetId and tenant_id = $tenantId""".update.run
 
-  def linksFor(targetType: String, targetId: UUID): ConnectionIO[List[UUID]] =
-    sql"select document_id from document_links where target_type = $targetType and target_id = $targetId"
+  def linksFor(
+      targetType: String,
+      targetId: UUID,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[List[UUID]] =
+    sql"""select document_id from document_links
+          where target_type = $targetType and target_id = $targetId and tenant_id = $tenantId"""
       .query[UUID]
       .to[List]
 
@@ -96,9 +114,7 @@ object DocumentRepo {
   def documentsFor(targetType: String, targetId: UUID, tenantId: UUID): ConnectionIO[List[Document]] =
     documentsForWithRole(targetType, targetId, tenantId).map(_.map(_._1))
 
-  /** The live documents attached to a target paired with their link role (e.g. vehicle gallery angle slots), newest
-    * first.
-    */
+  /** The live documents attached to a target paired with their link role, newest first. */
   def documentsForWithRole(
       targetType: String,
       targetId: UUID,
@@ -109,13 +125,13 @@ object DocumentRepo {
           from documents d
           join document_links dl on dl.document_id = d.id
           where dl.target_type = $targetType and dl.target_id = $targetId
-            and d.tenant_id = $tenantId and d.deleted_at is null
+            and dl.tenant_id = $tenantId and d.tenant_id = $tenantId and d.deleted_at is null
           order by d.created_at desc"""
       .query[(Document, Option[String])]
       .to[List]
 
-  def targetsOf(documentId: UUID): ConnectionIO[List[(String, UUID)]] =
-    sql"select target_type, target_id from document_links where document_id = $documentId"
+  def targetsOf(documentId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[(String, UUID)]] =
+    sql"select target_type, target_id from document_links where document_id = $documentId and tenant_id = $tenantId"
       .query[(String, UUID)]
       .to[List]
 }

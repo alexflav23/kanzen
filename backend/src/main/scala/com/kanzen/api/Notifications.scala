@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.notify.{Device, DeviceRepo, Notification, NotificationRepo, Subscription, SubscriptionRepo}
@@ -10,6 +11,7 @@ import doobie.implicits._
 import doobie.util.transactor.Transactor
 import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -19,8 +21,7 @@ import sttp.tapir.server.ServerEndpoint
 import java.util.UUID
 
 /** F34 — the consumer-side API: a user's notification centre, subscription preferences and push-device registry.
-  * Everything is **self-scoped** — the repo filters by the principal's own `user_id`, so one user can never read or
-  * mutate another's notifications.
+  * Everything is **self- and tenant-scoped** — the repo filters by the principal's own `user_id` AND `tenant_id`.
   */
 object Notifications {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -68,50 +69,109 @@ object Notifications {
 
   private def authed[A](p: Principal, q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a =>
         if (a.can(Actions.byKey("notification:manage"))) q.map(Right(_): Out[A])
         else (Left(forbidden): Out[A]).pure[ConnectionIO]
       )
 
+  private def authedWrite[A](
+      p: Principal,
+      auditAction: String,
+      targetType: String,
+      targetId: Option[UUID] = None,
+      deniedDetail: Json = Json.obj()
+  )(q: ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a =>
+        if (a.can(Actions.byKey("notification:manage"))) q
+        else MutationBoundary.deny(p, auditAction, targetType, targetId, deniedDetail, forbidden)
+      )
+
   def inbox(xa: Transactor[IO], p: Principal): IO[Out[Inbox]] =
     authed(
       p,
-      (NotificationRepo.unreadCount(p.userId), NotificationRepo.forUser(p.userId)).mapN((u, ns) => Inbox(u, ns.map(nv)))
+      (NotificationRepo.unreadCount(p.userId, p.tenantId), NotificationRepo.forUser(p.userId, p.tenantId))
+        .mapN((u, ns) => Inbox(u, ns.map(nv)))
     ).transact(xa)
 
   def markRead(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] =
-    authed(p, NotificationRepo.markRead(p.userId, id).map(n => Ok(n > 0))).transact(xa)
+    authedWrite(p, "notification.mark_read", "notification", Some(id))(
+      MutationBoundary
+        .auditedResult(p, "notification.mark_read", "notification")(
+          NotificationRepo.markRead(p.userId, id, p.tenantId).map(n => Ok(n > 0))
+        )(
+          targetIdOf = _ => Some(id),
+          detailOf = ok => Json.obj("updated" -> ok.ok.asJson)
+        )
+        .map(Right(_): Out[Ok])
+    ).transact(xa)
 
   def subscriptions(xa: Transactor[IO], p: Principal): IO[Out[List[SubscriptionView]]] =
-    authed(p, SubscriptionRepo.forUser(p.userId).map(_.map(sv))).transact(xa)
+    authed(p, SubscriptionRepo.forUser(p.userId, p.tenantId).map(_.map(sv))).transact(xa)
 
   def createSub(xa: Transactor[IO], p: Principal, r: CreateSubReq): IO[Out[SubscriptionView]] =
     if (r.eventTypePattern.isEmpty) IO.pure(Left(badReq("eventTypePattern required")))
     else
-      authed(
-        p, {
-          val channels = Json.fromValues(r.channels.map(Json.fromString))
-          SubscriptionRepo
-            .create(p.userId, p.userId, r.eventTypePattern, channels)
-            .map(id => SubscriptionView(id, r.eventTypePattern, r.channels))
-        }
-      ).transact(xa)
+      authedWrite(
+        p,
+        "notification.subscription.create",
+        "notification_subscription",
+        deniedDetail = Json.obj("eventTypePattern" -> r.eventTypePattern.asJson)
+      ) {
+        val channels = Json.fromValues(r.channels.map(Json.fromString))
+        MutationBoundary
+          .auditedResult(p, "notification.subscription.create", "notification_subscription")(
+            SubscriptionRepo
+              .create(p.userId, p.userId, r.eventTypePattern, channels, p.tenantId)
+              .map(id => SubscriptionView(id, r.eventTypePattern, r.channels))
+          )(
+            targetIdOf = v => Some(v.id),
+            detailOf = v => Json.obj("eventTypePattern" -> v.eventTypePattern.asJson, "channels" -> v.channels.asJson)
+          )
+          .map(Right(_): Out[SubscriptionView])
+      }.transact(xa)
 
   def deleteSub(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] =
-    authed(p, SubscriptionRepo.delete(p.userId, id).map(n => if (n > 0) Right(Ok(true)): Out[Ok] else Left(notFound)))
-      .map(_.flatten)
-      .transact(xa)
+    authedWrite(p, "notification.subscription.delete", "notification_subscription", Some(id))(
+      SubscriptionRepo.delete(p.userId, id, p.tenantId).flatMap {
+        case 0 => (Left(notFound): Out[Ok]).pure[ConnectionIO]
+        case _ =>
+          MutationBoundary
+            .audited(p, "notification.subscription.delete", "notification_subscription", Some(id))(
+              Ok(true).pure[ConnectionIO]
+            )
+            .map(Right(_): Out[Ok])
+      }
+    ).transact(xa)
 
   def registerDevice(xa: Transactor[IO], p: Principal, r: DeviceReq): IO[Out[DeviceView]] =
     if (!PLATFORMS.contains(r.platform)) IO.pure(Left(badReq(s"platform must be one of ${PLATFORMS.mkString(", ")}")))
     else
-      authed(
+      authedWrite(
         p,
-        DeviceRepo.register(p.userId, r.platform, r.token) *> DeviceRepo
-          .forUser(p.userId)
-          .map(_.find(_.token == r.token).map(dv).toRight(notFound))
-      ).map(_.flatten).transact(xa)
+        "notification.device.register",
+        "device_token",
+        deniedDetail = Json.obj("platform" -> r.platform.asJson, "token" -> r.token.asJson)
+      )(
+        (DeviceRepo.register(p.userId, r.platform, r.token, p.tenantId) *>
+          DeviceRepo.forUser(p.userId, p.tenantId)).flatMap { ds =>
+          ds.find(_.token == r.token) match {
+            case None => (Left(notFound): Out[DeviceView]).pure[ConnectionIO]
+            case Some(d) =>
+              MutationBoundary
+                .audited(
+                  p,
+                  "notification.device.register",
+                  "device_token",
+                  Some(d.id),
+                  Json.obj("platform" -> r.platform.asJson, "token" -> r.token.asJson)
+                )(dv(d).pure[ConnectionIO])
+                .map(Right(_): Out[DeviceView])
+          }
+        }
+      ).transact(xa)
 
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()

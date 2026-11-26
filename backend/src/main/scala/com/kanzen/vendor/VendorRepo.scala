@@ -1,6 +1,7 @@
 package com.kanzen.vendor
 
 import cats.data.NonEmptyList
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -18,7 +19,7 @@ final case class Vendor(
     rating: Option[BigDecimal]
 )
 
-/** F09 — vendors with property-scoped approval; selectable = approved + insured. */
+/** F09 — vendors with property-scoped approval; selectable = approved + insured, strictly scoped to `tenantId`. */
 object VendorRepo {
   private val cols = fr"id, name, type, trade, nda_until, insurance_until, rating"
 
@@ -26,7 +27,7 @@ object VendorRepo {
       name: String,
       trade: Option[String],
       insuranceUntil: Option[LocalDate],
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[Vendor] =
     (fr"""insert into vendors (tenant_id, name, trade, insurance_until) values ($tenantId, $name, $trade, $insuranceUntil)
           returning""" ++ cols).query[Vendor].unique
@@ -55,23 +56,38 @@ object VendorRepo {
       .query[Vendor]
       .to[List]
 
-  /** Vendors approved for any of the given properties (Staff scope). */
-  def listForProperties(propertyIds: NonEmptyList[UUID]): ConnectionIO[List[Vendor]] =
-    (fr"select distinct" ++ cols ++ fr"""from vendors v join vendor_property_link l on l.vendor_id = v.id
-          where""" ++ Fragments.in(fr"l.property_id", propertyIds) ++ fr"and v.deleted_at is null order by v.name")
+  /** Vendors approved for any of the given properties within `tenantId` (Staff scope). */
+  def listForProperties(
+      propertyIds: NonEmptyList[UUID],
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[List[Vendor]] =
+    (fr"select distinct" ++ cols ++ fr"""from vendors v
+          join vendor_property_link l on l.vendor_id = v.id and l.tenant_id = $tenantId
+          where""" ++ Fragments.in(
+      fr"l.property_id",
+      propertyIds
+    ) ++ fr"and v.tenant_id = $tenantId and v.deleted_at is null order by v.name")
       .query[Vendor]
       .to[List]
 
-  def propertiesOf(vendorId: UUID): ConnectionIO[List[UUID]] =
-    sql"select property_id from vendor_property_link where vendor_id = $vendorId".query[UUID].to[List]
+  def propertiesOf(vendorId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[UUID]] =
+    sql"select property_id from vendor_property_link where vendor_id = $vendorId and tenant_id = $tenantId"
+      .query[UUID]
+      .to[List]
 
-  def approveForProperty(vendorId: UUID, propertyId: UUID): ConnectionIO[Int] =
-    sql"insert into vendor_property_link (vendor_id, property_id) values ($vendorId, $propertyId) on conflict do nothing".update.run
+  def approveForProperty(
+      vendorId: UUID,
+      propertyId: UUID,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[Int] =
+    sql"""insert into vendor_property_link (tenant_id, vendor_id, property_id)
+          values (coalesce((select tenant_id from vendors where id = $vendorId), $tenantId), $vendorId, $propertyId)
+          on conflict do nothing""".update.run
 
-  /** Vendors approved for the property AND with current (non-expired) insurance. */
-  def selectableFor(propertyId: UUID): ConnectionIO[List[Vendor]] =
-    (fr"select" ++ cols ++ fr"""from vendors v join vendor_property_link l on l.vendor_id = v.id
-          where l.property_id = $propertyId and v.deleted_at is null
+  /** Vendors approved for the property within `tenantId` AND with current (non-expired) insurance. */
+  def selectableFor(propertyId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[Vendor]] =
+    (fr"select" ++ cols ++ fr"""from vendors v join vendor_property_link l on l.vendor_id = v.id and l.tenant_id = $tenantId
+          where l.property_id = $propertyId and v.tenant_id = $tenantId and v.deleted_at is null
             and v.insurance_until is not null and v.insurance_until >= current_date order by v.name""")
       .query[Vendor]
       .to[List]

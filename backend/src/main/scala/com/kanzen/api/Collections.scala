@@ -2,13 +2,12 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
-import com.kanzen.asset.CollectionRepo
-import com.kanzen.audit.AuditRepo
+import com.kanzen.asset.{AssetRepo, CollectionRepo}
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import doobie.ConnectionIO
 import doobie.implicits._
-import doobie.postgres.implicits._
 import doobie.util.transactor.Transactor
 import io.circe.Json
 import io.circe.generic.auto._
@@ -21,9 +20,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F04 — asset collections: list/create named groupings of registry assets + view their members. Registry-private
-  * (gated on `asset`). No aggregate value (that waits on the valuation-reporting decision); creates are audited.
-  */
+/** F04 — asset collections, strictly tenant-scoped and audited via `MutationBoundary`. */
 object Collections {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -37,97 +34,97 @@ object Collections {
   private val forbidden: (StatusCode, ApiError) =
     (StatusCode.Forbidden, ApiError(403, "forbidden", "no access to the registry"))
   private val notFound: (StatusCode, ApiError) =
-    (StatusCode.NotFound, ApiError(404, "not_found", "No such collection."))
+    (StatusCode.NotFound, ApiError(404, "not_found", "No such collection or asset."))
   private val badName: (StatusCode, ApiError) =
     (StatusCode.BadRequest, ApiError(400, "bad_request", "Collection name is required."))
 
   def list(xa: Transactor[IO], p: Principal): IO[Out[List[CollectionView]]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { authz =>
         if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[CollectionView]]).pure[ConnectionIO]
         else
-          CollectionRepo.list.map(cs =>
-            Right(cs.map(c => CollectionView(c.id, c.name, c.description, c.memberCount))): Out[List[CollectionView]]
-          )
+          CollectionRepo
+            .list(p.tenantId)
+            .map(cs =>
+              Right(cs.map(c => CollectionView(c.id, c.name, c.description, c.memberCount))): Out[List[CollectionView]]
+            )
       }
       .transact(xa)
 
   def members(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[List[MemberView]]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       res <-
         if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[MemberView]]).pure[ConnectionIO]
         else
-          CollectionRepo.exists(id).flatMap {
+          CollectionRepo.exists(id, p.tenantId).flatMap {
             case false => (Left(notFound): Out[List[MemberView]]).pure[ConnectionIO]
             case true =>
               CollectionRepo
-                .members(id)
+                .members(id, p.tenantId)
                 .map(ms => Right(ms.map(m => MemberView(m.assetId, m.title))): Out[List[MemberView]])
           }
     } yield res
     tx.transact(xa)
   }
 
-  /** The collections a given asset is in (registry-private read). */
-  def forAsset(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[List[CollectionRef]]] =
-    Authz
-      .forUser(p.userId, p.role)
-      .flatMap { authz =>
+  def forAsset(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[List[CollectionRef]]] = {
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      exists <- AssetRepo.exists(assetId, p.tenantId)
+      res <-
         if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[CollectionRef]]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[List[CollectionRef]]).pure[ConnectionIO]
         else
           CollectionRepo
-            .forAsset(assetId)
+            .forAsset(assetId, p.tenantId)
             .map(cs => Right(cs.map { case (i, n) => CollectionRef(i, n) }): Out[List[CollectionRef]])
-      }
-      .transact(xa)
+    } yield res
+    tx.transact(xa)
+  }
 
   def create(xa: Transactor[IO], p: Principal, req: CreateReq): IO[Out[CollectionView]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { authz =>
-        if (!authz.can(Actions.byKey("asset:edit"))) (Left(forbidden): Out[CollectionView]).pure[ConnectionIO]
+        if (!authz.can(Actions.byKey("asset:edit")))
+          MutationBoundary.deny[ApiError, CollectionView](
+            p,
+            "collection.create",
+            "collection",
+            detail = Json.obj("name" -> req.name.trim.asJson),
+            err = forbidden
+          )
         else if (req.name.trim.isEmpty) (Left(badName): Out[CollectionView]).pure[ConnectionIO]
         else
-          CollectionRepo.create(p.userId, req.name.trim, req.description).flatMap { id =>
-            AuditRepo
-              .write(
-                "user",
-                Some(p.userId),
-                "collection.create",
-                Some("collection"),
-                Some(id),
-                Json.obj("name" -> req.name.trim.asJson),
-                Some(p.userId)
-              )
-              .as(Right(CollectionView(id, req.name.trim, req.description, 0)): Out[CollectionView])
-          }
+          MutationBoundary
+            .auditedResult(p, "collection.create", "collection")(
+              CollectionRepo.create(p.userId, req.name.trim, req.description, p.tenantId)
+            )(
+              targetIdOf = id => Some(id),
+              detailOf = _ => Json.obj("name" -> req.name.trim.asJson)
+            )
+            .map(id => Right(CollectionView(id, req.name.trim, req.description, 0)): Out[CollectionView])
       }
       .transact(xa)
 
   def addMember(xa: Transactor[IO], p: Principal, id: UUID, req: AddMemberReq): IO[Out[Ok]] = {
+    val detail = Json.obj("assetId" -> req.assetId.toString.asJson)
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      collOk <- CollectionRepo.exists(id, p.tenantId)
+      assetOk <- AssetRepo.exists(req.assetId, p.tenantId)
       res <-
-        if (!authz.can(Actions.byKey("asset:edit"))) (Left(forbidden): Out[Ok]).pure[ConnectionIO]
+        if (!authz.can(Actions.byKey("asset:edit")))
+          MutationBoundary.deny[ApiError, Ok](p, "collection.add_member", "collection", Some(id), detail, forbidden)
+        else if (!collOk || !assetOk) (Left(notFound): Out[Ok]).pure[ConnectionIO]
         else
-          CollectionRepo.exists(id).flatMap {
-            case false => (Left(notFound): Out[Ok]).pure[ConnectionIO]
-            case true =>
-              CollectionRepo.addMember(id, req.assetId) *>
-                AuditRepo
-                  .write(
-                    "user",
-                    Some(p.userId),
-                    "collection.add_member",
-                    Some("collection"),
-                    Some(id),
-                    Json.obj("assetId" -> req.assetId.toString.asJson),
-                    Some(p.userId)
-                  )
-                  .as(Right(Ok(true)): Out[Ok])
-          }
+          MutationBoundary
+            .audited(p, "collection.add_member", "collection", Some(id), detail)(
+              CollectionRepo.addMember(id, req.assetId, p.tenantId)
+            )
+            .as(Right(Ok(true)): Out[Ok])
     } yield res
     tx.transact(xa)
   }

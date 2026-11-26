@@ -13,29 +13,30 @@ import weaver.IOSuite
 
 import java.util.UUID
 
-/** F02 v2 S3 — verb-level granularity through the migrated Lists endpoints: a permission set can deny one operational
-  * verb (`list:order`) while the role still holds the rest of the resource (`list:edit`), and vice-versa. This is the
-  * capability the whole `can(action)` migration unlocks — grants bite per action, not per resource.
-  */
+/** F02 v2 S3 — verb-level granularity through the migrated Lists endpoints. */
 object ListsActionScopeIT extends IOSuite {
   type Res = Transactor[IO]
   override def sharedResource = TestDb.transactor
 
   private def sfx = UUID.randomUUID().toString.take(8)
+  private val t0 = Tenant.DefaultId
 
   test("deny list:order: a list-writer with a deny grant on order can edit but not place the order") { xa =>
     val u = UUID.randomUUID(); val s = sfx
     val role = s"rbac_lo_$s"
     val prog = for {
-      _ <- PermissionRepo.createRole(role, None).transact(xa)
-      _ <- PermissionRepo.upsert(role, "list", None, "write").transact(xa) // full write on lists
+      _ <- PermissionRepo.createRole(role, None, t0).transact(xa)
+      _ <- PermissionRepo.upsert(role, "list", None, "write", None, t0).transact(xa)
       setId <-
-        sql"insert into permission_sets (name) values (${"noorder-" + s}) returning id".query[UUID].unique.transact(xa)
+        sql"insert into permission_sets (tenant_id, name) values ($t0, ${"noorder-" + s}) returning id"
+          .query[UUID]
+          .unique
+          .transact(xa)
       _ <-
         sql"insert into permission_set_grants (set_id, resource, action, effect) values ($setId, 'list', 'order', 'deny')".update.run
           .transact(xa)
-      _ <- sql"insert into role_sets (role_name, set_id) values ($role, $setId)".update.run.transact(xa)
-      listId <- ListRepo.createList(Tenant.DefaultId, None, s"RBAC list $s", None).transact(xa)
+      _ <- sql"insert into role_sets (tenant_id, role_name, set_id) values ($t0, $role, $setId)".update.run.transact(xa)
+      listId <- ListRepo.createList(t0, None, s"RBAC list $s", None).transact(xa)
       p = Principal(u, "u", "u@k.local", role)
       edited <- Lists.update(
         xa,
@@ -46,8 +47,8 @@ object ListsActionScopeIT extends IOSuite {
       ordered <- Lists.placeOrder(xa, p, listId)
     } yield (edited, ordered)
     prog.map { case (edited, ordered) =>
-      expect(edited.isRight) and // list:edit still allowed (held via the legacy write level)
-        expect(ordered.left.exists(_._1.code == 403)) // list:order denied by the grant
+      expect(edited.isRight) and
+        expect(ordered.left.exists(_._1.code == 403))
     }
   }
 
@@ -55,17 +56,17 @@ object ListsActionScopeIT extends IOSuite {
     val u = UUID.randomUUID(); val s = sfx
     val role = s"rbac_oo_$s"
     val prog = for {
-      _ <- PermissionRepo.createRole(role, None).transact(xa) // no list rule at all
+      _ <- PermissionRepo.createRole(role, None, t0).transact(xa)
       setId <-
-        sql"insert into permission_sets (name) values (${"orderonly-" + s}) returning id"
+        sql"insert into permission_sets (tenant_id, name) values ($t0, ${"orderonly-" + s}) returning id"
           .query[UUID]
           .unique
           .transact(xa)
       _ <-
         sql"insert into permission_set_grants (set_id, resource, action, effect) values ($setId, 'list', 'order', 'allow')".update.run
           .transact(xa)
-      _ <- sql"insert into role_sets (role_name, set_id) values ($role, $setId)".update.run.transact(xa)
-      listId <- ListRepo.createList(Tenant.DefaultId, None, s"RBAC list2 $s", None).transact(xa)
+      _ <- sql"insert into role_sets (tenant_id, role_name, set_id) values ($t0, $role, $setId)".update.run.transact(xa)
+      listId <- ListRepo.createList(t0, None, s"RBAC list2 $s", None).transact(xa)
       p = Principal(u, "u", "u@k.local", role)
       ordered <- Lists.placeOrder(xa, p, listId)
       edited <- Lists.update(
@@ -76,8 +77,8 @@ object ListsActionScopeIT extends IOSuite {
       )
     } yield (ordered, edited)
     prog.map { case (ordered, edited) =>
-      expect(ordered.isRight) and // list:order granted explicitly
-        expect(edited.left.exists(_._1.code == 403)) // but no list:edit ⇒ denied
+      expect(ordered.isRight) and
+        expect(edited.left.exists(_._1.code == 403))
     }
   }
 }
