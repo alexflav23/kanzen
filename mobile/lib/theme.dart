@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 
-/// F00 design tokens — warm-paper light theme, single indigo accent (SPEC §16),
-/// ported 1:1 from the web tokens (web/src/styles/tokens.stylex.ts) so the
-/// mobile companion is visually at parity with the web app.
+/// F00/F47 design tokens — both the warm-paper companion surface tokens (`K.*`)
+/// and the signature Kanzen obsidian & champagne-gold palette (`KSig.*`,
+/// ported 1:1 from `web/src/styles/themes/kanzen.stylex.ts`).
 class K {
   static const bg = Color(0xFFFAF8F5);
   static const bgElev = Color(0xFFFFFFFF);
@@ -23,6 +23,40 @@ class K {
         color: bgElev,
         border: Border.all(color: line),
         borderRadius: BorderRadius.circular(14),
+      );
+}
+
+/// Signature "Kanzen" obsidian & champagne-gold palette — forged from the
+/// brushed champagne-gold calligraphic 完 crest on matte obsidian
+/// (`#08080A` / `#131210` / `#DFB96B` / `#F6F1E7`).
+class KSig {
+  static const bg = Color(0xFF08080A);
+  static const bgElev = Color(0xFF131210);
+  static const bgSunken = Color(0xFF050507);
+  static const gold = Color(0xFFDFB96B);
+  static const goldSoft = Color(0x21DFB96B);
+  static const goldInk = Color(0xFF0B0906);
+  static const ink = Color(0xFFF6F1E7);
+  static const ink2 = Color(0xFFE4DDD0);
+  static const ink3 = Color(0xFFB8AF9F);
+  static const ink4 = Color(0xFF8B8274);
+  static const line = Color(0x21DAB872);
+  static const lineStrong = Color(0x42DAB872);
+  static const positive = Color(0xFF6EE7A8);
+  static const warn = Color(0xFFF7C552);
+  static const danger = Color(0xFFFB7B8E);
+  static const dangerSoft = Color(0x21FB7B8E);
+
+  static BoxDecoration get card => BoxDecoration(
+        color: bgElev,
+        border: Border.all(color: line),
+        borderRadius: BorderRadius.circular(14),
+      );
+
+  static BoxDecoration get elevatedCard => BoxDecoration(
+        color: bgElev,
+        border: Border.all(color: lineStrong),
+        borderRadius: BorderRadius.circular(16),
       );
 }
 
