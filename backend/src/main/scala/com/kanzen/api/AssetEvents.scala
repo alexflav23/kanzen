@@ -3,8 +3,8 @@ package com.kanzen.api
 import cats.effect.IO
 import cats.syntax.all._
 import com.kanzen.asset.{AssetEvent, AssetEventRepo, AssetRepo}
-import com.kanzen.audit.AuditRepo
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
+import com.kanzen.audit.MutationBoundary
+import com.kanzen.events.Events
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import io.circe.Json
@@ -21,9 +21,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F19 — asset lifecycle events + timeline + lifetime-cost rollup. Reading the timeline needs registry read (`asset`);
-  * logging an event needs `asset_event` write (Manager / maintenance / Principal). Events are append-only history.
-  */
+/** F19 — asset lifecycle events + timeline + lifetime-cost rollup, strictly tenant-scoped. */
 object AssetEvents {
   private type Out[A] = Either[(StatusCode, ApiError), A]
   private val TYPES = Set(
@@ -59,11 +57,10 @@ object AssetEvents {
       costMinor: Option[Long],
       currency: Option[String],
       note: Option[String],
-      party: Option[String] = None, // vendor/party name (F09)
-      occurredAt: Option[String] = None // ISO date — backdate retroactively (F19 AC5)
+      party: Option[String] = None,
+      occurredAt: Option[String] = None
   )
 
-  /** Disposal/loss events close the asset (set its ownership_status). F19 §6 / AC3. */
   private val CLOSING = Set("sold", "gifted", "lost", "stolen")
 
   private def view(e: AssetEvent): EventView =
@@ -76,68 +73,71 @@ object AssetEvents {
 
   def timeline(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[Timeline]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
-      events <-
-        if (authz.can(Actions.byKey("asset:view"))) AssetEventRepo.timeline(assetId)
-        else List.empty[AssetEvent].pure[ConnectionIO]
-      cost <-
-        if (authz.can(Actions.byKey("asset:view"))) AssetEventRepo.lifetimeCostMinor(assetId) else 0L.pure[ConnectionIO]
-    } yield if (!authz.can(Actions.byKey("asset:view"))) Left(forbidden) else Right(Timeline(events.map(view), cost))
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      exists <- AssetRepo.exists(assetId, p.tenantId)
+      res <-
+        if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[Timeline]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[Timeline]).pure[ConnectionIO]
+        else
+          for {
+            events <- AssetEventRepo.timeline(assetId, p.tenantId)
+            cost <- AssetEventRepo.lifetimeCostMinor(assetId, p.tenantId)
+          } yield Right(Timeline(events.map(view), cost)): Out[Timeline]
+    } yield res
     tx.transact(xa)
   }
 
   def log(xa: Transactor[IO], p: Principal, assetId: UUID, req: LogReq): IO[Out[EventView]] = {
     if (!TYPES.contains(req.eventType)) IO.pure(Left(badReq(s"type must be one of ${TYPES.mkString(", ")}")))
     else {
+      val detail = Json.obj("cost" -> req.costMinor.asJson, "party" -> req.party.asJson, "note" -> req.note.asJson)
+      val evPayload = Json.obj(
+        "kind" -> req.eventType.asJson,
+        "cost" -> req.costMinor.asJson,
+        "party" -> req.party.asJson,
+        "note" -> req.note.asJson
+      )
       val tx = for {
-        authz <- Authz.forUser(p.userId, p.role)
+        authz <- Authz.forUser(p.userId, p.role, p.tenantId)
         exists <- AssetRepo.exists(assetId, p.tenantId)
         res <-
-          if (!authz.can(Actions.byKey("asset_event:create"))) (Left(forbidden): Out[EventView]).pure[ConnectionIO]
+          if (!authz.can(Actions.byKey("asset_event:create")))
+            MutationBoundary.deny[ApiError, EventView](
+              p,
+              s"asset.${req.eventType}",
+              "asset",
+              Some(assetId),
+              detail,
+              forbidden
+            )
           else if (!exists) (Left(notFound): Out[EventView]).pure[ConnectionIO]
           else
-            for {
-              e <- AssetEventRepo.add(
-                assetId,
-                req.eventType,
-                req.costMinor,
-                req.currency,
-                req.note,
-                req.party,
-                req.occurredAt
-              )
-              // disposal/loss closes the asset (F19 §6 / AC3)
-              _ <-
-                if (CLOSING(req.eventType)) AssetRepo.setOwnershipStatus(assetId, req.eventType)
-                else 0.pure[ConnectionIO]
-              // audit every event (F19 §11) → also surfaces in the asset's Activity feed
-              _ <- AuditRepo.write(
-                "user",
-                Some(p.userId),
+            MutationBoundary
+              .audited(
+                p,
                 s"asset.${req.eventType}",
-                Some("asset"),
+                "asset",
                 Some(assetId),
-                Json.obj("cost" -> req.costMinor.asJson, "party" -> req.party.asJson, "note" -> req.note.asJson),
-                Some(p.userId)
-              )
-              // F34 — `asset_event.logged` lets the realtime layer (F48) live-update the asset's Timeline/Activity
-              // and gives the RAG IndexConsumer the immediate re-render path (vs the ~15s reconcile loop).
-              _ <- EventRepo.emit(
-                Envelope(
-                  Events.Asset.EventLogged,
-                  Actor.user(p.userId),
-                  Subject("asset", assetId),
-                  p.userId,
-                  None,
-                  Json.obj(
-                    "kind" -> req.eventType.asJson,
-                    "cost" -> req.costMinor.asJson,
-                    "party" -> req.party.asJson,
-                    "note" -> req.note.asJson
+                detail,
+                emitEvent = Some((Events.Asset.EventLogged, None, evPayload))
+              )(
+                for {
+                  e <- AssetEventRepo.add(
+                    assetId,
+                    req.eventType,
+                    req.costMinor,
+                    req.currency,
+                    req.note,
+                    req.party,
+                    req.occurredAt,
+                    p.tenantId
                   )
-                )
+                  _ <-
+                    if (CLOSING(req.eventType)) AssetRepo.setOwnershipStatus(assetId, req.eventType, p.tenantId)
+                    else 0.pure[ConnectionIO]
+                } yield view(e)
               )
-            } yield Right(view(e)): Out[EventView]
+              .map(Right(_): Out[EventView])
       } yield res
       tx.transact(xa)
     }

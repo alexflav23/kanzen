@@ -3,13 +3,16 @@ package com.kanzen.api
 import cats.effect.IO
 import cats.syntax.all._
 import com.kanzen.agent.{AgentActionRow, AgentRepo, AgentService, TrustRepo, TrustService}
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.inbox.InboxRepo
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -18,10 +21,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F25 email-agent pipeline + F27 trust model + F26 unified inbox. Mail is ingested, classified (rules in sandbox;
-  * Bedrock in prod) and mapped to **proposed** actions — never auto-committed for financial/asset categories (F27 lock,
-  * SPEC §10.3 / house rule). Human confirm/reject goes through the same Authorizer as any other write.
-  */
+/** F25 email-agent pipeline + F27 trust model + F26 unified inbox. */
 object Agent {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -46,78 +46,95 @@ object Agent {
 
   private def read[A](p: Principal, q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a =>
         if (a.can(Actions.byKey("agent:view"))) q.map(Right(_): Out[A])
         else (Left(forbidden): Out[A]).pure[ConnectionIO]
       )
-  private def write[A](p: Principal, q: ConnectionIO[A]): ConnectionIO[Out[A]] =
-    Authz
-      .forUser(p.userId, p.role)
-      .flatMap(a =>
-        if (a.can(Actions.byKey("agent:use"))) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO]
-      )
 
-  /** Ingest an email → classify → propose its mapped actions (all start `proposed`). */
   def ingest(xa: Transactor[IO], p: Principal, r: IngestReq): IO[Out[IngestResult]] =
-    write(
-      p,
-      for {
-        ing <- AgentRepo.ingest(r.mailbox, r.from, r.subject)
-        (emailId, category) = ing
-        ids <- AgentService.proposedActions(category).traverse(a => AgentRepo.propose(emailId, a))
-      } yield IngestResult(emailId, category, ids)
-    ).transact(xa)
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(Actions.byKey("agent:use")))
+          MutationBoundary.deny[ApiError, IngestResult](p, "agent.ingest", "incoming_email", err = forbidden)
+        else
+          MutationBoundary
+            .auditedResult(p, "agent.ingest", "incoming_email")(
+              for {
+                ing <- AgentRepo.ingest(r.mailbox, r.from, r.subject, p.tenantId)
+                (emailId, category) = ing
+                ids <- AgentService
+                  .proposedActions(category)
+                  .traverse(act => AgentRepo.propose(emailId, act, p.tenantId))
+              } yield IngestResult(emailId, category, ids)
+            )(
+              targetIdOf = res => Some(res.emailId),
+              detailOf = res => Json.obj("mailbox" -> r.mailbox.asJson, "category" -> res.category.asJson)
+            )
+            .map(Right(_): Out[IngestResult])
+      }
+      .transact(xa)
 
   def actions(xa: Transactor[IO], p: Principal, status: String): IO[Out[List[ActionView]]] =
     read(p, AgentRepo.listActions(p.tenantId, status).map(_.map(av))).transact(xa)
   private def av(a: AgentActionRow): ActionView =
     ActionView(a.id, a.actionType, a.status, a.category, a.subject, locked = a.category.exists(TrustService.locked))
 
-  /** Human confirm — the review step. Allowed for any category (incl. locked financial ones); it's the human review the
-    * lock requires. Goes through the agent-write authz path.
-    */
   def confirm(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] =
     actOn(xa, p, id, execute = true)
   def reject(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] =
     actOn(xa, p, id, execute = false)
 
   private def actOn(xa: Transactor[IO], p: Principal, id: UUID, execute: Boolean): IO[Out[Ok]] = {
+    val actKey = if (execute) "agent.confirm" else "agent.reject"
     val tx = for {
-      a <- Authz.forUser(p.userId, p.role)
-      cat <- AgentRepo.actionCategory(id)
+      a <- Authz.forUser(p.userId, p.role, p.tenantId)
+      cat <- AgentRepo.actionCategory(id, p.tenantId)
       res <-
-        if (!a.can(Actions.byKey("agent:use"))) (Left(forbidden): Out[Ok]).pure[ConnectionIO]
+        if (!a.can(Actions.byKey("agent:use")))
+          MutationBoundary.deny[ApiError, Ok](p, actKey, "agent_action", Some(id), err = forbidden)
         else
           cat match {
             case None => (Left(notFound): Out[Ok]).pure[ConnectionIO]
             case Some((_, status)) if status != "proposed" =>
               (Left(conflict(s"action already $status")): Out[Ok]).pure[ConnectionIO]
             case Some(_) =>
-              (if (execute) AgentRepo.confirm(id) else AgentRepo.reject(id)).map(n => Right(Ok(n > 0)): Out[Ok])
+              MutationBoundary
+                .audited(p, actKey, "agent_action", Some(id))(
+                  if (execute) AgentRepo.confirm(id, p.tenantId) else AgentRepo.reject(id, p.tenantId)
+                )
+                .map(n => Right(Ok(n > 0)): Out[Ok])
           }
     } yield res
     tx.transact(xa)
   }
 
-  /** F27 — attempt to AUTO-execute (no human review). Blocked (409) for locked financial/asset categories: those can
-    * never be auto-committed, regardless of trust routing.
-    */
   def autoExecute(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] = {
     val tx = for {
-      a <- Authz.forUser(p.userId, p.role)
-      cat <- AgentRepo.actionCategory(id)
+      a <- Authz.forUser(p.userId, p.role, p.tenantId)
+      cat <- AgentRepo.actionCategory(id, p.tenantId)
       res <-
-        if (!a.can(Actions.byKey("agent:use"))) (Left(forbidden): Out[Ok]).pure[ConnectionIO]
+        if (!a.can(Actions.byKey("agent:use")))
+          MutationBoundary.deny[ApiError, Ok](p, "agent.auto_execute", "agent_action", Some(id), err = forbidden)
         else
           cat match {
             case None => (Left(notFound): Out[Ok]).pure[ConnectionIO]
             case Some((category, _)) =>
-              TrustRepo.get(category).flatMap { routing =>
+              TrustRepo.get(category, p.tenantId).flatMap { routing =>
                 if (!TrustService.canAutoExecute(category, routing.getOrElse("review")))
                   (Left(conflict(s"'$category' is locked to review — never auto-committed")): Out[Ok])
                     .pure[ConnectionIO]
-                else AgentRepo.confirm(id).map(n => Right(Ok(n > 0)): Out[Ok])
+                else
+                  MutationBoundary
+                    .audited(
+                      p,
+                      "agent.auto_execute",
+                      "agent_action",
+                      Some(id),
+                      Json.obj("category" -> category.asJson)
+                    )(AgentRepo.confirm(id, p.tenantId))
+                    .map(n => Right(Ok(n > 0)): Out[Ok])
               }
           }
     } yield res
@@ -125,12 +142,33 @@ object Agent {
   }
 
   def trust(xa: Transactor[IO], p: Principal): IO[Out[List[TrustView]]] =
-    read(p, TrustRepo.all.map(_.map { case (c, r, l) => TrustView(c, r, l) })).transact(xa)
+    read(p, TrustRepo.all(p.tenantId).map(_.map { case (c, r, l) => TrustView(c, r, l) })).transact(xa)
+
   def setTrust(xa: Transactor[IO], p: Principal, r: SetTrustReq): IO[Out[TrustView]] =
-    write(
-      p,
-      TrustRepo.set(r.category, r.routing).map(eff => TrustView(r.category, eff, TrustService.locked(r.category)))
-    ).transact(xa)
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(Actions.byKey("agent:use")))
+          MutationBoundary.deny[ApiError, TrustView](
+            p,
+            "agent.trust.set",
+            "trust_setting",
+            detail = r.asJson,
+            err = forbidden
+          )
+        else
+          MutationBoundary
+            .auditedResult(p, "agent.trust.set", "trust_setting")(
+              TrustRepo
+                .set(r.category, r.routing, p.tenantId)
+                .map(eff => TrustView(r.category, eff, TrustService.locked(r.category)))
+            )(
+              targetIdOf = _ => None,
+              detailOf = tv => tv.asJson
+            )
+            .map(Right(_): Out[TrustView])
+      }
+      .transact(xa)
 
   def inbox(xa: Transactor[IO], p: Principal): IO[Out[InboxView]] =
     read(p, InboxRepo.counts(p.tenantId).map(c => InboxView(c, c.values.sum))).transact(xa)

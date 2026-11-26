@@ -1,5 +1,6 @@
 package com.kanzen.events
 
+import com.kanzen.tenant.Tenant
 import io.circe.Json
 import io.circe.syntax._
 
@@ -16,8 +17,8 @@ object Actor {
 final case class Subject(`type`: String, id: UUID)
 
 /** F34 — the unified, schema-versioned domain-event envelope. Serialised into `event_outbox.payload`; every producer
-  * emits this shape so any consumer can react without bespoke wiring. `owner_id`/`property_id` let consumers honour F02
-  * at delivery.
+  * emits this shape so any consumer can react without bespoke wiring. `tenantId`/`ownerId`/`propertyId` let consumers
+  * honour F45 tenancy and F02 authorization at delivery.
   */
 final case class Envelope(
     eventType: String,
@@ -26,10 +27,12 @@ final case class Envelope(
     ownerId: UUID,
     propertyId: Option[UUID],
     payload: Json = Json.obj(),
-    schemaVersion: Int = 1
+    schemaVersion: Int = 1,
+    tenantId: UUID = Tenant.DefaultId
 ) {
   def toJson: Json = Json.obj(
     "type" -> eventType.asJson,
+    "tenant_id" -> tenantId.asJson,
     "actor" -> Json.obj("type" -> actor.`type`.asJson, "id" -> actor.id.asJson),
     "subject" -> Json.obj("type" -> subject.`type`.asJson, "id" -> subject.id.asJson),
     "owner_id" -> ownerId.asJson,

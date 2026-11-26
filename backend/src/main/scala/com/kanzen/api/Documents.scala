@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.docs.{Document, DocumentRepo}
@@ -10,7 +11,9 @@ import com.kanzen.s3.ObjectStore
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -21,16 +24,11 @@ import java.time.{Instant, LocalDate}
 import java.util.{Base64, UUID}
 import scala.util.Try
 
-/** F05 — the in-house evidence store. Originals are write-once (immutable) in the `ObjectStore`; metadata + polymorphic
-  * links live in Postgres. Principal-private documents are invisible to Manager/Staff (server-side); property-bound
-  * documents respect scope. Download is a short-lived presigned URL (no public objects).
-  */
+/** F05 — the in-house evidence store, strictly tenant-scoped and audited via `MutationBoundary`. */
 object Documents {
   private type Out[A] = Either[(StatusCode, ApiError), A]
-  private val PRESIGN_TTL = 300 // seconds
+  private val PRESIGN_TTL = 300
 
-  // F02 v2 — catalogue actions for the evidence store. Bridge-equivalent to the old document-level checks (view/
-  // download = Read, upload/edit = Write), but separately grantable: e.g. download-only access without upload.
   private val viewA = Actions.byKey("document:view")
   private val uploadA = Actions.byKey("document:upload")
   private val downloadA = Actions.byKey("document:download")
@@ -63,7 +61,6 @@ object Documents {
   final case class PresignResult(url: String, expiresInSeconds: Int)
   final case class OkResult(ok: Boolean)
 
-  /** A document attached to a target, with a ready-to-render presigned URL (for galleries/thumbnails). */
   final case class LinkedDoc(
       id: UUID,
       name: String,
@@ -94,9 +91,6 @@ object Documents {
   private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such document."))
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
 
-  /** A document is visible to a principal iff: not principal-private (unless Principal), and (no property, or property
-    * in scope).
-    */
   private def visibleTo(p: Principal, d: Document, scoped: Set[UUID]): Boolean =
     (d.visibility != "principal_private" || p.role == "principal") &&
       d.propertyId.forall(scoped.contains)
@@ -115,41 +109,54 @@ object Documents {
         val source = req.source.getOrElse("manual")
         val id = UUID.randomUUID()
         val key = s"documents/${p.userId}/$id/original.${extOf(req.name)}"
+        val detail = Json.obj("name" -> req.name.asJson, "category" -> req.category.asJson, "sha256" -> sha.asJson)
 
         val pre: ConnectionIO[Out[Either[Document, Unit]]] = for {
-          authz <- Authz.forUser(p.userId, p.role)
+          authz <- Authz.forUser(p.userId, p.role, p.tenantId)
           scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
           dup <- DocumentRepo.findBySha256(sha, p.tenantId)
-        } yield {
-          if (!authz.can(uploadA)) Left(forbidden)
-          else if (visibility == "principal_private" && p.role != "principal") Left(forbidden)
-          else if (req.propertyId.exists(pid => !scoped.contains(pid))) Left(notFound)
-          else
-            dup.filter(d => visibleTo(p, d, scoped)) match {
-              case Some(d) => Right(Left(d)) // dedup hit
-              case None => Right(Right(())) // proceed
-            }
-        }
+          res <-
+            if (!authz.can(uploadA) || (visibility == "principal_private" && p.role != "principal"))
+              MutationBoundary.deny[ApiError, Either[Document, Unit]](
+                p,
+                "document.upload",
+                "document",
+                detail = detail,
+                err = forbidden
+              )
+            else if (req.propertyId.exists(pid => !scoped.contains(pid)))
+              (Left(notFound): Out[Either[Document, Unit]]).pure[ConnectionIO]
+            else
+              dup.filter(d => visibleTo(p, d, scoped)) match {
+                case Some(d) => (Right(Left(d)): Out[Either[Document, Unit]]).pure[ConnectionIO]
+                case None => (Right(Right(())): Out[Either[Document, Unit]]).pure[ConnectionIO]
+              }
+        } yield res
 
         pre.transact(xa).flatMap {
           case Left(err) => IO.pure(Left(err))
           case Right(Left(existing)) => IO.pure(Right(UploadResult(view(existing), deduped = true)))
           case Right(Right(())) =>
             store.put(key, req.contentType, bytes) *>
-              DocumentRepo
-                .insert(
-                  id,
-                  p.userId,
-                  p.tenantId,
-                  req.name,
-                  req.category,
-                  Some(req.contentType),
-                  Some(bytes.length.toLong),
-                  key,
-                  sha,
-                  visibility,
-                  source,
-                  req.propertyId
+              MutationBoundary
+                .auditedResult(p, "document.upload", "document")(
+                  DocumentRepo.insert(
+                    id,
+                    p.userId,
+                    p.tenantId,
+                    req.name,
+                    req.category,
+                    Some(req.contentType),
+                    Some(bytes.length.toLong),
+                    key,
+                    sha,
+                    visibility,
+                    source,
+                    req.propertyId
+                  )
+                )(
+                  targetIdOf = d => Some(d.id),
+                  detailOf = _ => detail
                 )
                 .transact(xa)
                 .map(d => Right(UploadResult(view(d), deduped = false)))
@@ -166,7 +173,7 @@ object Documents {
       to: Option[LocalDate] = None
   ): IO[Out[List[DocumentView]]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
       docs <-
         if (authz.can(viewA)) DocumentRepo.list(p.tenantId, category, q, from, to)
@@ -177,9 +184,6 @@ object Documents {
     tx.transact(xa)
   }
 
-  /** Load + authorize a single document for a read op; Right(doc) or the right error. The required read action defaults
-    * to `document:view`; `download` passes `document:download` so the two can be granted independently.
-    */
   private def readable(
       xa: Transactor[IO],
       p: Principal,
@@ -187,7 +191,7 @@ object Documents {
       action: com.kanzen.authz.Action = viewA
   ): IO[Out[Document]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
       doc <- DocumentRepo.find(id, p.tenantId)
     } yield
@@ -209,33 +213,50 @@ object Documents {
         }
     }
 
-  /** Load + authorize for a write op (link/delete): 404 if not visible, 403 if no write. */
-  private def writable(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Document]] = {
-    val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+  private def writableTx(p: Principal, id: UUID, actionName: String): ConnectionIO[Out[Document]] =
+    for {
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
       doc <- DocumentRepo.find(id, p.tenantId)
-    } yield doc.filter(d => visibleTo(p, d, scoped)) match {
-      case None => Left(notFound)
-      case Some(d) => if (authz.can(editA)) Right(d) else Left(forbidden)
-    }
-    tx.transact(xa)
+      res <- doc.filter(d => visibleTo(p, d, scoped)) match {
+        case None => (Left(notFound): Out[Document]).pure[ConnectionIO]
+        case Some(d) =>
+          if (authz.can(editA)) (Right(d): Out[Document]).pure[ConnectionIO]
+          else MutationBoundary.deny[ApiError, Document](p, actionName, "document", Some(id), err = forbidden)
+      }
+    } yield res
+
+  def addLink(xa: Transactor[IO], p: Principal, id: UUID, req: LinkReq): IO[Out[OkResult]] = {
+    val detail =
+      Json.obj("targetType" -> req.targetType.asJson, "targetId" -> req.targetId.asJson, "role" -> req.role.asJson)
+    writableTx(p, id, "document.link")
+      .flatMap {
+        case Left(e) => (Left(e): Out[OkResult]).pure[ConnectionIO]
+        case Right(_) =>
+          MutationBoundary
+            .audited(p, "document.link", "document", Some(id), detail)(
+              DocumentRepo.link(id, req.targetType, req.targetId, req.role, p.tenantId)
+            )
+            .as(Right(OkResult(true)): Out[OkResult])
+      }
+      .transact(xa)
   }
 
-  def addLink(xa: Transactor[IO], p: Principal, id: UUID, req: LinkReq): IO[Out[OkResult]] =
-    writable(xa, p, id).flatMap {
-      case Left(e) => IO.pure(Left(e))
-      case Right(_) =>
-        DocumentRepo.link(id, req.targetType, req.targetId, req.role).transact(xa).as(Right(OkResult(true)))
-    }
+  def unlink(xa: Transactor[IO], p: Principal, id: UUID, targetType: String, targetId: UUID): IO[Out[OkResult]] = {
+    val detail = Json.obj("targetType" -> targetType.asJson, "targetId" -> targetId.asJson)
+    writableTx(p, id, "document.unlink")
+      .flatMap {
+        case Left(e) => (Left(e): Out[OkResult]).pure[ConnectionIO]
+        case Right(_) =>
+          MutationBoundary
+            .audited(p, "document.unlink", "document", Some(id), detail)(
+              DocumentRepo.unlink(id, targetType, targetId, p.tenantId)
+            )
+            .as(Right(OkResult(true)): Out[OkResult])
+      }
+      .transact(xa)
+  }
 
-  def unlink(xa: Transactor[IO], p: Principal, id: UUID, targetType: String, targetId: UUID): IO[Out[OkResult]] =
-    writable(xa, p, id).flatMap {
-      case Left(e) => IO.pure(Left(e))
-      case Right(_) => DocumentRepo.unlink(id, targetType, targetId).transact(xa).as(Right(OkResult(true)))
-    }
-
-  /** The documents attached to a target — visibility/scope filtered, each with a presigned URL. */
   def forTarget(
       store: ObjectStore,
       xa: Transactor[IO],
@@ -244,7 +265,7 @@ object Documents {
       targetId: UUID
   ): IO[Out[List[LinkedDoc]]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
       docs <-
         if (authz.can(viewA)) DocumentRepo.documentsForWithRole(targetType, targetId, p.tenantId)
@@ -269,28 +290,38 @@ object Documents {
     }
   }
 
-  /** Remove a document from a target: unlink it, then soft-delete the document if it's no longer attached to anything
-    * (dedup-safe — a photo shared with another asset survives). The immutable original is retained in the object store
-    * either way (house rule).
-    */
-  def removeFrom(xa: Transactor[IO], p: Principal, id: UUID, targetType: String, targetId: UUID): IO[Out[OkResult]] =
-    writable(xa, p, id).flatMap {
-      case Left(e) => IO.pure(Left(e))
-      case Right(_) =>
-        (for {
-          _ <- DocumentRepo.unlink(id, targetType, targetId)
-          remaining <- DocumentRepo.targetsOf(id)
-          _ <- if (remaining.isEmpty) DocumentRepo.softDelete(id, p.tenantId).void else ().pure[ConnectionIO]
-        } yield Right(OkResult(true)): Out[OkResult]).transact(xa)
-    }
+  def removeFrom(xa: Transactor[IO], p: Principal, id: UUID, targetType: String, targetId: UUID): IO[Out[OkResult]] = {
+    val detail = Json.obj("targetType" -> targetType.asJson, "targetId" -> targetId.asJson)
+    writableTx(p, id, "document.remove_from")
+      .flatMap {
+        case Left(e) => (Left(e): Out[OkResult]).pure[ConnectionIO]
+        case Right(_) =>
+          MutationBoundary
+            .audited(p, "document.remove_from", "document", Some(id), detail)(
+              for {
+                _ <- DocumentRepo.unlink(id, targetType, targetId, p.tenantId)
+                remaining <- DocumentRepo.targetsOf(id, p.tenantId)
+                _ <- if (remaining.isEmpty) DocumentRepo.softDelete(id, p.tenantId).void else ().pure[ConnectionIO]
+              } yield ()
+            )
+            .as(Right(OkResult(true)): Out[OkResult])
+      }
+      .transact(xa)
+  }
 
   def softDelete(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[OkResult]] =
-    writable(xa, p, id).flatMap {
-      case Left(e) => IO.pure(Left(e))
-      case Right(_) => DocumentRepo.softDelete(id, p.tenantId).transact(xa).as(Right(OkResult(true)))
-    }
+    writableTx(p, id, "document.delete")
+      .flatMap {
+        case Left(e) => (Left(e): Out[OkResult]).pure[ConnectionIO]
+        case Right(_) =>
+          MutationBoundary
+            .audited(p, "document.delete", "document", Some(id))(
+              DocumentRepo.softDelete(id, p.tenantId)
+            )
+            .as(Right(OkResult(true)): Out[OkResult])
+      }
+      .transact(xa)
 
-  // ---- endpoints ----
   private val err = statusCode.and(jsonBody[ApiError])
 
   val uploadEndpoint: Endpoint[String, UploadReq, (StatusCode, ApiError), UploadResult, Any] =

@@ -57,7 +57,7 @@ object NlQuery {
   ): IO[Out[QueryResult]] =
     // NL is Principal-only in v1: the asker can see the whole estate, so unscoped aggregates carry no leak
     // (Manager/Staff get 403). Scoped, role-aware NL is a follow-up. Registry read is the floor.
-    Authz.forUser(p.userId, p.role).transact(xa).flatMap { a =>
+    Authz.forUser(p.userId, p.role, p.tenantId).transact(xa).flatMap { a =>
       if (p.role != "principal" || !a.can(Actions.byKey("asset:view"))) IO.pure(Left(forbidden): Out[QueryResult])
       else
         // Bedrock/F32: parse the prompt → a typed read-only intent (the security floor) through the seam, then execute

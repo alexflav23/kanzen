@@ -1,5 +1,6 @@
 package com.kanzen.asset
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -25,7 +26,7 @@ object RestructureRepo {
       kind: String,
       inputs: Json,
       outputs: Json,
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[UUID] =
     sql"insert into restructure_operations (tenant_id, kind, inputs, outputs) values ($tenantId, $kind, $inputs, $outputs) returning id"
       .query[UUID]
@@ -38,49 +39,64 @@ object RestructureRepo {
       outputs: Json,
       before: Json,
       after: Json,
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[UUID] =
     sql"""insert into restructure_operations (tenant_id, kind, inputs, outputs, cost_basis_before, cost_basis_after)
           values ($tenantId, $kind, $inputs, $outputs, $before, $after) returning id""".query[UUID].unique
 
-  def get(id: UUID): ConnectionIO[Option[(String, Json, Json)]] =
-    sql"select kind, inputs, outputs from restructure_operations where id = $id".query[(String, Json, Json)].option
+  def get(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[(String, Json, Json)]] =
+    sql"select kind, inputs, outputs from restructure_operations where id = $id and tenant_id = $tenantId"
+      .query[(String, Json, Json)]
+      .option
 
-  def costBasisBefore(id: UUID): ConnectionIO[Option[Json]] =
-    sql"select cost_basis_before from restructure_operations where id = $id".query[Option[Json]].option.map(_.flatten)
+  def costBasisBefore(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[Json]] =
+    sql"select cost_basis_before from restructure_operations where id = $id and tenant_id = $tenantId"
+      .query[Option[Json]]
+      .option
+      .map(_.flatten)
 
-  def markReversed(opId: UUID, byOpId: UUID): ConnectionIO[Int] =
-    sql"update restructure_operations set reversed_by = $byOpId where id = $opId".update.run
+  def markReversed(opId: UUID, byOpId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update restructure_operations set reversed_by = $byOpId where id = $opId and tenant_id = $tenantId".update.run
 
   // ---- asset lineage / cost basis (non-destructive) ---------------------------------------
-  def assetCost(id: UUID): ConnectionIO[Option[Long]] =
-    sql"select acquisition_cost_minor from assets where id = $id".query[Option[Long]].option.map(_.flatten)
+  def assetCost(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[Long]] =
+    sql"select acquisition_cost_minor from assets where id = $id and tenant_id = $tenantId"
+      .query[Option[Long]]
+      .option
+      .map(_.flatten)
 
-  def setCost(id: UUID, costMinor: Option[Long]): ConnectionIO[Int] =
-    sql"update assets set acquisition_cost_minor = $costMinor where id = $id".update.run
+  def setCost(id: UUID, costMinor: Option[Long], tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update assets set acquisition_cost_minor = $costMinor where id = $id and tenant_id = $tenantId".update.run
 
-  def setRestructuredFrom(id: UUID, lineage: Json): ConnectionIO[Int] =
-    sql"update assets set restructured_from = $lineage where id = $id".update.run
+  def setRestructuredFrom(id: UUID, lineage: Json, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update assets set restructured_from = $lineage where id = $id and tenant_id = $tenantId".update.run
 
   /** Mark an original as superseded by another asset — kept + linked, never deleted (AC5). */
-  def supersede(id: UUID, by: UUID): ConnectionIO[Int] =
-    sql"update assets set superseded_at = now(), superseded_by = $by where id = $id".update.run
+  def supersede(id: UUID, by: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update assets set superseded_at = now(), superseded_by = $by where id = $id and tenant_id = $tenantId".update.run
 
   /** Supersede with no single survivor (e.g. a split parent). */
-  def supersedeNoSurvivor(id: UUID): ConnectionIO[Int] =
-    sql"update assets set superseded_at = now() where id = $id".update.run
+  def supersedeNoSurvivor(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update assets set superseded_at = now() where id = $id and tenant_id = $tenantId".update.run
 
-  def unsupersede(id: UUID): ConnectionIO[Int] =
-    sql"update assets set superseded_at = null, superseded_by = null where id = $id".update.run
+  def unsupersede(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update assets set superseded_at = null, superseded_by = null where id = $id and tenant_id = $tenantId".update.run
 
   /** (owner_id, category_id, title, acquisition_cost_minor) — for legacy children + previews. */
-  def assetBasics(id: UUID): ConnectionIO[Option[(Option[UUID], Option[UUID], String, Option[Long])]] =
-    sql"select owner_id, category_id, title, acquisition_cost_minor from assets where id = $id"
+  def assetBasics(
+      id: UUID,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[Option[(Option[UUID], Option[UUID], String, Option[Long])]] =
+    sql"""select owner_id, category_id, title, acquisition_cost_minor from assets
+          where id = $id and tenant_id = $tenantId and deleted_at is null"""
       .query[(Option[UUID], Option[UUID], String, Option[Long])]
       .option
 
-  def isSuperseded(id: UUID): ConnectionIO[Boolean] =
-    sql"select superseded_at is not null from assets where id = $id".query[Boolean].option.map(_.getOrElse(false))
+  def isSuperseded(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Boolean] =
+    sql"select superseded_at is not null from assets where id = $id and tenant_id = $tenantId"
+      .query[Boolean]
+      .option
+      .map(_.getOrElse(false))
 
   /** A legacy/child asset: relaxed fields (approximate cost/date, optional category, note). */
   def createBare(
@@ -92,7 +108,7 @@ object RestructureRepo {
       currency: Option[String],
       acquisitionDate: Option[LocalDate],
       uncertaintyNote: Option[String],
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[UUID] =
     sql"""insert into assets (tenant_id, owner_id, title, category_id, parent_asset_id, acquisition_cost_minor,
             acquisition_currency, acquisition_date, uncertainty_note)

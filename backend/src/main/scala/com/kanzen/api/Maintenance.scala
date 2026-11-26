@@ -2,15 +2,16 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
+import com.kanzen.events.Events
 import com.kanzen.maintenance.{MaintenanceRepo, MaintenanceService, PlanRow}
 import com.kanzen.property.PropertyRepo
 import com.kanzen.tasks.TaskRepo
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
 import io.circe.Json
 import io.circe.generic.auto._
 import io.circe.syntax._
@@ -24,7 +25,8 @@ import java.time.LocalDate
 import java.util.UUID
 
 /** F11 — maintenance plans + reminder engine. Completing a service rolls `next_due` forward by frequency and logs it;
-  * `dueSoon` flags plans within their lead window. Operational: Manager writes, Staff read, Principal admin.
+  * `dueSoon` flags plans within their lead window. Operational: Manager writes, Staff read, Principal admin. Strictly
+  * scoped to `p.tenantId`.
   */
 object Maintenance {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -70,99 +72,132 @@ object Maintenance {
 
   def list(xa: Transactor[IO], p: Principal): IO[Out[List[PlanView]]] = {
     val today = LocalDate.now()
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       if (!authz.can(Actions.byKey("maintenance:view"))) (Left(forbidden): Out[List[PlanView]]).pure[ConnectionIO]
-      else MaintenanceRepo.list.map(ps => Right(ps.map(view(_, today))): Out[List[PlanView]])
+      else MaintenanceRepo.list(p.tenantId).map(ps => Right(ps.map(view(_, today))): Out[List[PlanView]])
     }
     tx.transact(xa)
   }
 
   def create(xa: Transactor[IO], p: Principal, r: CreateReq): IO[Out[PlanView]] = {
     val today = LocalDate.now()
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("maintenance:create"))) (Left(forbidden): Out[PlanView]).pure[ConnectionIO]
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+      if (!authz.can(Actions.byKey("maintenance:create")))
+        MutationBoundary.deny[ApiError, PlanView](
+          p,
+          "maintenance.create",
+          "maintenance",
+          detail = Json.obj("title" -> r.title.asJson),
+          err = forbidden
+        )
       else
-        MaintenanceRepo
-          .insert(
-            p.userId,
-            p.tenantId,
-            r.title,
-            r.propertyId,
-            r.vendor,
-            r.frequency,
-            r.firstDue,
-            r.leadDays.getOrElse(5)
-          )
-          .flatMap(pl =>
-            EventRepo
-              .emit(
-                Envelope(
-                  Events.Maintenance.Scheduled,
-                  Actor.user(p.userId),
-                  Subject("maintenance", pl.id),
-                  p.userId,
-                  r.propertyId,
-                  Json.obj("title" -> r.title.asJson, "frequency" -> r.frequency.asJson)
+        r.propertyId
+          .fold(true.pure[ConnectionIO])(pid => PropertyRepo.findProperty(pid, p.tenantId).map(_.isDefined))
+          .flatMap {
+            case false => (Left(notFound): Out[PlanView]).pure[ConnectionIO]
+            case true =>
+              MutationBoundary
+                .auditedResult(p, "maintenance.create", "maintenance")(
+                  MaintenanceRepo.insert(
+                    p.userId,
+                    p.tenantId,
+                    r.title,
+                    r.propertyId,
+                    r.vendor,
+                    r.frequency,
+                    r.firstDue,
+                    r.leadDays.getOrElse(5)
+                  )
+                )(
+                  targetIdOf = pl => Some(pl.id),
+                  detailOf = _ => Json.obj("title" -> r.title.asJson, "frequency" -> r.frequency.asJson),
+                  emitEventOf = pl =>
+                    Some(
+                      (
+                        Events.Maintenance.Scheduled,
+                        pl.id,
+                        r.propertyId,
+                        Json.obj("title" -> r.title.asJson, "frequency" -> r.frequency.asJson)
+                      )
+                    )
                 )
-              )
-              .as(Right(view(pl, today)): Out[PlanView])
-          )
+                .map(pl => Right(view(pl, today)): Out[PlanView])
+          }
     }
     tx.transact(xa)
   }
 
   def complete(xa: Transactor[IO], p: Principal, id: UUID, r: CompleteReq): IO[Out[CompleteResult]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
-      exists <- MaintenanceRepo.exists(id)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       res <-
-        if (!authz.can(Actions.byKey("maintenance:edit"))) (Left(forbidden): Out[CompleteResult]).pure[ConnectionIO]
-        else if (!exists) (Left(notFound): Out[CompleteResult]).pure[ConnectionIO]
+        if (!authz.can(Actions.byKey("maintenance:edit")))
+          MutationBoundary.deny[ApiError, CompleteResult](
+            p,
+            "maintenance.complete",
+            "maintenance",
+            Some(id),
+            err = forbidden
+          )
         else
-          MaintenanceRepo
-            .complete(id, r.performedOn.getOrElse(LocalDate.now()), r.costMinor)
-            .flatMap(nd =>
-              EventRepo
-                .emit(
-                  Envelope(
-                    Events.Maintenance.Completed,
-                    Actor.user(p.userId),
-                    Subject("maintenance", id),
-                    p.userId,
-                    None,
-                    Json.obj("nextDue" -> nd.toString.asJson)
-                  )
-                )
-                .as(Right(CompleteResult(nd)): Out[CompleteResult])
-            )
+          MaintenanceRepo.completeOpt(id, r.performedOn.getOrElse(LocalDate.now()), r.costMinor, p.tenantId).flatMap {
+            case None => (Left(notFound): Out[CompleteResult]).pure[ConnectionIO]
+            case Some(nd) =>
+              MutationBoundary
+                .audited(
+                  p,
+                  "maintenance.complete",
+                  "maintenance",
+                  Some(id),
+                  Json.obj("nextDue" -> nd.toString.asJson, "costMinor" -> r.costMinor.asJson),
+                  emitEvent = Some((Events.Maintenance.Completed, None, Json.obj("nextDue" -> nd.toString.asJson)))
+                )(CompleteResult(nd).pure[ConnectionIO])
+                .map(Right(_): Out[CompleteResult])
+          }
     } yield res
     tx.transact(xa)
   }
 
-  /** Spawn a task from a plan into the plan's property task project, due on next_due (Manager+; F11). The task lands on
-    * the Calendar via its due date (the plan's own next_due also overlays read-only).
-    */
+  /** Spawn a task from a plan into the plan's property task project, due on next_due (Manager+; F11). */
   def spawnTask(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[SpawnResult]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
-      plan <- MaintenanceRepo.findRow(id)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       res <-
-        if (!authz.can(Actions.byKey("maintenance:edit"))) (Left(forbidden): Out[SpawnResult]).pure[ConnectionIO]
+        if (!authz.can(Actions.byKey("maintenance:edit")))
+          MutationBoundary.deny[ApiError, SpawnResult](
+            p,
+            "maintenance.spawn_task",
+            "maintenance",
+            Some(id),
+            err = forbidden
+          )
         else
-          plan match {
+          MaintenanceRepo.findRow(id, p.tenantId).flatMap {
             case None => (Left(notFound): Out[SpawnResult]).pure[ConnectionIO]
             case Some(pl) =>
               pl.propertyId match {
                 case None =>
                   (Left(badReq("plan has no property — can't route a task")): Out[SpawnResult]).pure[ConnectionIO]
                 case Some(propId) =>
-                  PropertyRepo.taskProjectId(propId).flatMap {
+                  PropertyRepo.taskProjectId(propId, p.tenantId).flatMap {
                     case None =>
                       (Left(badReq("this property has no linked task project")): Out[SpawnResult]).pure[ConnectionIO]
                     case Some(projId) =>
-                      TaskRepo
-                        .createTask(p.tenantId, projId, pl.title.getOrElse("Maintenance"), pl.nextDue, None)
-                        .map(t => Right(SpawnResult(t.id, pl.nextDue)): Out[SpawnResult])
+                      MutationBoundary
+                        .auditedResult(p, "maintenance.spawn_task", "task")(
+                          TaskRepo
+                            .createTask(p.tenantId, projId, pl.title.getOrElse("Maintenance"), pl.nextDue, None)
+                            .map(t => SpawnResult(t.id, pl.nextDue))
+                        )(
+                          targetIdOf = sr => Some(sr.taskId),
+                          detailOf = sr =>
+                            Json.obj(
+                              "planId" -> id.asJson,
+                              "taskId" -> sr.taskId.asJson,
+                              "dueOn" -> sr.dueOn.map(_.toString).asJson
+                            )
+                        )
+                        .map(Right(_): Out[SpawnResult])
                   }
               }
           }

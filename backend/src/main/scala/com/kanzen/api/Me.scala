@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.Auth
 import com.kanzen.authz.{Level, PermissionRepo}
 import com.kanzen.docs.DocumentRepo
@@ -10,7 +11,9 @@ import com.kanzen.s3.ObjectStore
 import doobie.implicits._
 import doobie.postgres.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -82,17 +85,18 @@ object Me {
       .serverLogic(p =>
         (_: Unit) => {
           val tx = for {
-            rules <- PermissionRepo.rulesFor(p.role)
+            rules <- PermissionRepo.rulesFor(p.role, p.tenantId)
             row <- sql"""select u.display_name, u.colour, d.s3_key
                          from users u
                          left join documents d
                            on d.id = coalesce(
                                 u.photo_document_id,
                                 (select er.photo_document_id from employment_records er
-                                 where er.user_id = u.id and er.deleted_at is null order by er.created_at limit 1)
+                                 where er.user_id = u.id and er.tenant_id = ${p.tenantId}
+                                   and er.deleted_at is null order by er.created_at limit 1)
                               )
-                           and d.deleted_at is null
-                         where u.id = ${p.userId}"""
+                           and d.tenant_id = ${p.tenantId} and d.deleted_at is null
+                         where u.id = ${p.userId} and u.tenant_id = ${p.tenantId}"""
               .query[(String, String, Option[String])]
               .option
           } yield (rules, row)
@@ -143,7 +147,10 @@ object Me {
             )
           )
         else
-          sql"update users set colour = $v where id = ${p.userId}".update.run
+          MutationBoundary
+            .audited(p, "me.colour", "user", Some(p.userId), Json.obj("colour" -> v.asJson))(
+              sql"update users set colour = $v where id = ${p.userId} and tenant_id = ${p.tenantId}".update.run.void
+            )
             .transact(xa)
             .as(Right(()): Either[(StatusCode, ApiError), Unit])
       }
@@ -162,15 +169,23 @@ object Me {
                   Unit
                 ]).pure[doobie.ConnectionIO]
               case Some(_) =>
-                (sql"update users set photo_document_id = $did where id = ${p.userId}".update.run *>
-                  sql"update employment_records set photo_document_id = $did where user_id = ${p.userId} and deleted_at is null".update.run)
+                MutationBoundary
+                  .audited(p, "me.photo", "user", Some(p.userId), Json.obj("documentId" -> did.asJson))(
+                    (sql"update users set photo_document_id = $did where id = ${p.userId} and tenant_id = ${p.tenantId}".update.run *>
+                      sql"update employment_records set photo_document_id = $did where user_id = ${p.userId} and tenant_id = ${p.tenantId} and deleted_at is null".update.run).void
+                  )
                   .as(Right(()): Either[(StatusCode, ApiError), Unit])
             }
           case None =>
-            (sql"update users set photo_document_id = null where id = ${p.userId}".update.run *>
-              sql"update employment_records set photo_document_id = null where user_id = ${p.userId} and deleted_at is null".update.run)
+            MutationBoundary
+              .audited(p, "me.photo", "user", Some(p.userId), Json.obj("documentId" -> Json.Null))(
+                (sql"update users set photo_document_id = null where id = ${p.userId} and tenant_id = ${p.tenantId}".update.run *>
+                  sql"update employment_records set photo_document_id = null where user_id = ${p.userId} and tenant_id = ${p.tenantId} and deleted_at is null".update.run).void
+              )
               .as(Right(()): Either[(StatusCode, ApiError), Unit])
         }
         tx.transact(xa)
       }
+
+  val endpoints: List[AnyEndpoint] = List(endpoint, colourEndpoint, photoEndpoint)
 }

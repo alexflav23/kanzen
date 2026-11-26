@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.events.{Actor, Envelope, EventRepo, Subject}
@@ -12,6 +13,7 @@ import doobie.implicits._
 import doobie.util.transactor.Transactor
 import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -22,8 +24,8 @@ import java.time.LocalDate
 import java.util.UUID
 import scala.util.Try
 
-/** F35 products/stock + F36 predictive replenishment. Operational (Manager write, Staff read). The forecast learns a
-  * product's purchase cadence and predicts run-out.
+/** F35 products/stock + F36 predictive replenishment. Operational (Manager write, Staff read), strictly scoped to
+  * `p.tenantId`.
   */
 object Products {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -44,7 +46,6 @@ object Products {
   final case class ForecastReq(purchaseDates: List[String], leadDays: Option[Int])
   final case class ForecastResult(avgIntervalDays: Option[Double], predictedNext: Option[String], dueSoon: Boolean)
 
-  // Minimal mapper (create/reorder paths have no joined vendor); listView carries the buy-link.
   private def pv(p: Product, unit: Option[String] = None): ProductView =
     ProductView(
       p.id,
@@ -74,28 +75,42 @@ object Products {
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
 
   def list(xa: Transactor[IO], p: Principal): IO[Out[List[ProductView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { a =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { a =>
       if (!a.can(Actions.byKey("product:view"))) (Left(forbidden): Out[List[ProductView]]).pure[ConnectionIO]
-      else ProductRepo.listView.map(ps => Right(ps.map(pvRow)): Out[List[ProductView]])
+      else ProductRepo.listView(p.tenantId).map(ps => Right(ps.map(pvRow)): Out[List[ProductView]])
     }
     tx.transact(xa)
   }
 
   def reorder(xa: Transactor[IO], p: Principal): IO[Out[List[ProductView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { a =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { a =>
       if (!a.can(Actions.byKey("product:view"))) (Left(forbidden): Out[List[ProductView]]).pure[ConnectionIO]
-      else ProductRepo.needingReorder.map(ps => Right(ps.map(p => pv(p))): Out[List[ProductView]])
+      else ProductRepo.needingReorder(p.tenantId).map(ps => Right(ps.map(pr => pv(pr))): Out[List[ProductView]])
     }
     tx.transact(xa)
   }
 
   def create(xa: Transactor[IO], p: Principal, r: CreateReq): IO[Out[ProductView]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { a =>
-      if (!a.can(Actions.byKey("product:create"))) (Left(forbidden): Out[ProductView]).pure[ConnectionIO]
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { a =>
+      if (!a.can(Actions.byKey("product:create")))
+        MutationBoundary.deny[ApiError, ProductView](
+          p,
+          "product.create",
+          "product",
+          detail = Json.obj("name" -> r.name.asJson),
+          err = forbidden
+        )
       else
-        ProductRepo
-          .insertOwned(p.userId, r.name, r.preferredSpec, r.unit)
-          .map(x => Right(pv(x, r.unit)): Out[ProductView])
+        MutationBoundary
+          .auditedResult(p, "product.create", "product")(
+            ProductRepo
+              .insertOwned(p.userId, r.name, r.preferredSpec, r.unit, p.tenantId)
+              .map(x => pv(x, r.unit))
+          )(
+            targetIdOf = v => Some(v.id),
+            detailOf = v => Json.obj("name" -> v.name.asJson, "unit" -> v.unit.asJson)
+          )
+          .map(Right(_): Out[ProductView])
     }
     tx.transact(xa)
   }
@@ -104,15 +119,32 @@ object Products {
     if (!STOCK.contains(status)) IO.pure(Left(badReq(s"status must be one of ${STOCK.mkString(", ")}")))
     else {
       val tx = for {
-        authz <- Authz.forUser(p.userId, p.role)
-        exists <- ProductRepo.exists(id)
+        authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+        exists <- ProductRepo.exists(id, p.tenantId)
         res <-
-          if (!authz.can(Actions.byKey("product:edit"))) (Left(forbidden): Out[ProductView]).pure[ConnectionIO]
+          if (!authz.can(Actions.byKey("product:edit")))
+            MutationBoundary.deny[ApiError, ProductView](
+              p,
+              "product.set_stock",
+              "product",
+              Some(id),
+              Json.obj("status" -> status.asJson),
+              forbidden
+            )
           else if (!exists) (Left(notFound): Out[ProductView]).pure[ConnectionIO]
           else
-            ProductRepo.setStock(id, status) *>
-              emitStock(p, id, status) *> // F34: out/low transitions become events (buy requests, alerts)
-              ProductRepo.listView.map(_.find(_.id == id).map(pvRow).toRight(notFound))
+            MutationBoundary
+              .audited(
+                p,
+                "product.set_stock",
+                "product",
+                Some(id),
+                Json.obj("status" -> status.asJson)
+              )(
+                ProductRepo.setStock(id, status, p.tenantId) *>
+                  emitStock(p, id, status) *>
+                  ProductRepo.listView(p.tenantId).map(_.find(_.id == id).map(pvRow).toRight(notFound))
+              )
       } yield res
       tx.transact(xa)
     }
@@ -128,10 +160,20 @@ object Products {
     eventType match {
       case None => ().pure[ConnectionIO]
       case Some(et) =>
-        ProductRepo.ownerAndProperty(id).flatMap {
+        ProductRepo.ownerAndProperty(id, p.tenantId).flatMap {
           case Some((owner, propertyId)) =>
             EventRepo
-              .emit(Envelope(et, Actor.user(p.userId), Subject("product", id), owner, propertyId, Json.obj()))
+              .emit(
+                Envelope(
+                  et,
+                  Actor.user(p.userId),
+                  Subject("product", id),
+                  owner,
+                  propertyId,
+                  Json.obj(),
+                  tenantId = p.tenantId
+                )
+              )
               .void
           case None => ().pure[ConnectionIO]
         }
@@ -141,7 +183,7 @@ object Products {
   /** F36 — given purchase history, predict the next purchase + flag if due within lead. */
   def forecast(xa: Transactor[IO], p: Principal, r: ForecastReq): IO[Out[ForecastResult]] = {
     val parsed = r.purchaseDates.flatMap(s => Try(LocalDate.parse(s)).toOption).sorted
-    val tx = Authz.forUser(p.userId, p.role).map { a =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).map { a =>
       if (!a.can(Actions.byKey("product:view"))) Left(forbidden)
       else {
         val avg = ReplenishmentService.avgIntervalDays(parsed)

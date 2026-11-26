@@ -1,5 +1,6 @@
 package com.kanzen.receipt
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -50,7 +51,7 @@ object ReceiptRepo {
       merchant: Option[String],
       totalMinor: Option[Long],
       currency: Option[String],
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[Receipt] =
     (fr"""insert into receipts (tenant_id, owner_id, kind, merchant, total_minor, currency)
           values ($tenantId, $ownerId, $kind, $merchant, $totalMinor, $currency) returning""" ++ rCols)
@@ -64,32 +65,39 @@ object ReceiptRepo {
       totalMinor: Option[Long],
       currency: Option[String],
       brandNorm: Option[String],
-      suggestedCategory: Option[String]
+      suggestedCategory: Option[String],
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[LineItem] =
-    (fr"""insert into receipt_line_items (receipt_id, line_no, description, total_minor, currency, brand_norm, suggested_category)
-          values ($receiptId, $lineNo, $description, $totalMinor, $currency, $brandNorm, $suggestedCategory)
+    (fr"""insert into receipt_line_items (tenant_id, receipt_id, line_no, description, total_minor, currency, brand_norm, suggested_category)
+          values ($tenantId, $receiptId, $lineNo, $description, $totalMinor, $currency, $brandNorm, $suggestedCategory)
           returning""" ++ liCols).query[LineItem].unique
 
-  def get(id: UUID): ConnectionIO[Option[Receipt]] =
-    (fr"select" ++ rCols ++ fr"from receipts where id = $id").query[Receipt].option
+  def get(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[Receipt]] =
+    (fr"select" ++ rCols ++ fr"from receipts where id = $id and tenant_id = $tenantId").query[Receipt].option
 
-  def list: ConnectionIO[List[Receipt]] =
-    (fr"select" ++ rCols ++ fr"from receipts order by created_at desc").query[Receipt].to[List]
+  def list(tenantId: UUID): ConnectionIO[List[Receipt]] =
+    (fr"select" ++ rCols ++ fr"from receipts where tenant_id = $tenantId order by created_at desc")
+      .query[Receipt]
+      .to[List]
 
-  def lines(receiptId: UUID): ConnectionIO[List[LineItem]] =
-    (fr"select" ++ liCols ++ fr"from receipt_line_items where receipt_id = $receiptId order by line_no")
+  def list: ConnectionIO[List[Receipt]] = list(Tenant.DefaultId)
+
+  def lines(receiptId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[LineItem]] =
+    (fr"select" ++ liCols ++ fr"from receipt_line_items where receipt_id = $receiptId and tenant_id = $tenantId order by line_no")
       .query[LineItem]
       .to[List]
 
-  def lineExists(lineId: UUID, receiptId: UUID): ConnectionIO[Boolean] =
-    sql"select exists(select 1 from receipt_line_items where id = $lineId and receipt_id = $receiptId)"
+  def lineExists(lineId: UUID, receiptId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Boolean] =
+    sql"select exists(select 1 from receipt_line_items where id = $lineId and receipt_id = $receiptId and tenant_id = $tenantId)"
       .query[Boolean]
       .unique
 
-  def confirmLine(lineId: UUID, category: String): ConnectionIO[Int] =
-    sql"update receipt_line_items set confirmed_category = $category, status = 'confirmed' where id = $lineId".update.run
+  def confirmLine(lineId: UUID, category: String, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update receipt_line_items set confirmed_category = $category, status = 'confirmed' where id = $lineId and tenant_id = $tenantId".update.run
 
-  /** Total spend across confirmed/parsed line items for a brand (F32 product-level spend). */
-  def spendByBrand(brandNorm: String): ConnectionIO[Long] =
-    sql"select coalesce(sum(total_minor), 0) from receipt_line_items where brand_norm = $brandNorm".query[Long].unique
+  /** Total spend across confirmed/parsed line items for a brand within `tenantId` (F32 product-level spend). */
+  def spendByBrand(brandNorm: String, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Long] =
+    sql"select coalesce(sum(total_minor), 0) from receipt_line_items where brand_norm = $brandNorm and tenant_id = $tenantId"
+      .query[Long]
+      .unique
 }

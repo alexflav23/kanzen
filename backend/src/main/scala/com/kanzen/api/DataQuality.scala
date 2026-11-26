@@ -2,13 +2,16 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
 import com.kanzen.quality.{CompletenessService, DataQualityRepo, QualityFlag, RegistryHealth}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -17,10 +20,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F23 — completeness scoring + data-quality flags + registry health. Registry-private: completeness/health gated on
-  * `asset` read (Manager carve-out, Staff none); the flag stream + scan/resolve gated on `data_quality` (Principal
-  * writes, Manager reads).
-  */
+/** F23 — completeness scoring + data-quality flags + registry health, strictly tenant-scoped. */
 object DataQuality {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -42,20 +42,20 @@ object DataQuality {
     )
 
   private val forbidden: (StatusCode, ApiError) = (StatusCode.Forbidden, ApiError(403, "forbidden", "no access"))
-  private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such asset."))
+  private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "Not found."))
 
   private def gate[A](p: Principal, action: Action)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
 
   def completeness(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[Completeness]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { a =>
         if (!a.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[Completeness]).pure[ConnectionIO]
         else
-          DataQualityRepo.checksFor(assetId).map {
+          DataQualityRepo.checksFor(assetId, p.tenantId).map {
             case None => Left(notFound)
             case Some(c) => Right(Completeness(CompletenessService.score(c), CompletenessService.missing(c)))
           }
@@ -63,16 +63,47 @@ object DataQuality {
       .transact(xa)
 
   def registryHealth(xa: Transactor[IO], p: Principal): IO[Out[HealthView]] =
-    gate(p, Actions.byKey("asset:view"))(DataQualityRepo.registryHealth.map(hv)).transact(xa)
+    gate(p, Actions.byKey("asset:view"))(DataQualityRepo.registryHealth(p.tenantId).map(hv)).transact(xa)
 
   def stream(xa: Transactor[IO], p: Principal): IO[Out[List[FlagView]]] =
-    gate(p, Actions.byKey("data_quality:view"))(DataQualityRepo.openFlags.map(_.map(fv))).transact(xa)
+    gate(p, Actions.byKey("data_quality:view"))(DataQualityRepo.openFlags(p.tenantId).map(_.map(fv))).transact(xa)
 
   def scan(xa: Transactor[IO], p: Principal): IO[Out[ScanResult]] =
-    gate(p, Actions.byKey("data_quality:scan"))(DataQualityRepo.scan.map(ScanResult(_))).transact(xa)
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(Actions.byKey("data_quality:scan")))
+          MutationBoundary.deny[ApiError, ScanResult](p, "data_quality.scan", "data_quality", err = forbidden)
+        else
+          MutationBoundary
+            .auditedResult(p, "data_quality.scan", "data_quality")(
+              DataQualityRepo.scan(p.tenantId).map(ScanResult(_))
+            )(
+              targetIdOf = _ => None,
+              detailOf = sr => Json.obj("flagsRaised" -> sr.flagsRaised.asJson)
+            )
+            .map(Right(_): Out[ScanResult])
+      }
+      .transact(xa)
 
   def resolve(xa: Transactor[IO], p: Principal, flagId: UUID, status: String): IO[Out[Ok]] =
-    gate(p, Actions.byKey("data_quality:edit"))(DataQualityRepo.setStatus(flagId, status).map(n => Ok(n > 0)))
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        val actKey = s"data_quality.$status"
+        if (!a.can(Actions.byKey("data_quality:edit")))
+          MutationBoundary.deny[ApiError, Ok](p, actKey, "data_quality_flag", Some(flagId), err = forbidden)
+        else
+          MutationBoundary
+            .audited(
+              p,
+              actKey,
+              "data_quality_flag",
+              Some(flagId),
+              Json.obj("status" -> status.asJson)
+            )(DataQualityRepo.setStatus(flagId, status, p.tenantId))
+            .map(n => if (n > 0) Right(Ok(true)): Out[Ok] else Left(notFound))
+      }
       .transact(xa)
 
   private val err = statusCode.and(jsonBody[ApiError])

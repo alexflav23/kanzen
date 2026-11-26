@@ -43,11 +43,11 @@ object Search {
 
   def search(xa: Transactor[IO], p: Principal, q: String): IO[Out[Results]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { a =>
         if (!a.can(Actions.byKey("search:view"))) (Left(forbidden): Out[Results]).pure[ConnectionIO]
         else
-          SearchRepo.hits(q).map { hits =>
+          SearchRepo.hits(q, p.tenantId).map { hits =>
             val allowed = hits
               .filter(h => visible(a, h.entityType))
               .map((h: SearchHit) => Hit(h.entityType, h.entityId, h.title, h.subtitle))

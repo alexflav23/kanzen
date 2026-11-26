@@ -2,7 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
-import com.kanzen.audit.AuditRepo
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz, Level, PermissionRepo}
 import doobie.ConnectionIO
@@ -19,10 +19,9 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F02 — admin role-management: read the whole permission matrix and edit it (the "very granular permission set an
-  * admin can control"). The same rules the [[Authz]] enforces everywhere are stored here; editing a rule recalibrates
-  * every principal's UI on their next `/api/me`. Admin only (`*`=admin), default-deny, every change audited. The
-  * principal's root grant (`principal` · `*` · admin) is protected so an admin can't lock themselves out.
+/** F02 — admin role-management: read and edit the permission matrix scoped strictly to `p.tenantId`. Custom roles and
+  * rule overrides are isolated per tenant; global system/starter roles cannot be deleted by a tenant; every allowed and
+  * denied write is transactionally audited.
   */
 object Roles {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -70,19 +69,34 @@ object Roles {
   private def isRootGrant(role: String, resource: String, field: Option[String]): Boolean =
     role == "principal" && resource == "*" && field.isEmpty
 
-  private def adminOnly[A](p: Principal)(body: => ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+  private def adminOnlyRead[A](p: Principal)(body: => ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(authz => if (authz.can(Level.Admin, "*")) body else (Left(forbidden): Out[A]).pure[ConnectionIO])
 
+  private def adminOnlyWrite[A](
+      p: Principal,
+      auditAction: String,
+      targetType: String,
+      deniedDetail: Json = Json.obj()
+  )(body: => ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(authz =>
+        if (authz.can(Level.Admin, "*")) body
+        else MutationBoundary.deny(p, auditAction, targetType, None, deniedDetail, forbidden)
+      )
+
   def listRoles(xa: Transactor[IO], p: Principal): IO[Out[List[RoleDto]]] =
-    adminOnly(p)(
-      PermissionRepo.roles.map(rs => Right(rs.map(r => RoleDto(r.name, r.description, r.isSystem))): Out[List[RoleDto]])
+    adminOnlyRead(p)(
+      PermissionRepo
+        .roles(p.tenantId)
+        .map(rs => Right(rs.map(r => RoleDto(r.name, r.description, r.isSystem))): Out[List[RoleDto]])
     ).transact(xa)
 
   /** F02 v2 — the canonical action catalogue (object × verb) the builder UI renders. */
   def catalogue(xa: Transactor[IO], p: Principal): IO[Out[List[ActionDto]]] =
-    adminOnly(p)(
+    adminOnlyRead(p)(
       (Right(Actions.all.map(a => ActionDto(a.resource, a.verb, Level.label(a.minLevel), a.sensitive))): Out[
         List[ActionDto]
       ])
@@ -90,107 +104,108 @@ object Roles {
     ).transact(xa)
 
   def listRules(xa: Transactor[IO], p: Principal): IO[Out[List[RuleDto]]] =
-    adminOnly(p)(
-      PermissionRepo.allRules.map(rs =>
-        Right(rs.map(r => RuleDto(r.role, r.resource, r.field, r.level, r.propertyIds))): Out[List[RuleDto]]
-      )
+    adminOnlyRead(p)(
+      PermissionRepo
+        .allRules(p.tenantId)
+        .map(rs => Right(rs.map(r => RuleDto(r.role, r.resource, r.field, r.level, r.propertyIds))): Out[List[RuleDto]])
     ).transact(xa)
 
   def setRule(xa: Transactor[IO], p: Principal, req: SetRuleReq): IO[Out[RuleDto]] =
-    adminOnly(p) {
+    adminOnlyWrite(
+      p,
+      "permission.set",
+      "permission_rule",
+      Json.obj("role" -> req.role.asJson, "resource" -> req.resource.asJson, "level" -> req.level.asJson)
+    ) {
       val scoped = req.propertyIds.map(_.distinct).filter(_.nonEmpty)
       if (!levels(req.level))
         (Left(badRequest(s"level must be one of ${levels.mkString(", ")}")): Out[RuleDto]).pure[ConnectionIO]
       else if (isRootGrant(req.role, req.resource, req.field) && (req.level != "admin" || scoped.nonEmpty))
         (Left(locked): Out[RuleDto]).pure[ConnectionIO]
       else
-        PermissionRepo.roleExists(req.role).flatMap {
+        PermissionRepo.roleExists(req.role, p.tenantId).flatMap {
           case false => (Left(badRequest(s"no such role: ${req.role}")): Out[RuleDto]).pure[ConnectionIO]
           case true =>
-            PermissionRepo.upsert(req.role, req.resource, req.field, req.level, scoped) *>
-              AuditRepo
-                .write(
-                  "user",
-                  Some(p.userId),
-                  "permission.set",
-                  Some("permission_rule"),
-                  None,
-                  Json.obj(
-                    "role" -> req.role.asJson,
-                    "resource" -> req.resource.asJson,
-                    "field" -> req.field.asJson,
-                    "level" -> req.level.asJson,
-                    "propertyIds" -> scoped.asJson
-                  ),
-                  Some(p.userId)
+            MutationBoundary
+              .audited(
+                p,
+                "permission.set",
+                "permission_rule",
+                None,
+                Json.obj(
+                  "role" -> req.role.asJson,
+                  "resource" -> req.resource.asJson,
+                  "field" -> req.field.asJson,
+                  "level" -> req.level.asJson,
+                  "propertyIds" -> scoped.asJson
                 )
-                .as(Right(RuleDto(req.role, req.resource, req.field, req.level, scoped)): Out[RuleDto])
+              )(
+                PermissionRepo
+                  .upsert(req.role, req.resource, req.field, req.level, scoped, p.tenantId)
+                  .as(RuleDto(req.role, req.resource, req.field, req.level, scoped))
+              )
+              .map(Right(_): Out[RuleDto])
         }
     }.transact(xa)
 
   def deleteRule(xa: Transactor[IO], p: Principal, role: String, resource: String, field: Option[String]): IO[Out[Ok]] =
-    adminOnly(p) {
+    adminOnlyWrite(
+      p,
+      "permission.delete",
+      "permission_rule",
+      Json.obj("role" -> role.asJson, "resource" -> resource.asJson, "field" -> field.asJson)
+    ) {
       if (isRootGrant(role, resource, field)) (Left(locked): Out[Ok]).pure[ConnectionIO]
       else
-        PermissionRepo.delete(role, resource, field) *>
-          AuditRepo
-            .write(
-              "user",
-              Some(p.userId),
-              "permission.delete",
-              Some("permission_rule"),
-              None,
-              Json.obj("role" -> role.asJson, "resource" -> resource.asJson, "field" -> field.asJson),
-              Some(p.userId)
-            )
-            .as(Right(Ok(true)): Out[Ok])
+        MutationBoundary
+          .audited(
+            p,
+            "permission.delete",
+            "permission_rule",
+            None,
+            Json.obj("role" -> role.asJson, "resource" -> resource.asJson, "field" -> field.asJson)
+          )(PermissionRepo.delete(role, resource, field, p.tenantId).as(Ok(true)))
+          .map(Right(_): Out[Ok])
     }.transact(xa)
 
   def createRole(xa: Transactor[IO], p: Principal, req: CreateRoleReq): IO[Out[RoleDto]] =
-    adminOnly(p) {
+    adminOnlyWrite(p, "role.create", "role", Json.obj("name" -> req.name.asJson)) {
       val name = req.name.trim
       if (name.isEmpty) (Left(badRequest("role name is required")): Out[RoleDto]).pure[ConnectionIO]
       else
-        PermissionRepo.roleExists(name).flatMap {
+        PermissionRepo.roleExists(name, p.tenantId).flatMap {
           case true => (Left(roleExistsErr): Out[RoleDto]).pure[ConnectionIO]
           case false =>
-            // a new role starts with no rules — default-deny everything until the admin grants access
-            PermissionRepo.createRole(name, req.description) *>
-              AuditRepo
-                .write(
-                  "user",
-                  Some(p.userId),
-                  "role.create",
-                  Some("role"),
-                  None,
-                  Json.obj("name" -> name.asJson, "description" -> req.description.asJson),
-                  Some(p.userId)
-                )
-                .as(Right(RoleDto(name, req.description, isSystem = false)): Out[RoleDto])
+            MutationBoundary
+              .audited(
+                p,
+                "role.create",
+                "role",
+                None,
+                Json.obj("name" -> name.asJson, "description" -> req.description.asJson)
+              )(
+                PermissionRepo
+                  .createRole(name, req.description, p.tenantId)
+                  .as(RoleDto(name, req.description, isSystem = false))
+              )
+              .map(Right(_): Out[RoleDto])
         }
     }.transact(xa)
 
   def deleteRole(xa: Transactor[IO], p: Principal, name: String): IO[Out[Ok]] =
-    adminOnly(p) {
-      PermissionRepo.isSystemRole(name).flatMap {
+    adminOnlyWrite(p, "role.delete", "role", Json.obj("name" -> name.asJson)) {
+      PermissionRepo.isSystemRole(name, p.tenantId).flatMap {
         case None => (Left(notFoundRole): Out[Ok]).pure[ConnectionIO]
         case Some(true) => (Left(systemRole): Out[Ok]).pure[ConnectionIO]
         case Some(false) =>
-          PermissionRepo.usersWithRole(name).flatMap { n =>
+          PermissionRepo.usersWithRole(name, p.tenantId).flatMap { n =>
             if (n > 0) (Left(inUse(n)): Out[Ok]).pure[ConnectionIO]
             else
-              PermissionRepo.deleteRoleCascade(name) *>
-                AuditRepo
-                  .write(
-                    "user",
-                    Some(p.userId),
-                    "role.delete",
-                    Some("role"),
-                    None,
-                    Json.obj("name" -> name.asJson),
-                    Some(p.userId)
-                  )
-                  .as(Right(Ok(true)): Out[Ok])
+              MutationBoundary
+                .audited(p, "role.delete", "role", None, Json.obj("name" -> name.asJson))(
+                  PermissionRepo.deleteRoleCascade(name, p.tenantId).as(Ok(true))
+                )
+                .map(Right(_): Out[Ok])
           }
       }
     }.transact(xa)

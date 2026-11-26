@@ -36,7 +36,7 @@ object Insights {
 
   def analytics(xa: Transactor[IO], p: Principal): IO[Out[RegistryAnalytics]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { a =>
         if (!a.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[RegistryAnalytics]).pure[ConnectionIO]
         else

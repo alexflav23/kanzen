@@ -2,10 +2,12 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
+import com.kanzen.events.Events
 import com.kanzen.finance.{Bill, BillPayment, BillRepo, PayQueueService, PaymentRepo}
+import com.kanzen.property.PropertyRepo
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
@@ -89,98 +91,180 @@ object Finance {
 
   private def read[A](p: Principal, q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a => if (a.can(viewA)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
-  private def write[A](p: Principal, q: ConnectionIO[A], action: Action = editA): ConnectionIO[Out[A]] =
-    Authz
-      .forUser(p.userId, p.role)
-      .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
 
-  /** F34 — emit a finance event (bill/payment) the realtime layer (F48) uses to live-update the pay queue + bills
-    * without a refresh. Money-safe: scheduling/marking records reality, it never moves money.
-    */
-  private def emitFinance(
+  private def write[A](
       p: Principal,
-      eventType: String,
-      subject: Subject,
-      propertyId: Option[UUID],
-      payload: Json
-  ): ConnectionIO[Unit] =
-    EventRepo.emit(Envelope(eventType, Actor.user(p.userId), subject, p.userId, propertyId, payload)).void
+      auditAction: String,
+      targetType: String,
+      targetId: Option[UUID] = None,
+      deniedDetail: Json = Json.obj(),
+      action: Action = editA
+  )(q: ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a =>
+        if (a.can(action)) q
+        else MutationBoundary.deny(p, auditAction, targetType, targetId, deniedDetail, forbidden)
+      )
 
   // ---- bills (F15) ----
   def listBills(xa: Transactor[IO], p: Principal): IO[Out[List[BillView]]] =
     read(p, BillRepo.list(p.tenantId).map(_.map(bv))).transact(xa)
+
   def createBill(xa: Transactor[IO], p: Principal, r: CreateBillReq): IO[Out[BillView]] =
     write(
       p,
-      BillRepo
-        .create(p.tenantId, r.payee, r.propertyId, r.category, r.amountMinor, r.currency, r.frequency)
-        .flatMap(b =>
-          emitFinance(
-            p,
-            Events.Bill.Created,
-            Subject("bill", b.id),
-            b.propertyId,
-            Json.obj("payee" -> b.payee.asJson, "amountMinor" -> b.amountMinor.asJson, "currency" -> b.currency.asJson)
-          ).as(bv(b))
-        ),
-      createA
-    )
-      .transact(xa)
+      "bill.create",
+      "bill",
+      deniedDetail = Json.obj("payee" -> r.payee.asJson, "amountMinor" -> r.amountMinor.asJson),
+      action = createA
+    )(
+      r.propertyId
+        .fold(true.pure[ConnectionIO])(pid => PropertyRepo.findProperty(pid, p.tenantId).map(_.isDefined))
+        .flatMap {
+          case false => (Left(notFound): Out[BillView]).pure[ConnectionIO]
+          case true =>
+            MutationBoundary
+              .auditedResult(p, "bill.create", "bill")(
+                BillRepo.create(p.tenantId, r.payee, r.propertyId, r.category, r.amountMinor, r.currency, r.frequency)
+              )(
+                targetIdOf = b => Some(b.id),
+                detailOf = b =>
+                  Json.obj(
+                    "payee" -> b.payee.asJson,
+                    "amountMinor" -> b.amountMinor.asJson,
+                    "currency" -> b.currency.asJson
+                  ),
+                emitEventOf = b =>
+                  Some(
+                    (
+                      Events.Bill.Created,
+                      b.id,
+                      b.propertyId,
+                      Json.obj(
+                        "payee" -> b.payee.asJson,
+                        "amountMinor" -> b.amountMinor.asJson,
+                        "currency" -> b.currency.asJson
+                      )
+                    )
+                  )
+              )
+              .map(b => Right(bv(b)): Out[BillView])
+        }
+    ).transact(xa)
+
   def recordSeen(xa: Transactor[IO], p: Principal, id: UUID, seenMinor: Long): IO[Out[SeenResult]] =
-    write(p, BillRepo.recordSeen(id, seenMinor).map(SeenResult)).transact(xa)
+    write(p, "bill.record_seen", "bill", Some(id), Json.obj("seenMinor" -> seenMinor.asJson))(
+      BillRepo.recordSeenOpt(id, seenMinor, p.tenantId).flatMap {
+        case None => (Left(notFound): Out[SeenResult]).pure[ConnectionIO]
+        case Some(flag) =>
+          MutationBoundary
+            .audited(
+              p,
+              "bill.record_seen",
+              "bill",
+              Some(id),
+              Json.obj("seenMinor" -> seenMinor.asJson, "varianceFlag" -> flag.asJson)
+            )(SeenResult(flag).pure[ConnectionIO])
+            .map(Right(_): Out[SeenResult])
+      }
+    ).transact(xa)
 
   // ---- pay queue (F16) ----
   def queue(xa: Transactor[IO], p: Principal): IO[Out[List[QueueItem]]] =
-    read(p, PaymentRepo.queue.map(_.map(q => QueueItem(q.id, q.amountMinor, q.currency, q.mode, q.state)))).transact(xa)
+    read(
+      p,
+      PaymentRepo.queue(p.tenantId).map(_.map(q => QueueItem(q.id, q.amountMinor, q.currency, q.mode, q.state)))
+    ).transact(xa)
+
   def schedule(xa: Transactor[IO], p: Principal, r: ScheduleReq): IO[Out[PaymentView]] =
     write(
       p,
-      PaymentRepo
-        .schedule(r.billId, r.methodId, r.amountMinor, r.currency, r.mode)
-        .flatMap(b =>
-          emitFinance(
-            p,
-            Events.Bill.Scheduled,
-            Subject("payment", b.id),
-            None,
-            Json.obj("billId" -> r.billId.asJson, "amountMinor" -> r.amountMinor.asJson, "mode" -> b.mode.asJson)
-          ).as(pv(b))
-        ),
-      scheduleA
+      "payment.schedule",
+      "payment",
+      deniedDetail = Json.obj("billId" -> r.billId.asJson, "amountMinor" -> r.amountMinor.asJson),
+      action = scheduleA
+    )(
+      for {
+        billOk <- r.billId.fold(true.pure[ConnectionIO])(bid => BillRepo.get(bid, p.tenantId).map(_.isDefined))
+        methodOk <- r.methodId.fold(true.pure[ConnectionIO])(mid => PaymentRepo.methodExists(mid, p.tenantId))
+        res <-
+          if (!billOk || !methodOk) (Left(notFound): Out[PaymentView]).pure[ConnectionIO]
+          else
+            MutationBoundary
+              .auditedResult(p, "payment.schedule", "payment")(
+                PaymentRepo.schedule(r.billId, r.methodId, r.amountMinor, r.currency, r.mode, p.tenantId)
+              )(
+                targetIdOf = b => Some(b.id),
+                detailOf = b =>
+                  Json.obj("billId" -> r.billId.asJson, "amountMinor" -> r.amountMinor.asJson, "mode" -> b.mode.asJson),
+                emitEventOf = b =>
+                  Some(
+                    (
+                      Events.Bill.Scheduled,
+                      b.id,
+                      None,
+                      Json.obj(
+                        "billId" -> r.billId.asJson,
+                        "amountMinor" -> r.amountMinor.asJson,
+                        "mode" -> b.mode.asJson
+                      )
+                    )
+                  )
+              )
+              .map(b => Right(pv(b)): Out[PaymentView])
+      } yield res
     ).transact(xa)
+
   def createMethod(xa: Transactor[IO], p: Principal, r: MethodReq): IO[Out[MethodView]] =
     write(
       p,
-      PaymentRepo
-        .createMethod(r.`type`, r.displayName, r.last4, r.currency, r.vaultRef)
-        .map(m => MethodView(m.id, m.displayName, m.last4))
+      "payment_method.create",
+      "payment_method",
+      deniedDetail = Json.obj("type" -> r.`type`.asJson, "displayName" -> r.displayName.asJson)
+    )(
+      MutationBoundary
+        .auditedResult(p, "payment_method.create", "payment_method")(
+          PaymentRepo
+            .createMethod(r.`type`, r.displayName, r.last4, r.currency, r.vaultRef, p.tenantId)
+            .map(m => MethodView(m.id, m.displayName, m.last4))
+        )(
+          targetIdOf = m => Some(m.id),
+          detailOf =
+            m => Json.obj("type" -> r.`type`.asJson, "displayName" -> m.displayName.asJson, "last4" -> m.last4.asJson)
+        )
+        .map(Right(_): Out[MethodView])
     ).transact(xa)
+
   def listMethods(xa: Transactor[IO], p: Principal): IO[Out[List[MethodView]]] =
-    read(p, PaymentRepo.listMethods.map(_.map(m => MethodView(m.id, m.displayName, m.last4)))).transact(xa)
+    read(p, PaymentRepo.listMethods(p.tenantId).map(_.map(m => MethodView(m.id, m.displayName, m.last4)))).transact(xa)
 
   /** Mark paid — only for manual payments (never moves money). */
   def markPaid(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[PaymentView]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
-      pay <- PaymentRepo.get(id)
-      res <- pay match {
-        case None => (Left(notFound): Out[PaymentView]).pure[ConnectionIO]
-        case Some(bp) =>
-          if (!authz.can(payA)) (Left(forbidden): Out[PaymentView]).pure[ConnectionIO]
-          else if (!PayQueueService.canMarkPaid(bp.mode)) (Left(notMarkable): Out[PaymentView]).pure[ConnectionIO]
-          else
-            PaymentRepo.markPaid(id) *>
-              emitFinance(
-                p,
-                Events.Bill.PaidMarked,
-                Subject("payment", id),
-                None,
-                Json.obj("mode" -> bp.mode.asJson)
-              ) *>
-              PaymentRepo.get(id).map(_.map(pv).toRight(notFound))
-      }
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      res <-
+        if (!authz.can(payA))
+          MutationBoundary.deny[ApiError, PaymentView](p, "payment.mark_paid", "payment", Some(id), err = forbidden)
+        else
+          PaymentRepo.get(id, p.tenantId).flatMap {
+            case None => (Left(notFound): Out[PaymentView]).pure[ConnectionIO]
+            case Some(bp) =>
+              if (!PayQueueService.canMarkPaid(bp.mode)) (Left(notMarkable): Out[PaymentView]).pure[ConnectionIO]
+              else
+                MutationBoundary
+                  .audited(
+                    p,
+                    "payment.mark_paid",
+                    "payment",
+                    Some(id),
+                    Json.obj("mode" -> bp.mode.asJson),
+                    emitEvent = Some((Events.Bill.PaidMarked, None, Json.obj("mode" -> bp.mode.asJson)))
+                  )(PaymentRepo.markPaid(id, p.tenantId) *> PaymentRepo.get(id, p.tenantId))
+                  .map(_.map(pv).toRight(notFound))
+          }
     } yield res
     tx.transact(xa)
   }

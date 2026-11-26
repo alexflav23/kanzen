@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
@@ -22,13 +23,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** W9.4b — generic Collab API (§11a): comments + links on **any** entity, so the same `<CollabPanel>` works for
-  * threads, tasks, assets, properties, etc. Authz is per-entity-type (each maps to the resource's `:view`/`:edit`
-  * action via the F02v2 path); for email threads we additionally enforce the mailbox visibility tier (W9.4 RBAC).
-  *
-  * Comments are **internal-only** — a `@mention` writes a `comment_mentioned` event to the F34 outbox (notification
-  * fanout happens at consumer time), and the body is never serialised into any outbound email (V2-AC7).
-  */
+/** W9.4b — generic Collab API (§11a), strictly tenant-scoped and audited via `MutationBoundary`. */
 object Collab {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -49,8 +44,6 @@ object Collab {
       body: String,
       mentions: Option[List[UUID]]
   )
-
-  /** W9.4b-ii: editing a comment — body + (re)derived mention set. The server only notifies *new* mentions. */
   final case class EditCommentReq(body: String, mentions: Option[List[UUID]])
 
   private val forbidden: (StatusCode, ApiError) = (StatusCode.Forbidden, ApiError(403, "forbidden", "Forbidden."))
@@ -58,7 +51,6 @@ object Collab {
   private val unprocessable: (StatusCode, ApiError) =
     (StatusCode.UnprocessableEntity, ApiError(422, "invalid", "Invalid request."))
 
-  /** Entity-type → action map (read, write). Adding a new entity = one row here. */
   private val readAction: Map[String, String] = Map(
     "email_thread" -> "inbox:view",
     "asset" -> "asset:view",
@@ -84,21 +76,16 @@ object Collab {
     "document" -> "document:edit"
   )
 
-  /** Staff are scoped to their own threads/property for inbox-visibility checks. */
   private def staffScope(p: Principal): ConnectionIO[Option[AssigneeScope]] =
-    if (p.role == "staff") PeopleRepo.assigneeScope(p.userId) else Option.empty[AssigneeScope].pure[ConnectionIO]
+    if (p.role == "staff") PeopleRepo.assigneeScope(p.userId, p.tenantId)
+    else Option.empty[AssigneeScope].pure[ConnectionIO]
 
-  /** The view-check for ANY entity: the resource action + (for email threads) the mailbox visibility tier so the
-    * generic API can't be used as a back door into a thread the user can't see in the inbox.
-    */
   private def canRead(p: Principal, entityType: String, entityId: UUID): ConnectionIO[Boolean] = {
-    // F48 RT.4 — a chat is readable/writable iff you're a member (membership IS the authorization).
     if (entityType == "chat") return com.kanzen.chat.ChatRepo.isMember(p.tenantId, entityId, p.userId)
-    val keyOpt = readAction.get(entityType)
-    keyOpt match {
+    readAction.get(entityType) match {
       case None => false.pure[ConnectionIO]
       case Some(key) =>
-        Authz.forUser(p.userId, p.role).flatMap { authz =>
+        Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
           val grant = authz.can(Actions.byKey(key))
           if (!grant) false.pure[ConnectionIO]
           else if (entityType == "email_thread")
@@ -110,11 +97,10 @@ object Collab {
 
   private def canWrite(p: Principal, entityType: String, entityId: UUID): ConnectionIO[Boolean] = {
     if (entityType == "chat") return com.kanzen.chat.ChatRepo.isMember(p.tenantId, entityId, p.userId)
-    val keyOpt = writeAction.get(entityType)
-    keyOpt match {
+    writeAction.get(entityType) match {
       case None => false.pure[ConnectionIO]
       case Some(key) =>
-        Authz.forUser(p.userId, p.role).flatMap { authz =>
+        Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
           val grant = authz.can(Actions.byKey(key))
           if (!grant) false.pure[ConnectionIO]
           else if (entityType == "email_thread")
@@ -124,7 +110,6 @@ object Collab {
     }
   }
 
-  // ── endpoints ───────────────────────────────────────────────────────────────
   def comments(xa: Transactor[IO], p: Principal, entityType: String, entityId: UUID): IO[Out[List[CommentView]]] =
     (for {
       ok <- canRead(p, entityType, entityId)
@@ -159,136 +144,153 @@ object Collab {
       (for {
         ok <- canWrite(p, r.entityType, r.entityId)
         out <-
-          if (!ok) (Left(forbidden): Out[CommentView]).pure[ConnectionIO]
+          if (!ok)
+            MutationBoundary.deny[ApiError, CommentView](
+              p,
+              "comment.create",
+              r.entityType,
+              Some(r.entityId),
+              err = forbidden
+            )
           else {
             val ms = r.mentions.getOrElse(Nil).distinct
-            for {
-              cid <- CollabInboxRepo.addComment(p.userId, p.tenantId, r.entityType, r.entityId, p.userId, body, ms)
-              // F34 — `comment.created` is the canonical event the realtime layer (F48) pushes to the entity's
-              // subscribers; `comment_mentioned` is the per-mention notification companion (existing).
-              _ <- EventRepo.emit(
-                Envelope(
-                  Events.Comment.Created,
-                  Actor.user(p.userId),
-                  Subject(r.entityType, r.entityId),
-                  p.userId,
-                  None,
-                  Json.obj(
-                    "commentId" -> cid.asJson,
-                    "authorId" -> p.userId.asJson,
-                    "mentions" -> ms.asJson,
-                    "preview" -> body.take(140).asJson
+            MutationBoundary
+              .auditedResult(p, "comment.create", r.entityType)(
+                for {
+                  cid <- CollabInboxRepo.addComment(p.userId, p.tenantId, r.entityType, r.entityId, p.userId, body, ms)
+                  _ <- EventRepo.emit(
+                    Envelope(
+                      Events.Comment.Created,
+                      Actor.user(p.userId),
+                      Subject(r.entityType, r.entityId),
+                      p.userId,
+                      None,
+                      Json.obj(
+                        "commentId" -> cid.asJson,
+                        "authorId" -> p.userId.asJson,
+                        "mentions" -> ms.asJson,
+                        "preview" -> body.take(140).asJson
+                      ),
+                      tenantId = p.tenantId
+                    )
                   )
+                  _ <- ms.traverse_ { uid =>
+                    val payload = Json.obj(
+                      "commentId" -> cid.asJson,
+                      "entityType" -> r.entityType.asJson,
+                      "entityId" -> r.entityId.asJson,
+                      "authorId" -> p.userId.asJson,
+                      "mentionedUserId" -> uid.asJson,
+                      "preview" -> body.take(140).asJson
+                    )
+                    EventRepo.emit(Events.Comment.Mentioned, r.entityType, r.entityId, payload, p.tenantId).void
+                  }
+                  comments <- CollabInboxRepo.comments(p.tenantId, r.entityType, r.entityId)
+                  row = comments.find(_.id == cid)
+                } yield CommentView(
+                  cid,
+                  r.entityType,
+                  r.entityId,
+                  p.userId,
+                  row.flatMap(_.authorName),
+                  body,
+                  ms,
+                  row.map(_.createdAt.toString).getOrElse(""),
+                  row.flatMap(_.updatedAt.map(_.toString))
                 )
+              )(
+                targetIdOf = _ => Some(r.entityId),
+                detailOf = cv => Json.obj("commentId" -> cv.id.asJson, "mentions" -> cv.mentions.asJson)
               )
-              _ <- ms.traverse_ { uid =>
-                val payload = Json.obj(
-                  "commentId" -> cid.asJson,
-                  "entityType" -> r.entityType.asJson,
-                  "entityId" -> r.entityId.asJson,
-                  "authorId" -> p.userId.asJson,
-                  "mentionedUserId" -> uid.asJson,
-                  "preview" -> body.take(140).asJson
-                )
-                EventRepo.emit(Events.Comment.Mentioned, r.entityType, r.entityId, payload).void
-              }
-              comments <- CollabInboxRepo.comments(p.tenantId, r.entityType, r.entityId)
-              row = comments.find(_.id == cid)
-            } yield Right(
-              CommentView(
-                cid,
-                r.entityType,
-                r.entityId,
-                p.userId,
-                row.flatMap(_.authorName),
-                body,
-                ms,
-                row.map(_.createdAt.toString).getOrElse(""),
-                row.flatMap(_.updatedAt.map(_.toString))
-              )
-            ): Out[CommentView]
+              .map(Right(_): Out[CommentView])
           }
       } yield out).transact(xa)
   }
 
-  /** Edit a comment — author-only. Re-derives the mention set and emits `comment_mentioned` ONLY for newly-added
-    * mentions (no double-notify of existing recipients on a typo fix).
-    */
   def editComment(xa: Transactor[IO], p: Principal, id: UUID, r: EditCommentReq): IO[Out[CommentView]] = {
     val body = r.body.trim
     if (body.isEmpty) IO.pure(Left(unprocessable))
     else
       (for {
-        existing <- CollabInboxRepo.comment(id)
+        existing <- CollabInboxRepo.comment(id, p.tenantId)
         out <- existing match {
           case None => (Left(notFound): Out[CommentView]).pure[ConnectionIO]
           case Some(c) if c.authorId != p.userId =>
-            // only the author can edit (no admin override for now — keep the surface tight)
-            (Left(forbidden): Out[CommentView]).pure[ConnectionIO]
+            MutationBoundary.deny[ApiError, CommentView](p, "comment.edit", "comment", Some(id), err = forbidden)
           case Some(c) =>
-            for {
-              refs <- sql"select entity_type, entity_id from entity_comments where id = $id"
-                .query[(String, UUID)]
-                .unique
-              entityType <- refs._1.pure[ConnectionIO]
-              entityId <- refs._2.pure[ConnectionIO]
-              newMentions <- r.mentions.getOrElse(Nil).distinct.pure[ConnectionIO]
-              added <- (newMentions.toSet -- c.mentions.toSet).toList.pure[ConnectionIO]
-              n <- CollabInboxRepo.updateComment(id, p.userId, body, newMentions)
-              // F34 — `comment.edited` lights up the realtime layer (F48); existing recipients see the "edited" badge
-              // appear without a refresh. Mention-add still fires comment_mentioned for newly-added recipients only.
-              _ <-
-                if (n == 0) ().pure[ConnectionIO]
-                else
-                  EventRepo
-                    .emit(
-                      Envelope(
-                        Events.Comment.Edited,
-                        Actor.user(p.userId),
-                        Subject(entityType, entityId),
-                        p.userId,
-                        None,
-                        Json.obj(
-                          "commentId" -> id.asJson,
-                          "authorId" -> p.userId.asJson,
-                          "mentions" -> newMentions.asJson,
-                          "preview" -> body.take(140).asJson
+            val newMentions = r.mentions.getOrElse(Nil).distinct
+            val added = (newMentions.toSet -- c.mentions.toSet).toList
+            MutationBoundary
+              .audited(
+                p,
+                "comment.edit",
+                "comment",
+                Some(id),
+                Json.obj("mentions" -> newMentions.asJson)
+              )(
+                for {
+                  refs <-
+                    sql"select entity_type, entity_id from entity_comments where id = $id and tenant_id = ${p.tenantId}"
+                      .query[(String, UUID)]
+                      .unique
+                  (entityType, entityId) = refs
+                  n <- CollabInboxRepo.updateComment(id, p.userId, body, newMentions, p.tenantId)
+                  _ <-
+                    if (n == 0) ().pure[ConnectionIO]
+                    else
+                      EventRepo
+                        .emit(
+                          Envelope(
+                            Events.Comment.Edited,
+                            Actor.user(p.userId),
+                            Subject(entityType, entityId),
+                            p.userId,
+                            None,
+                            Json.obj(
+                              "commentId" -> id.asJson,
+                              "authorId" -> p.userId.asJson,
+                              "mentions" -> newMentions.asJson,
+                              "preview" -> body.take(140).asJson
+                            ),
+                            tenantId = p.tenantId
+                          )
                         )
-                      )
+                        .void
+                  _ <- added.traverse_ { uid =>
+                    val payload = Json.obj(
+                      "commentId" -> id.asJson,
+                      "entityType" -> entityType.asJson,
+                      "entityId" -> entityId.asJson,
+                      "authorId" -> p.userId.asJson,
+                      "mentionedUserId" -> uid.asJson,
+                      "preview" -> body.take(140).asJson
                     )
-                    .void
-              _ <- added.traverse_ { uid =>
-                val payload = Json.obj(
-                  "commentId" -> id.asJson,
-                  "entityType" -> entityType.asJson,
-                  "entityId" -> entityId.asJson,
-                  "authorId" -> p.userId.asJson,
-                  "mentionedUserId" -> uid.asJson,
-                  "preview" -> body.take(140).asJson
-                )
-                EventRepo.emit(Events.Comment.Mentioned, entityType, entityId, payload).void
+                    EventRepo.emit(Events.Comment.Mentioned, entityType, entityId, payload, p.tenantId).void
+                  }
+                  fresh <- CollabInboxRepo.comment(id, p.tenantId)
+                } yield (n, entityType, entityId, fresh)
+              )
+              .map { case (n, entityType, entityId, fresh) =>
+                if (n == 0) Left(forbidden): Out[CommentView]
+                else
+                  fresh
+                    .map(f =>
+                      Right(
+                        CommentView(
+                          f.id,
+                          entityType,
+                          entityId,
+                          f.authorId,
+                          f.authorName,
+                          f.body,
+                          f.mentions,
+                          f.createdAt.toString,
+                          f.updatedAt.map(_.toString)
+                        )
+                      ): Out[CommentView]
+                    )
+                    .getOrElse(Left(notFound))
               }
-              fresh <- CollabInboxRepo.comment(id)
-            } yield
-              if (n == 0) Left(forbidden): Out[CommentView]
-              else
-                fresh
-                  .map(f =>
-                    Right(
-                      CommentView(
-                        f.id,
-                        entityType,
-                        entityId,
-                        f.authorId,
-                        f.authorName,
-                        f.body,
-                        f.mentions,
-                        f.createdAt.toString,
-                        f.updatedAt.map(_.toString)
-                      )
-                    ): Out[CommentView]
-                  )
-                  .getOrElse(Left(notFound))
         }
       } yield out).transact(xa)
   }

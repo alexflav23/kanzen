@@ -2,13 +2,14 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
-import com.kanzen.asset.GroupRepo
-import com.kanzen.audit.AuditRepo
+import com.kanzen.asset.{AssetRepo, GroupRepo}
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
 import io.circe.syntax._
 import sttp.model.StatusCode
@@ -40,23 +41,31 @@ object Groups {
 
   def list(xa: Transactor[IO], p: Principal): IO[Out[List[GroupView]]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { authz =>
         if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[GroupView]]).pure[ConnectionIO]
         else
-          GroupRepo.list.map(gs =>
-            Right(gs.map(g => GroupView(g.id, g.name, g.kind, g.notes, g.memberCount))): Out[List[GroupView]]
-          )
+          GroupRepo
+            .list(p.tenantId)
+            .map(gs =>
+              Right(gs.map(g => GroupView(g.id, g.name, g.kind, g.notes, g.memberCount))): Out[List[GroupView]]
+            )
       }
       .transact(xa)
 
   def forAsset(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[List[GroupRef]]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { authz =>
         if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[GroupRef]]).pure[ConnectionIO]
         else
-          GroupRepo.forAsset(assetId).map(gs => Right(gs.map(g => GroupRef(g.id, g.name, g.kind))): Out[List[GroupRef]])
+          AssetRepo.exists(assetId, p.tenantId).flatMap {
+            case false => (Left(notFound): Out[List[GroupRef]]).pure[ConnectionIO]
+            case true =>
+              GroupRepo
+                .forAsset(assetId, p.tenantId)
+                .map(gs => Right(gs.map(g => GroupRef(g.id, g.name, g.kind))): Out[List[GroupRef]])
+          }
       }
       .transact(xa)
 
@@ -65,64 +74,86 @@ object Groups {
     else if (!KINDS.contains(req.kind)) IO.pure(Left(badReq(s"kind must be one of ${KINDS.mkString(", ")}")))
     else
       Authz
-        .forUser(p.userId, p.role)
+        .forUser(p.userId, p.role, p.tenantId)
         .flatMap { authz =>
-          if (!authz.can(Actions.byKey("asset:edit"))) (Left(forbidden): Out[GroupView]).pure[ConnectionIO]
+          if (!authz.can(Actions.byKey("asset:edit")))
+            MutationBoundary.deny[ApiError, GroupView](
+              p,
+              "group.create",
+              "asset_group",
+              detail = Json.obj("name" -> req.name.trim.asJson, "kind" -> req.kind.asJson),
+              err = forbidden
+            )
           else
-            GroupRepo.create(p.userId, req.name.trim, req.kind, req.notes).flatMap { id =>
-              AuditRepo
-                .write(
-                  "user",
-                  Some(p.userId),
-                  "group.create",
-                  Some("asset_group"),
-                  Some(id),
-                  io.circe.Json.obj("name" -> req.name.trim.asJson, "kind" -> req.kind.asJson),
-                  Some(p.userId)
-                )
-                .as(Right(GroupView(id, req.name.trim, req.kind, req.notes, 0)): Out[GroupView])
-            }
+            MutationBoundary
+              .auditedResult(p, "group.create", "asset_group")(
+                GroupRepo
+                  .create(p.userId, req.name.trim, req.kind, req.notes, p.tenantId)
+                  .map(id => GroupView(id, req.name.trim, req.kind, req.notes, 0))
+              )(
+                targetIdOf = g => Some(g.id),
+                detailOf = g => Json.obj("name" -> g.name.asJson, "kind" -> g.kind.asJson)
+              )
+              .map(Right(_): Out[GroupView])
         }
         .transact(xa)
 
   def addToGroup(xa: Transactor[IO], p: Principal, assetId: UUID, req: AddReq): IO[Out[Ok]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
-      exists <- GroupRepo.exists(req.groupId)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      groupExists <- GroupRepo.exists(req.groupId, p.tenantId)
+      assetExists <- AssetRepo.exists(assetId, p.tenantId)
       res <-
-        if (!authz.can(Actions.byKey("asset:edit"))) (Left(forbidden): Out[Ok]).pure[ConnectionIO]
-        else if (!exists) (Left(notFound): Out[Ok]).pure[ConnectionIO]
+        if (!authz.can(Actions.byKey("asset:edit")))
+          MutationBoundary.deny[ApiError, Ok](
+            p,
+            "group.add_member",
+            "asset_group",
+            Some(req.groupId),
+            Json.obj("assetId" -> assetId.toString.asJson),
+            forbidden
+          )
+        else if (!groupExists || !assetExists) (Left(notFound): Out[Ok]).pure[ConnectionIO]
         else
-          (GroupRepo.addMember(req.groupId, assetId) *>
-            AuditRepo.write(
-              "user",
-              Some(p.userId),
+          MutationBoundary
+            .audited(
+              p,
               "group.add_member",
-              Some("asset_group"),
+              "asset_group",
               Some(req.groupId),
-              io.circe.Json.obj("assetId" -> assetId.toString.asJson),
-              Some(p.userId)
-            )).as(Right(Ok(true)): Out[Ok])
+              Json.obj("assetId" -> assetId.toString.asJson)
+            )(GroupRepo.addMember(req.groupId, assetId, p.tenantId).as(Ok(true)))
+            .map(Right(_): Out[Ok])
     } yield res
     tx.transact(xa)
   }
 
   def removeFromGroup(xa: Transactor[IO], p: Principal, assetId: UUID, groupId: UUID): IO[Out[Ok]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      groupExists <- GroupRepo.exists(groupId, p.tenantId)
+      assetExists <- AssetRepo.exists(assetId, p.tenantId)
       res <-
-        if (!authz.can(Actions.byKey("asset:edit"))) (Left(forbidden): Out[Ok]).pure[ConnectionIO]
+        if (!authz.can(Actions.byKey("asset:edit")))
+          MutationBoundary.deny[ApiError, Ok](
+            p,
+            "group.remove_member",
+            "asset_group",
+            Some(groupId),
+            Json.obj("assetId" -> assetId.toString.asJson),
+            forbidden
+          )
+        else if (!groupExists || !assetExists) (Left(notFound): Out[Ok]).pure[ConnectionIO]
         else
-          (GroupRepo.removeMember(groupId, assetId) *>
-            AuditRepo.write(
-              "user",
-              Some(p.userId),
+          MutationBoundary
+            .audited(
+              p,
               "group.remove_member",
-              Some("asset_group"),
+              "asset_group",
               Some(groupId),
-              io.circe.Json.obj("assetId" -> assetId.toString.asJson),
-              Some(p.userId)
-            )).as(Right(Ok(true)): Out[Ok])
+              Json.obj("assetId" -> assetId.toString.asJson)
+            )(GroupRepo.removeMember(groupId, assetId, p.tenantId).as(Ok(true)))
+            .map(Right(_): Out[Ok])
     } yield res
     tx.transact(xa)
   }

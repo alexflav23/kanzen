@@ -2,9 +2,10 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
+import com.kanzen.events.Events
 import com.kanzen.finance.{BudgetRepo, BudgetRow, Expense, ExpenseRepo, ExpenseService}
 import doobie.ConnectionIO
 import doobie.implicits._
@@ -20,10 +21,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F17 — budgets, expenses & approvals. Manager submits + decides under threshold; over-threshold routes to the
-  * Principal (per-jurisdiction native thresholds, no FX). Deductibility/VAT flags ride along (F38). Finance carve-out
-  * (Staff none).
-  */
+/** F17 — budgets, expenses & approvals, strictly tenant-scoped and audited via `MutationBoundary`. */
 object Expenses {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -58,86 +56,97 @@ object Expenses {
   private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such expense."))
   private def badReq(msg: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", msg))
 
+  private def expPayload(e: Expense): Json =
+    Json.obj("payee" -> e.payee.asJson, "amountMinor" -> e.amountMinor.asJson, "currency" -> e.currency.asJson)
+
   def submit(xa: Transactor[IO], p: Principal, req: SubmitReq): IO[Out[ExpenseView]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("expense:create"))) (Left(forbidden): Out[ExpenseView]).pure[ConnectionIO]
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+      if (!authz.can(Actions.byKey("expense:create")))
+        MutationBoundary.deny[ApiError, ExpenseView](
+          p,
+          "expense.submit",
+          "expense",
+          detail = Json.obj("amountMinor" -> req.amountMinor.asJson, "currency" -> req.currency.asJson),
+          err = forbidden
+        )
       else
-        ExpenseRepo
-          .submit(
-            p.userId,
-            p.tenantId,
-            req.payee,
-            req.description,
-            req.amountMinor,
-            req.currency,
-            req.propertyId,
-            req.categoryId,
-            req.deductible.getOrElse(false),
-            req.vatReclaimable.getOrElse(false),
-            req.taxCategory,
-            p.userId
+        MutationBoundary
+          .auditedResult(p, "expense.submit", "expense")(
+            ExpenseRepo.submit(
+              p.userId,
+              p.tenantId,
+              req.payee,
+              req.description,
+              req.amountMinor,
+              req.currency,
+              req.propertyId,
+              req.categoryId,
+              req.deductible.getOrElse(false),
+              req.vatReclaimable.getOrElse(false),
+              req.taxCategory,
+              p.userId
+            )
+          )(
+            targetIdOf = e => Some(e.id),
+            detailOf = expPayload,
+            emitEventOf = e => Some((Events.Expense.Submitted, e.id, req.propertyId, expPayload(e)))
           )
-          .flatMap(e => emitExpense(p, e, Events.Expense.Submitted).as(Right(view(e)): Out[ExpenseView]))
+          .map(e => Right(view(e)): Out[ExpenseView])
     }
     tx.transact(xa)
   }
 
-  /** F34 — emit an expense-subject event (the realtime layer (F48) live-updates the approvals queue; notifications
-    * already fan out off these). Money-safe: an event records a decision, it never settles anything.
-    */
-  private def emitExpense(p: Principal, e: Expense, eventType: String): ConnectionIO[Unit] =
-    EventRepo
-      .emit(
-        Envelope(
-          eventType,
-          Actor.user(p.userId),
-          Subject("expense", e.id),
-          p.userId,
-          None,
-          Json.obj("payee" -> e.payee.asJson, "amountMinor" -> e.amountMinor.asJson, "currency" -> e.currency.asJson)
-        )
-      )
-      .void
-
   def list(xa: Transactor[IO], p: Principal, status: Option[String]): IO[Out[List[ExpenseView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       if (!authz.can(Actions.byKey("expense:view"))) (Left(forbidden): Out[List[ExpenseView]]).pure[ConnectionIO]
       else ExpenseRepo.list(p.tenantId, status).map(es => Right(es.map(view)): Out[List[ExpenseView]])
     }
     tx.transact(xa)
   }
 
-  /** Approve/reject share the over-threshold → Principal rule. */
   private def decide(
       xa: Transactor[IO],
       p: Principal,
       id: UUID,
-      action: (UUID, UUID, UUID) => ConnectionIO[Int], // (id, tenantId, by)
+      actionKey: String,
+      action: (UUID, UUID, UUID) => ConnectionIO[Int],
       eventType: String
   ): IO[Out[ExpenseView]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       exp <- ExpenseRepo.get(id, p.tenantId)
       res <- exp match {
-        case None => (Left(notFound): Out[ExpenseView]).pure[ConnectionIO]
+        case None =>
+          if (!authz.can(Actions.byKey("expense:approve")))
+            MutationBoundary.deny[ApiError, ExpenseView](p, actionKey, "expense", Some(id), err = forbidden)
+          else (Left(notFound): Out[ExpenseView]).pure[ConnectionIO]
         case Some(e) =>
-          if (!authz.can(Actions.byKey("expense:approve"))) (Left(forbidden): Out[ExpenseView]).pure[ConnectionIO]
+          val detail = expPayload(e)
+          if (!authz.can(Actions.byKey("expense:approve")))
+            MutationBoundary.deny[ApiError, ExpenseView](p, actionKey, "expense", Some(id), detail, forbidden)
           else if (ExpenseService.needsApproval(e.amountMinor, e.currency) && p.role != "principal")
-            (Left(needsPrincipal): Out[ExpenseView]).pure[ConnectionIO]
+            MutationBoundary.deny[ApiError, ExpenseView](p, actionKey, "expense", Some(id), detail, needsPrincipal)
           else
-            action(id, p.tenantId, p.userId) *> emitExpense(p, e, eventType) *>
-              ExpenseRepo.get(id, p.tenantId).map(_.map(view).toRight(notFound))
+            MutationBoundary
+              .audited(
+                p,
+                actionKey,
+                "expense",
+                Some(id),
+                detail,
+                emitEvent = Some((eventType, None, detail))
+              )(action(id, p.tenantId, p.userId) *> ExpenseRepo.get(id, p.tenantId))
+              .map(_.map(view).toRight(notFound))
       }
     } yield res
     tx.transact(xa)
   }
 
   def approve(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[ExpenseView]] =
-    decide(xa, p, id, ExpenseRepo.approve, Events.Expense.Approved)
+    decide(xa, p, id, "expense.approve", ExpenseRepo.approve, Events.Expense.Approved)
   def reject(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[ExpenseView]] =
-    decide(xa, p, id, ExpenseRepo.reject, Events.Expense.Rejected)
+    decide(xa, p, id, "expense.reject", ExpenseRepo.reject, Events.Expense.Rejected)
 
-  // ---- budgets (F17) ----
   final case class BudgetView(
       id: UUID,
       propertyId: Option[UUID],
@@ -172,9 +181,9 @@ object Expenses {
     )
 
   def listBudgets(xa: Transactor[IO], p: Principal): IO[Out[List[BudgetView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       if (!authz.can(Actions.byKey("expense:view"))) (Left(forbidden): Out[List[BudgetView]]).pure[ConnectionIO]
-      else BudgetRepo.list.map(bs => Right(bs.map(bView)): Out[List[BudgetView]])
+      else BudgetRepo.list(p.tenantId).map(bs => Right(bs.map(bView)): Out[List[BudgetView]])
     }
     tx.transact(xa)
   }
@@ -183,21 +192,51 @@ object Expenses {
     if (!BudgetRepo.validPeriod(req.period)) IO.pure(Left(badReq("period must be monthly, quarterly or annually")))
     else if (req.amountMinor <= 0) IO.pure(Left(badReq("budget amount must be positive")))
     else {
-      val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-        if (!authz.can(Actions.byKey("expense:create"))) (Left(forbidden): Out[BudgetView]).pure[ConnectionIO]
+      val detail = Json.obj(
+        "period" -> req.period.asJson,
+        "amountMinor" -> req.amountMinor.asJson,
+        "currency" -> req.currency.asJson
+      )
+      val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+        if (!authz.can(Actions.byKey("expense:create")))
+          MutationBoundary.deny[ApiError, BudgetView](p, "budget.create", "budget", detail = detail, err = forbidden)
         else
-          BudgetRepo
-            .create(p.userId, req.propertyId, req.categoryId, req.period, req.amountMinor, req.currency)
-            .flatMap(id => BudgetRepo.find(id).map(_.map(bView).toRight(notFound)))
+          MutationBoundary
+            .auditedResult(p, "budget.create", "budget")(
+              for {
+                id <- BudgetRepo.create(
+                  p.userId,
+                  req.propertyId,
+                  req.categoryId,
+                  req.period,
+                  req.amountMinor,
+                  req.currency,
+                  p.tenantId
+                )
+                row <- BudgetRepo.find(id, p.tenantId)
+              } yield (id, row)
+            )(
+              targetIdOf = { case (id, _) => Some(id) },
+              detailOf = _ => detail
+            )
+            .map { case (_, row) => row.map(bView).toRight(notFound) }
       }
       tx.transact(xa)
     }
   }
 
   def deleteBudget(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[DeletedResp]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("expense:create"))) (Left(forbidden): Out[DeletedResp]).pure[ConnectionIO]
-      else BudgetRepo.softDelete(id).map(n => if (n > 0) Right(DeletedResp(id)) else Left(notFound))
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+      if (!authz.can(Actions.byKey("expense:create")))
+        MutationBoundary.deny[ApiError, DeletedResp](p, "budget.delete", "budget", Some(id), err = forbidden)
+      else
+        BudgetRepo.softDelete(id, p.tenantId).flatMap { n =>
+          if (n == 0) (Left(notFound): Out[DeletedResp]).pure[ConnectionIO]
+          else
+            MutationBoundary
+              .audited(p, "budget.delete", "budget", Some(id))(().pure[ConnectionIO])
+              .as(Right(DeletedResp(id)): Out[DeletedResp])
+        }
     }
     tx.transact(xa)
   }

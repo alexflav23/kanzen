@@ -2,13 +2,14 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
-import com.kanzen.authz.{Action, Actions, Authz}
+import com.kanzen.authz.{Actions, Authz}
 import com.kanzen.backup.{BackupRepo, BackupService}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import io.circe.generic.auto._
 import io.circe.syntax._
 import sttp.model.StatusCode
@@ -17,11 +18,7 @@ import sttp.tapir.generic.auto._
 import sttp.tapir.json.circe._
 import sttp.tapir.server.ServerEndpoint
 
-/** F30 — backup/export/restore. Principal-only. The archive is a self-descriptive JSON document (manifest +
-  * dependency-ordered entity sections + per-section sha256). Restore replays sections in dependency order and is
-  * id-preserving, so a delete→restore round-trips faithfully. `age` encryption + S3 binary streaming + immutable
-  * snapshots are deferred.
-  */
+/** F30 / Issue #3 — bidirectionally tenant-isolated backup/export/validate/restore, audited via `MutationBoundary`. */
 object Backup {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -47,81 +44,116 @@ object Backup {
   private val runA = Actions.byKey("backup:run")
   private val restoreA = Actions.byKey("backup:restore")
 
-  private def principalOnly[A](p: Principal, action: Action = viewA)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
-    Authz
-      .forUser(p.userId, p.role)
-      .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
+  private def withTenantManifest(manifest: Json, tenantId: java.util.UUID): Json =
+    manifest.asObject match {
+      case Some(obj: JsonObject) => Json.fromJsonObject(obj.add("tenant_id", Json.fromString(tenantId.toString)))
+      case None => manifest
+    }
 
-  /** AC1 — full export: dependency-ordered sections + a manifest (counts, per-section sha256), scoped to `p.tenantId`.
-    */
   def export(xa: Transactor[IO], p: Principal): IO[Out[ExportResult]] =
-    principalOnly(p, runA) {
-      for {
-        sections <- BackupRepo.exportAll(p.tenantId)
-        manifest = BackupService.archiveManifest(sections)
-        size = manifest.noSpaces.length.toLong + sections.values.map(_.noSpaces.length.toLong).sum
-        job <- BackupRepo.recordExportJob(
-          p.userId,
-          manifest.hcursor.get[Json]("object_counts").getOrElse(Json.obj()),
-          manifest,
-          size,
-          p.tenantId
-        )
-      } yield ExportResult(job, manifest, Archive(manifest, sections))
-    }.transact(xa)
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(runA))
+          MutationBoundary.deny[ApiError, ExportResult](p, "backup.export", "export_job", err = forbidden)
+        else
+          MutationBoundary
+            .auditedResult(p, "backup.export", "export_job")(
+              for {
+                sections <- BackupRepo.exportAll(p.tenantId)
+                baseManifest = BackupService.archiveManifest(sections)
+                manifest = withTenantManifest(baseManifest, p.tenantId)
+                size = manifest.noSpaces.length.toLong + sections.values.map(_.noSpaces.length.toLong).sum
+                job <- BackupRepo.recordExportJob(
+                  p.userId,
+                  manifest.hcursor.get[Json]("object_counts").getOrElse(Json.obj()),
+                  manifest,
+                  size,
+                  p.tenantId
+                )
+              } yield ExportResult(job, manifest, Archive(manifest, sections))
+            )(
+              targetIdOf = res => Some(res.jobId),
+              detailOf = res =>
+                Json.obj(
+                  "objectCounts" -> res.manifest.hcursor.get[Json]("object_counts").getOrElse(Json.obj())
+                )
+            )
+            .map(Right(_): Out[ExportResult])
+      }
+      .transact(xa)
 
-  /** AC2 — validate: recompute section checksums + schema compat + tenant match; itemised errors. */
+  /** AC2 — validate: recompute section checksums + schema compat + DB-backed cross-tenant PK/FK check. */
   def validate(xa: Transactor[IO], p: Principal, r: ValidateReq): IO[Out[ValidateResult]] =
-    principalOnly(p) {
-      val (ok, errors) = BackupService.validate(r.archive.data, r.archive.manifest, BackupService.schemaVersion)
-      val tenantOk = BackupRepo.rowsMatchTenant(r.archive.data, p.tenantId)
-      val allErrors = if (tenantOk) errors else errors :+ "archive contains records belonging to a different tenant"
-      ValidateResult(ok && tenantOk, allErrors).pure[ConnectionIO]
-    }.transact(xa)
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(viewA)) (Left(forbidden): Out[ValidateResult]).pure[ConnectionIO]
+        else {
+          val (ok, errors) = BackupService.validate(r.archive.data, r.archive.manifest, BackupService.schemaVersion)
+          val manifestTenant = r.archive.manifest.hcursor.get[String]("tenant_id").toOption
+          BackupRepo.validateTenancy(manifestTenant, r.archive.data, p.tenantId).map { tenantErrs =>
+            val allErrors = errors ++ tenantErrs
+            Right(ValidateResult(ok && tenantErrs.isEmpty, allErrors)): Out[ValidateResult]
+          }
+        }
+      }
+      .transact(xa)
 
-  /** AC3 dry-run (writes nothing) / AC4 full restore (dependency order, id-preserving, tenant-safe). */
+  /** AC3 dry-run (writes zero domain rows) / AC4 full restore (dependency order, id-preserving, tenant-safe). */
   def restore(xa: Transactor[IO], p: Principal, r: RestoreReq): IO[Out[RestoreResult]] = {
     if (r.mode != "dry_run" && r.mode != "full") IO.pure(Left(badReq("mode must be dry_run or full")))
     else {
       val tx = for {
-        a <- Authz.forUser(p.userId, p.role)
+        a <- Authz.forUser(p.userId, p.role, p.tenantId)
         res <-
-          if (!a.can(restoreA)) (Left(forbidden): Out[RestoreResult]).pure[ConnectionIO]
+          if (!a.can(restoreA))
+            MutationBoundary.deny[ApiError, RestoreResult](
+              p,
+              s"backup.restore.${r.mode}",
+              "restore_job",
+              detail = Json.obj("mode" -> r.mode.asJson),
+              err = forbidden
+            )
           else {
             val (ok, _) = BackupService.validate(r.archive.data, r.archive.manifest, BackupService.schemaVersion)
+            val manifestTenant = r.archive.manifest.hcursor.get[String]("tenant_id").toOption
             if (!ok) (Left(invalid): Out[RestoreResult]).pure[ConnectionIO]
-            else if (!BackupRepo.rowsMatchTenant(r.archive.data, p.tenantId))
-              (Left(crossTenant): Out[RestoreResult]).pure[ConnectionIO]
             else
-              BackupRepo.tables
-                .traverse(t =>
-                  r.archive.data
-                    .get(t)
-                    .map(rows => BackupRepo.hasCrossTenantIdCollision(t, rows, p.tenantId))
-                    .getOrElse(false.pure[ConnectionIO])
-                )
-                .flatMap { collisions =>
-                  if (collisions.exists(identity)) (Left(crossTenant): Out[RestoreResult]).pure[ConnectionIO]
-                  else if (r.mode == "dry_run") {
-                    val plan = BackupRepo.tables
-                      .flatMap(t => r.archive.data.get(t).map(j => t -> j.asArray.map(_.size.toLong).getOrElse(0L)))
-                      .toMap
-                    BackupRepo
-                      .recordRestoreJob(p.userId, "dry_run", plan.asJson, p.tenantId)
-                      .as(Right(RestoreResult("dry_run", Map.empty, plan)): Out[RestoreResult])
-                  } else
-                    for {
-                      applied <- BackupRepo.tables
-                        .traverse { t =>
-                          r.archive.data.get(t) match {
-                            case Some(rows) => BackupRepo.restoreTable(t, rows, p.tenantId).map(n => t -> n)
-                            case None => (t -> 0).pure[ConnectionIO]
+              BackupRepo.validateTenancy(manifestTenant, r.archive.data, p.tenantId).flatMap { tenantErrs =>
+                if (tenantErrs.nonEmpty) (Left(crossTenant): Out[RestoreResult]).pure[ConnectionIO]
+                else if (r.mode == "dry_run") {
+                  val plan = BackupRepo.tables
+                    .flatMap(t => r.archive.data.get(t).map(j => t -> j.asArray.map(_.size.toLong).getOrElse(0L)))
+                    .toMap
+                  MutationBoundary
+                    .auditedResult(p, "backup.restore.dry_run", "restore_job")(
+                      BackupRepo.recordRestoreJob(p.userId, "dry_run", plan.asJson, p.tenantId)
+                    )(
+                      targetIdOf = jobId => Some(jobId),
+                      detailOf = _ => Json.obj("mode" -> "dry_run".asJson, "wouldApply" -> plan.asJson)
+                    )
+                    .as(Right(RestoreResult("dry_run", Map.empty, plan)): Out[RestoreResult])
+                } else
+                  MutationBoundary
+                    .auditedResult(p, "backup.restore.full", "restore_job")(
+                      for {
+                        applied <- BackupRepo.tables
+                          .traverse { t =>
+                            r.archive.data.get(t) match {
+                              case Some(rows) => BackupRepo.restoreTable(t, rows, p.tenantId).map(n => t -> n)
+                              case None => (t -> 0).pure[ConnectionIO]
+                            }
                           }
-                        }
-                        .map(_.toMap)
-                      _ <- BackupRepo.recordRestoreJob(p.userId, "full", applied.asJson, p.tenantId)
-                    } yield Right(RestoreResult("full", applied, Map.empty)): Out[RestoreResult]
-                }
+                          .map(_.toMap)
+                        jobId <- BackupRepo.recordRestoreJob(p.userId, "full", applied.asJson, p.tenantId)
+                      } yield (jobId, RestoreResult("full", applied, Map.empty))
+                    )(
+                      targetIdOf = { case (jobId, _) => Some(jobId) },
+                      detailOf = { case (_, rr) => Json.obj("mode" -> "full".asJson, "applied" -> rr.applied.asJson) }
+                    )
+                    .map { case (_, rr) => Right(rr): Out[RestoreResult] }
+              }
           }
       } yield res
       tx.transact(xa)
@@ -143,7 +175,7 @@ object Backup {
     .in(jsonBody[ValidateReq])
     .errorOut(err)
     .out(jsonBody[ValidateResult])
-    .summary("Validate an archive (checksums + schema compat)")
+    .summary("Validate an archive (checksums + schema compat + tenant check)")
   val restoreEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
     .in("api" / "backup" / "restore")

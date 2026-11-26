@@ -1,5 +1,6 @@
 package com.kanzen.calendar
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -7,9 +8,7 @@ import doobie.postgres.implicits._
 import java.time.{LocalDate, LocalTime}
 import java.util.UUID
 
-/** A merged-view row: a native/Google event, or a read-only overlay from a task / maintenance plan.
-  * `startTime`/`endTime` are property-local wall-clock (no zone); None = all-day (W6.5).
-  */
+/** A merged-view row: a native/Google event, or a read-only overlay from a task / maintenance plan. */
 final case class CalEvent(
     id: UUID,
     title: String,
@@ -20,23 +19,26 @@ final case class CalEvent(
     source: String
 )
 
-/** F07 — calendar event refs synced with Google; idempotent by google_event_id. */
+/** F07 — calendar event refs synced with Google; idempotent by `(tenant_id, google_event_id)`. */
 object CalendarRepo {
   def upsert(
       googleEventId: String,
       title: String,
       startOn: LocalDate,
       source: String,
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[Int] =
     sql"""insert into calendar_event_refs (tenant_id, google_event_id, title, start_on, source)
           values ($tenantId, $googleEventId, $title, $startOn, $source)
-          on conflict (google_event_id) do update set title = excluded.title, start_on = excluded.start_on""".update.run
+          on conflict (tenant_id, google_event_id) where google_event_id is not null
+          do update set title = excluded.title, start_on = excluded.start_on""".update.run
 
-  def list: ConnectionIO[List[(String, String)]] =
-    sql"select coalesce(google_event_id, ''), title from calendar_event_refs order by start_on"
+  def list(tenantId: UUID): ConnectionIO[List[(String, String)]] =
+    sql"select coalesce(google_event_id, ''), title from calendar_event_refs where tenant_id = $tenantId and deleted_at is null order by start_on"
       .query[(String, String)]
       .to[List]
+
+  def list: ConnectionIO[List[(String, String)]] = list(Tenant.DefaultId)
 
   /** Native event authoring (no google_event_id until pushed to Google). Times are property-local. */
   def createNative(
@@ -76,22 +78,21 @@ object CalendarRepo {
       .query[Boolean]
       .unique
 
-  /** Source-paired event for (source, source_id) — keeps maintenance/agent events idempotent. */
-  def bySource(source: String, sourceId: UUID): ConnectionIO[Option[UUID]] =
-    sql"select id from calendar_event_refs where source = $source and source_id = $sourceId and deleted_at is null"
+  /** Source-paired event for `(tenant_id, source, source_id)` — keeps maintenance/agent events idempotent. */
+  def bySource(source: String, sourceId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[UUID]] =
+    sql"""select id from calendar_event_refs
+          where tenant_id = $tenantId and source = $source and source_id = $sourceId and deleted_at is null"""
       .query[UUID]
       .option
 
-  /** The merged view: native/Google events in range + read-only overlays from due tasks and maintenance plans. Native =
-    * system-of-linkage; tasks/maintenance are derived, not stored.
-    */
+  /** The merged view: native/Google events in range + read-only overlays from due tasks and maintenance plans. */
   def merged(tenantId: UUID, from: LocalDate, to: LocalDate): ConnectionIO[List[CalEvent]] =
     sql"""select id, title, start_on, start_time, end_time, coalesce(category, 'manual'), source
             from calendar_event_refs
             where deleted_at is null and tenant_id = $tenantId and start_on between $from and $to
           union all
           select id, title, due_on, null::time, null::time, 'task', 'task'
-            from tasks where tenant_id = $tenantId and due_on between $from and $to and status <> 'done'
+            from tasks where tenant_id = $tenantId and due_on between $from and $to and status not in ('done', 'cancelled')
           union all
           select id, title, next_due, null::time, null::time, 'maintenance', 'maintenance'
             from maintenance_plans where tenant_id = $tenantId and next_due between $from and $to and active

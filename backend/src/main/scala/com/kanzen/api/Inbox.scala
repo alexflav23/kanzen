@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authorizer, Authz}
 import com.kanzen.calendar.CalendarRepo
@@ -13,6 +14,7 @@ import com.kanzen.people.{AssigneeScope, PeopleRepo}
 import com.kanzen.tasks.TaskRepo
 import doobie.ConnectionIO
 import doobie.implicits._
+import doobie.postgres.implicits._
 import doobie.util.transactor.Transactor
 import io.circe.Json
 import io.circe.generic.auto._
@@ -28,7 +30,7 @@ import java.util.UUID
 import scala.util.Try
 
 /** W9 — the Collaborative Inbox API (read + triage + collaborate over seeded threads; Gmail behind the seam). Staff are
-  * scope-filtered to their own threads / property; assign/status/comment are authz-gated.
+  * scope-filtered to their own threads / property; assign/status/comment are authz-gated and strictly tenant-scoped.
   */
 object Inbox {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -186,23 +188,31 @@ object Inbox {
 
   // Staff are scoped to their own threads / property; Manager/Principal see all.
   private def staffScope(p: Principal): ConnectionIO[Option[AssigneeScope]] =
-    if (p.role == "staff") PeopleRepo.assigneeScope(p.userId) else Option.empty[AssigneeScope].pure[ConnectionIO]
+    if (p.role == "staff") PeopleRepo.assigneeScope(p.userId, p.tenantId)
+    else Option.empty[AssigneeScope].pure[ConnectionIO]
 
   private def read[A](p: Principal, q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a => if (a.can(viewA)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
 
   /** A write on a thread: the action grant + (Staff) the thread being in their scope. */
-  private def onThread[A](p: Principal, threadId: UUID, action: com.kanzen.authz.Action)(
+  private def onThread[A](
+      p: Principal,
+      threadId: UUID,
+      action: com.kanzen.authz.Action,
+      auditAction: String,
+      deniedDetail: Json = Json.obj()
+  )(
       body: ConnectionIO[A]
   ): ConnectionIO[Out[A]] =
     for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scope <- staffScope(p)
       vis <- CollabInboxRepo.visible(threadId, p.tenantId, scope, p.role)
       res <-
-        if (!authz.can(action)) (Left(forbidden): Out[A]).pure[ConnectionIO]
+        if (!authz.can(action))
+          MutationBoundary.deny[ApiError, A](p, auditAction, "email_thread", Some(threadId), deniedDetail, forbidden)
         else if (!vis) (Left(notFound): Out[A]).pure[ConnectionIO]
         else body.map(a => Right(a): Out[A])
     } yield res
@@ -212,14 +222,24 @@ object Inbox {
     */
   private def emitThread(p: Principal, threadId: UUID, eventType: String, payload: Json): ConnectionIO[Unit] =
     EventRepo
-      .emit(Envelope(eventType, Actor.user(p.userId), Subject("email_thread", threadId), p.userId, None, payload))
+      .emit(
+        Envelope(
+          eventType,
+          Actor.user(p.userId),
+          Subject("email_thread", threadId),
+          p.userId,
+          None,
+          payload,
+          tenantId = p.tenantId
+        )
+      )
       .void
 
   def inboxes(xa: Transactor[IO], p: Principal): IO[Out[List[InboxView]]] =
     read(p, staffScope(p).flatMap(s => CollabInboxRepo.inboxes(p.tenantId, s, p.role)).map(_.map(iv))).transact(xa)
 
   // W9.1/F25 — pull new mail into a mailbox through the EmailSource seam (StubEmailSource now; GmailWatcher later).
-  // Gated on the mailbox being visible to the caller (no syncing a hidden mailbox) + inbox:view.
+  // Gated on the mailbox belonging to p.tenantId (404 if cross-tenant/missing) and being visible to the caller (403 if hidden).
   final case class SyncInboxResult(fetched: Int, created: Int)
   def syncInbox(
       xa: Transactor[IO],
@@ -227,20 +247,41 @@ object Inbox {
       inboxId: UUID,
       source: com.kanzen.inbox.EmailSource
   ): IO[Out[SyncInboxResult]] = {
-    val precheck: ConnectionIO[Boolean] = for {
-      authz <- Authz.forUser(p.userId, p.role)
+    val precheck: ConnectionIO[Either[(StatusCode, ApiError), Unit]] = for {
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      inTenant <-
+        sql"select exists(select 1 from mail_inboxes where id = $inboxId and tenant_id = ${p.tenantId} and deleted_at is null)"
+          .query[Boolean]
+          .unique
       scope <- staffScope(p)
       visible <- CollabInboxRepo.inboxes(p.tenantId, scope, p.role)
-    } yield authz.can(viewA) && visible.exists(_.id == inboxId)
+      res <-
+        if (!authz.can(viewA))
+          MutationBoundary.deny[ApiError, Unit](p, "inbox.sync", "mail_inbox", Some(inboxId), err = forbidden)
+        else if (!inTenant) (Left(notFound): Either[(StatusCode, ApiError), Unit]).pure[ConnectionIO]
+        else if (!visible.exists(_.id == inboxId))
+          MutationBoundary.deny[ApiError, Unit](p, "inbox.sync", "mail_inbox", Some(inboxId), err = forbidden)
+        else (Right(()): Either[(StatusCode, ApiError), Unit]).pure[ConnectionIO]
+    } yield res
+
     precheck.transact(xa).flatMap {
-      case false => IO.pure(Left(forbidden): Out[SyncInboxResult])
-      case true =>
+      case Left(e) => IO.pure(Left(e))
+      case Right(()) =>
         for {
           emails <- source.fetch(inboxId, "")
           created <- emails
             .traverse(e => com.kanzen.inbox.InboxIngestRepo.ingestThread(inboxId, e).transact(xa))
             .map(_.flatten.size)
-        } yield Right(SyncInboxResult(emails.size, created))
+          res <- MutationBoundary
+            .audited(
+              p,
+              "inbox.sync",
+              "mail_inbox",
+              Some(inboxId),
+              Json.obj("fetched" -> emails.size.asJson, "created" -> created.asJson)
+            )(SyncInboxResult(emails.size, created).pure[ConnectionIO])
+            .transact(xa)
+        } yield Right(res)
     }
   }
 
@@ -257,7 +298,7 @@ object Inbox {
       for {
         scope <- staffScope(p)
         me <-
-          if (assignee.contains("me")) PeopleRepo.assigneeScope(p.userId).map(_.map(_.personId))
+          if (assignee.contains("me")) PeopleRepo.assigneeScope(p.userId, p.tenantId).map(_.map(_.personId))
           else Option.empty[UUID].pure[ConnectionIO]
         rows <- CollabInboxRepo.threads(
           p.tenantId,
@@ -276,16 +317,16 @@ object Inbox {
       for {
         scope <- staffScope(p)
         vis <- CollabInboxRepo.visible(id, p.tenantId, scope, p.role)
-        t <- CollabInboxRepo.thread(id)
+        t <- CollabInboxRepo.thread(id, p.tenantId)
         res <- (vis, t) match {
           case (true, Some(row)) =>
             for {
-              _ <- CollabInboxRepo.markRead(id, unread = false)
-              ms <- CollabInboxRepo.messages(id)
-              ps <- CollabInboxRepo.proposals(id)
+              _ <- CollabInboxRepo.markRead(id, unread = false, p.tenantId)
+              ms <- CollabInboxRepo.messages(id, p.tenantId)
+              ps <- CollabInboxRepo.proposals(id, p.tenantId)
               cs <- CollabInboxRepo.comments(p.tenantId, "email_thread", id)
-              ats <- CollabInboxRepo.attachments(id)
-              dr <- CollabInboxRepo.draft(id)
+              ats <- CollabInboxRepo.attachments(id, p.tenantId)
+              dr <- CollabInboxRepo.draft(id, p.tenantId)
             } yield Right(
               ThreadDetail(tv(row.copy(unread = false)), ms.map(mv), ps.map(pv), cs.map(cv), ats.map(av), dr.map(dv))
             ): Out[
@@ -311,9 +352,9 @@ object Inbox {
     */
   def proposalDetail(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[ProposalDetail]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scope <- staffScope(p)
-      prOpt <- CollabInboxRepo.proposal(id)
+      prOpt <- CollabInboxRepo.proposal(id, p.tenantId)
       res <- prOpt match {
         case None => (Left(notFound): Out[ProposalDetail]).pure[ConnectionIO]
         case Some(pr) if pr.threadId.isEmpty => (Left(notFound): Out[ProposalDetail]).pure[ConnectionIO]
@@ -323,17 +364,24 @@ object Inbox {
             if (!vis || !authz.can(viewA)) (Left(forbidden): Out[ProposalDetail]).pure[ConnectionIO]
             else
               for {
-                rowOpt <- CollabInboxRepo.proposals(tid).map(_.find(_.id == id))
+                rowOpt <- CollabInboxRepo.proposals(tid, p.tenantId).map(_.find(_.id == id))
                 c = pr.payload.getOrElse(Json.Null).hcursor
                 items = c.downField("items").as[List[ProposalLineItem]].getOrElse(Nil)
                 assetLink <- c
                   .get[UUID]("assetId")
                   .toOption
-                  .flatTraverse(aid => CollabInboxRepo.assetTitle(aid).map(_.map(t => ProposalLink("asset", t))))
-                listName <- c.get[UUID]("listId").toOption.flatTraverse(CollabInboxRepo.listName)
-                assignee <- c.get[UUID]("assigneeId").toOption.flatTraverse(CollabInboxRepo.personName)
+                  .flatTraverse(aid =>
+                    CollabInboxRepo.assetTitle(aid, p.tenantId).map(_.map(t => ProposalLink("asset", t)))
+                  )
+                listName <- c
+                  .get[UUID]("listId")
+                  .toOption
+                  .flatTraverse(lid => CollabInboxRepo.listName(lid, p.tenantId))
+                assignee <- c
+                  .get[UUID]("assigneeId")
+                  .toOption
+                  .flatTraverse(pid => CollabInboxRepo.personName(pid, p.tenantId))
               } yield {
-                // the model picks the primitive; action_type IS that choice → the popup shape follows from it
                 val kind = pr.actionType match {
                   case "create_receipt" | "reconcile_bill" => "receipt"
                   case "create_event" => "event"
@@ -389,32 +437,57 @@ object Inbox {
   }
 
   def assign(xa: Transactor[IO], p: Principal, id: UUID, r: AssignReq): IO[Out[Unit]] =
-    onThread(p, id, assignA)(
-      CollabInboxRepo.assign(id, r.assigneeId) *>
-        emitThread(p, id, Events.Thread.Assigned, Json.obj("assigneeId" -> r.assigneeId.asJson))
+    onThread(p, id, assignA, "thread.assign", Json.obj("assigneeId" -> r.assigneeId.asJson))(
+      MutationBoundary.audited(
+        p,
+        "thread.assign",
+        "email_thread",
+        Some(id),
+        Json.obj("assigneeId" -> r.assigneeId.asJson),
+        emitEvent = Some((Events.Thread.Assigned, None, Json.obj("assigneeId" -> r.assigneeId.asJson)))
+      )(CollabInboxRepo.assign(id, r.assigneeId, p.tenantId).void)
     ).transact(xa)
 
   def setStatus(xa: Transactor[IO], p: Principal, id: UUID, r: StatusReq): IO[Out[Unit]] =
     if (!validStatus(r.status))
       IO.pure(Left((StatusCode.UnprocessableEntity, ApiError(422, "bad_status", "Unknown status."))))
     else
-      onThread(p, id, statusA)(
-        CollabInboxRepo.setStatus(id, r.status) *>
-          emitThread(p, id, Events.Thread.StatusSet, Json.obj("status" -> r.status.asJson))
+      onThread(p, id, statusA, "thread.status", Json.obj("status" -> r.status.asJson))(
+        MutationBoundary.audited(
+          p,
+          "thread.status",
+          "email_thread",
+          Some(id),
+          Json.obj("status" -> r.status.asJson),
+          emitEvent = Some((Events.Thread.StatusSet, None, Json.obj("status" -> r.status.asJson)))
+        )(CollabInboxRepo.setStatus(id, r.status, p.tenantId).void)
       ).transact(xa)
 
   def markRead(xa: Transactor[IO], p: Principal, id: UUID, r: ReadReq): IO[Out[Unit]] =
-    onThread(p, id, statusA)(CollabInboxRepo.markRead(id, r.unread).void).transact(xa)
+    onThread(p, id, statusA, "thread.mark_read", Json.obj("unread" -> r.unread.asJson))(
+      MutationBoundary.audited(
+        p,
+        "thread.mark_read",
+        "email_thread",
+        Some(id),
+        Json.obj("unread" -> r.unread.asJson)
+      )(CollabInboxRepo.markRead(id, r.unread, p.tenantId).void)
+    ).transact(xa)
 
   def comment(xa: Transactor[IO], p: Principal, id: UUID, r: CommentReq): IO[Out[CommentView]] =
-    onThread(p, id, commentA)(
-      CollabInboxRepo
-        .addComment(p.userId, p.tenantId, "email_thread", id, p.userId, r.body.trim, r.mentions.getOrElse(Nil))
-        .flatMap(cid =>
-          CollabInboxRepo
-            .comments(p.tenantId, "email_thread", id)
-            .map(_.find(_.id == cid).map(cv).getOrElse(CommentView(cid, None, r.body.trim, "")))
-        )
+    onThread(p, id, commentA, "thread.comment")(
+      MutationBoundary.auditedResult(p, "thread.comment", "entity_comment")(
+        CollabInboxRepo
+          .addComment(p.userId, p.tenantId, "email_thread", id, p.userId, r.body.trim, r.mentions.getOrElse(Nil))
+          .flatMap(cid =>
+            CollabInboxRepo
+              .comments(p.tenantId, "email_thread", id)
+              .map(_.find(_.id == cid).map(cv).getOrElse(CommentView(cid, None, r.body.trim, "")))
+          )
+      )(
+        targetIdOf = c => Some(c.id),
+        detailOf = _ => Json.obj("threadId" -> id.asJson)
+      )
     ).transact(xa)
 
   /** Turn an email thread into a task (W9.4b spec §9): creates the task under the actor's authz, links the thread to it
@@ -430,22 +503,40 @@ object Inbox {
     if (title.isEmpty)
       IO.pure(Left((StatusCode.UnprocessableEntity, ApiError(422, "empty", "Task needs a title."))))
     else
-      onThread(p, id, Actions.byKey("inbox:view")) {
-        Authz.forUser(p.userId, p.role).flatMap { authz =>
-          if (!authz.can(Actions.byKey("task:create"))) (Left(forbidden): Out[CreatedFromThread]).pure[ConnectionIO]
+      onThread(p, id, Actions.byKey("inbox:view"), "thread.to_task") {
+        Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+          if (!authz.can(Actions.byKey("task:create")))
+            MutationBoundary.deny[ApiError, CreatedFromThread](
+              p,
+              "thread.to_task",
+              "email_thread",
+              Some(id),
+              Json.obj("title" -> title.asJson),
+              forbidden
+            )
           else
-            for {
-              t <- TaskRepo.createUnfiled(p.tenantId, title, r.dueOn, r.priority.getOrElse("normal"), r.assigneeId)
-              _ <- CollabInboxRepo.link(p.userId, p.tenantId, id, "task", t.id, p.userId)
-            } yield Right(CreatedFromThread(t.id, s"Task created: $title")): Out[CreatedFromThread]
+            MutationBoundary
+              .auditedResult(p, "thread.to_task", "task")(
+                for {
+                  t <- TaskRepo.createUnfiled(p.tenantId, title, r.dueOn, r.priority.getOrElse("normal"), r.assigneeId)
+                  _ <- CollabInboxRepo.link(p.userId, p.tenantId, id, "task", t.id, p.userId)
+                } yield CreatedFromThread(t.id, s"Task created: $title")
+              )(
+                targetIdOf = c => Some(c.taskId),
+                detailOf = c => Json.obj("threadId" -> id.asJson, "title" -> title.asJson, "taskId" -> c.taskId.asJson)
+              )
+              .map(Right(_): Out[CreatedFromThread])
         }
       }.transact(xa).map(_.flatten)
   }
 
   /** Save/replace the thread's shared draft (collaborators can co-author; gated like a comment). */
   def saveDraft(xa: Transactor[IO], p: Principal, id: UUID, r: DraftReq): IO[Out[Unit]] =
-    onThread(p, id, commentA)(CollabInboxRepo.upsertDraft(p.userId, id, p.userId, sanitizeHtml(r.bodyHtml)).void)
-      .transact(xa)
+    onThread(p, id, commentA, "thread.save_draft")(
+      MutationBoundary.audited(p, "thread.save_draft", "email_thread", Some(id))(
+        CollabInboxRepo.upsertDraft(p.userId, id, p.userId, sanitizeHtml(r.bodyHtml), p.tenantId).void
+      )
+    ).transact(xa)
 
   /** Send a reply from the thread's inbox (W9.4a). Sandbox: records the outbound message + clears the draft; live: the
     * GmailSender seam also dispatches. Kanzen never sends without an explicit human action (`mail:send`).
@@ -454,17 +545,36 @@ object Inbox {
     if (r.bodyHtml.trim.isEmpty)
       IO.pure(Left((StatusCode.UnprocessableEntity, ApiError(422, "empty", "Nothing to send."))))
     else
-      onThread(p, id, mailSendA) {
+      onThread(p, id, mailSendA, "thread.send") {
         for {
-          env <- CollabInboxRepo.replyEnvelope(id)
-          t <- CollabInboxRepo.thread(id)
+          env <- CollabInboxRepo.replyEnvelope(id, p.tenantId)
+          t <- CollabInboxRepo.thread(id, p.tenantId)
           (from, to) = env.getOrElse(("", Option.empty[String]))
           subject = t.flatMap(_.subject).map(s => if (s.startsWith("Re:")) s else s"Re: $s")
           html = sanitizeHtml(r.bodyHtml)
-          msgId <- CollabInboxRepo.sendMessage(p.userId, id, from, to, subject, html, htmlToText(html), p.userId)
-          // W9.4/F44 — record IS the artifact; enqueue the durable dispatch to Google (drained through the GmailSender seam).
-          _ <- com.kanzen.inbox.GmailSendQueueRepo.enqueue(id, msgId)
-          _ <- emitThread(p, id, Events.Thread.Replied, Json.obj("to" -> to.asJson, "subject" -> subject.asJson))
+          _ <- MutationBoundary.audited(
+            p,
+            "thread.send",
+            "email_thread",
+            Some(id),
+            Json.obj("to" -> to.asJson, "subject" -> subject.asJson),
+            emitEvent = Some((Events.Thread.Replied, None, Json.obj("to" -> to.asJson, "subject" -> subject.asJson)))
+          )(
+            for {
+              msgId <- CollabInboxRepo.sendMessage(
+                p.userId,
+                id,
+                from,
+                to,
+                subject,
+                html,
+                htmlToText(html),
+                p.userId,
+                p.tenantId
+              )
+              _ <- com.kanzen.inbox.GmailSendQueueRepo.enqueue(id, msgId)
+            } yield ()
+          )
         } yield ()
       }.transact(xa)
 
@@ -477,10 +587,11 @@ object Inbox {
     def str(k: String, d: String) = c.get[String](k).toOption.getOrElse(d)
     pr.actionType match {
       case "create_event" =>
-        if (!authz.can(calendarCreateA)) (Left(forbidden): Out[ConfirmResult]).pure[ConnectionIO]
+        if (!authz.can(calendarCreateA))
+          MutationBoundary.deny(p, "inbox.proposal.confirm", "agent_action", Some(pr.id), err = forbidden)
         else
           for {
-            prop <- CollabInboxRepo.threadProperty(tid)
+            prop <- CollabInboxRepo.threadProperty(tid, p.tenantId)
             title = str("title", "Event")
             date = c
               .get[String]("date")
@@ -498,18 +609,18 @@ object Inbox {
               Some(tid)
             )
             _ <- CollabInboxRepo.link(p.userId, p.tenantId, tid, "calendar", eid, p.userId)
-            // a service/maintenance event may also concern an asset (e.g. the car) — link the thread to it too
             _ <- c
               .get[UUID]("assetId")
               .toOption
               .traverse_(aid => CollabInboxRepo.link(p.userId, p.tenantId, tid, "asset", aid, p.userId))
-            _ <- CollabInboxRepo.confirmProposal(pr.id)
+            _ <- CollabInboxRepo.confirmProposal(pr.id, p.tenantId)
           } yield Right(ConfirmResult("event", Some("calendar"), Some(title)))
       case "create_receipt" | "reconcile_bill" =>
-        if (!authz.can(expenseCreateA)) (Left(forbidden): Out[ConfirmResult]).pure[ConnectionIO]
+        if (!authz.can(expenseCreateA))
+          MutationBoundary.deny(p, "inbox.proposal.confirm", "agent_action", Some(pr.id), err = forbidden)
         else
           for {
-            prop <- CollabInboxRepo.threadProperty(tid)
+            prop <- CollabInboxRepo.threadProperty(tid, p.tenantId)
             payee = str("payee", "Unknown")
             amt = c.get[Long]("amountMinor").toOption.getOrElse(0L)
             ex <- ExpenseRepo.submit(
@@ -527,10 +638,11 @@ object Inbox {
               p.userId
             )
             _ <- CollabInboxRepo.link(p.userId, p.tenantId, tid, "expense", ex.id, p.userId)
-            _ <- CollabInboxRepo.confirmProposal(pr.id)
+            _ <- CollabInboxRepo.confirmProposal(pr.id, p.tenantId)
           } yield Right(ConfirmResult("expense", Some("expense"), Some(s"$payee — logged for approval")))
       case "create_task" =>
-        if (!authz.can(taskCreateA)) (Left(forbidden): Out[ConfirmResult]).pure[ConnectionIO]
+        if (!authz.can(taskCreateA))
+          MutationBoundary.deny(p, "inbox.proposal.confirm", "agent_action", Some(pr.id), err = forbidden)
         else
           for {
             title <- (c.get[String]("title").toOption.getOrElse("Follow up")).pure[ConnectionIO]
@@ -538,72 +650,94 @@ object Inbox {
             assignee = c.get[UUID]("assigneeId").toOption
             t <- TaskRepo.createUnfiled(p.tenantId, title, due, str("priority", "normal"), assignee)
             _ <- CollabInboxRepo.link(p.userId, p.tenantId, tid, "task", t.id, p.userId)
-            // a task may concern an asset (e.g. the car) — carry that link through too
             _ <- c
               .get[UUID]("assetId")
               .toOption
               .traverse_(aid => CollabInboxRepo.link(p.userId, p.tenantId, tid, "asset", aid, p.userId))
-            _ <- CollabInboxRepo.confirmProposal(pr.id)
+            _ <- CollabInboxRepo.confirmProposal(pr.id, p.tenantId)
           } yield Right(ConfirmResult("task", Some("task"), Some(s"Task created: $title")))
       case "add_to_list" =>
-        if (!authz.can(listCreateA)) (Left(forbidden): Out[ConfirmResult]).pure[ConnectionIO]
+        if (!authz.can(listCreateA))
+          MutationBoundary.deny(p, "inbox.proposal.confirm", "agent_action", Some(pr.id), err = forbidden)
         else
           c.get[UUID]("listId").toOption match {
             case None => (Left(notFound): Out[ConfirmResult]).pure[ConnectionIO]
             case Some(listId) =>
-              val items = c.downField("items").as[List[ProposalLineItem]].getOrElse(Nil)
-              for {
-                _ <- items.traverse_(it =>
-                  ListRepo
-                    .addItem(
-                      listId,
-                      it.description,
-                      it.qty.getOrElse(1),
-                      false,
-                      None,
-                      None,
-                      None,
-                      None,
-                      Some(p.userId),
-                      false
+              ListRepo.listExists(listId, p.tenantId).flatMap {
+                case false => (Left(notFound): Out[ConfirmResult]).pure[ConnectionIO]
+                case true =>
+                  val items = c.downField("items").as[List[ProposalLineItem]].getOrElse(Nil)
+                  for {
+                    _ <- items.traverse_(it =>
+                      ListRepo
+                        .addItem(
+                          listId,
+                          it.description,
+                          it.qty.getOrElse(1),
+                          false,
+                          None,
+                          None,
+                          None,
+                          None,
+                          Some(p.userId),
+                          false,
+                          tenantId = p.tenantId
+                        )
+                        .void
                     )
-                    .void
-                )
-                _ <- CollabInboxRepo.link(p.userId, p.tenantId, tid, "list", listId, p.userId)
-                _ <- CollabInboxRepo.confirmProposal(pr.id)
-                name <- CollabInboxRepo.listName(listId)
-              } yield Right(
-                ConfirmResult("list", Some("list"), Some(s"${items.size} added to ${name.getOrElse("the list")}"))
-              )
+                    _ <- CollabInboxRepo.link(p.userId, p.tenantId, tid, "list", listId, p.userId)
+                    _ <- CollabInboxRepo.confirmProposal(pr.id, p.tenantId)
+                    name <- CollabInboxRepo.listName(listId, p.tenantId)
+                  } yield Right(
+                    ConfirmResult("list", Some("list"), Some(s"${items.size} added to ${name.getOrElse("the list")}"))
+                  )
+              }
           }
       case _ =>
-        CollabInboxRepo.confirmProposal(pr.id).as(Right(ConfirmResult("done", None, None)): Out[ConfirmResult])
+        CollabInboxRepo
+          .confirmProposal(pr.id, p.tenantId)
+          .as(Right(ConfirmResult("done", None, None)): Out[ConfirmResult])
     }
   }
 
   def confirmProposal(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[ConfirmResult]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scope <- staffScope(p)
-      prOpt <- CollabInboxRepo.proposal(id)
+      prOpt <- CollabInboxRepo.proposal(id, p.tenantId)
       res <- prOpt match {
         case None => (Left(notFound): Out[ConfirmResult]).pure[ConnectionIO]
         case Some(pr) if pr.status != "proposed" => (Left(conflict): Out[ConfirmResult]).pure[ConnectionIO]
         case Some(pr) if pr.threadId.isEmpty => (Left(notFound): Out[ConfirmResult]).pure[ConnectionIO]
         case Some(pr) =>
           CollabInboxRepo.visible(pr.threadId.get, p.tenantId, scope, p.role).flatMap { vis =>
-            if (!vis || !authz.can(viewA)) (Left(forbidden): Out[ConfirmResult]).pure[ConnectionIO]
+            if (!vis || !authz.can(viewA))
+              MutationBoundary.deny[ApiError, ConfirmResult](
+                p,
+                "inbox.proposal.confirm",
+                "agent_action",
+                Some(id),
+                err = forbidden
+              )
             else
-              execute(p, pr, authz).flatTap {
-                // F34 — `email_proposal.confirmed` only on a real confirm (execute may still 403 on the inner authz)
-                case Right(_) =>
-                  emitThread(
-                    p,
-                    pr.threadId.get,
-                    Events.EmailProposal.Confirmed,
-                    Json.obj("proposalId" -> pr.id.asJson, "actionType" -> pr.actionType.asJson)
-                  )
-                case Left(_) => ().pure[ConnectionIO]
+              execute(p, pr, authz).flatMap {
+                case Right(cr) =>
+                  MutationBoundary
+                    .audited(
+                      p,
+                      "inbox.proposal.confirm",
+                      "agent_action",
+                      Some(pr.id),
+                      Json.obj("actionType" -> pr.actionType.asJson, "created" -> cr.created.asJson)
+                    )(
+                      emitThread(
+                        p,
+                        pr.threadId.get,
+                        Events.EmailProposal.Confirmed,
+                        Json.obj("proposalId" -> pr.id.asJson, "actionType" -> pr.actionType.asJson)
+                      ).as(Right(cr): Out[ConfirmResult])
+                    )
+                case Left(e) => (Left(e): Out[ConfirmResult]).pure[ConnectionIO]
               }
           }
       }
@@ -613,18 +747,34 @@ object Inbox {
 
   def rejectProposal(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Unit]] = {
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scope <- staffScope(p)
-      prOpt <- CollabInboxRepo.proposal(id)
+      prOpt <- CollabInboxRepo.proposal(id, p.tenantId)
       res <- prOpt.flatMap(_.threadId) match {
         case None => (Left(notFound): Out[Unit]).pure[ConnectionIO]
         case Some(tid) =>
           CollabInboxRepo.visible(tid, p.tenantId, scope, p.role).flatMap { vis =>
-            if (!vis || !authz.can(viewA)) (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+            if (!vis || !authz.can(viewA))
+              MutationBoundary.deny[ApiError, Unit](
+                p,
+                "inbox.proposal.reject",
+                "agent_action",
+                Some(id),
+                err = forbidden
+              )
             else
-              CollabInboxRepo.rejectProposal(id) *>
-                emitThread(p, tid, Events.EmailProposal.Rejected, Json.obj("proposalId" -> id.asJson))
-                  .as(Right(()): Out[Unit])
+              MutationBoundary
+                .audited(
+                  p,
+                  "inbox.proposal.reject",
+                  "agent_action",
+                  Some(id),
+                  Json.obj("threadId" -> tid.asJson)
+                )(
+                  CollabInboxRepo.rejectProposal(id, p.tenantId) *>
+                    emitThread(p, tid, Events.EmailProposal.Rejected, Json.obj("proposalId" -> id.asJson))
+                )
+                .map(Right(_): Out[Unit])
           }
       }
     } yield res

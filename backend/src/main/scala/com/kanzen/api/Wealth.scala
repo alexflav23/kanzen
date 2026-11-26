@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
 import com.kanzen.ledger.{GeneralLedger, GlRepo}
@@ -9,7 +10,9 @@ import com.kanzen.wealth.{Entity, InvestmentRepo, WealthAccount, WealthRepo}
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -19,9 +22,8 @@ import sttp.tapir.server.ServerEndpoint
 import java.time.LocalDate
 import java.util.UUID
 
-/** Wave G (F42 entities · F39 chart of accounts/double-entry · F41 net worth · F43 statements). Entity-scoped books on
-  * the F18 ledger; statements derive from gl_splits. **Principal-private** — Manager/Staff get a hard 403 (no leak via
-  * totals). The ledger stays hidden (registers only).
+/** Wave G (F42 entities · F39 chart of accounts/double-entry · F41 net worth · F43 statements). Principal-private and
+  * strictly scoped to `p.tenantId`.
   */
 object Wealth {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -110,91 +112,189 @@ object Wealth {
   private def av(a: WealthAccount): AccountView =
     AccountView(a.id, a.code, a.name, a.accountType, a.currency, a.balanceMinor, a.subkind)
 
-  // F02 v2 — wealth is Principal-grade (admin-level + sensitive) across the board.
   private val viewA = Actions.byKey("wealth:view")
   private val createA = Actions.byKey("wealth:create")
   private val editA = Actions.byKey("wealth:edit")
 
-  private def principal[A](p: Principal, action: Action = viewA)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
+  private def principalRead[A](p: Principal)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
-      .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a => if (a.can(viewA)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
+
+  private def principalWrite[A](
+      p: Principal,
+      action: Action,
+      auditAction: String,
+      targetType: String,
+      targetId: Option[UUID] = None,
+      deniedDetail: Json = Json.obj()
+  )(q: ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a =>
+        if (a.can(action)) q
+        else MutationBoundary.deny(p, auditAction, targetType, targetId, deniedDetail, forbidden)
+      )
 
   def entities(xa: Transactor[IO], p: Principal): IO[Out[List[EntityView]]] =
-    principal(p)(WealthRepo.entities(p.userId).map(_.map(ev))).transact(xa)
+    principalRead(p)(WealthRepo.entities(p.userId, p.tenantId).map(_.map(ev))).transact(xa)
+
   def createEntity(xa: Transactor[IO], p: Principal, r: CreateEntityReq): IO[Out[EntityView]] =
     if (r.name.trim.isEmpty) IO.pure(Left(badReq("name required")))
     else
-      principal(p, createA)(
-        WealthRepo
-          .createEntity(p.userId, r.name, r.kind, r.jurisdiction, r.baseCurrency.getOrElse("GBP"), r.parentEntityId)
-          .map(id => EntityView(id, r.name, r.kind, r.jurisdiction, r.baseCurrency.getOrElse("GBP"), r.parentEntityId))
+      principalWrite(
+        p,
+        createA,
+        "wealth.entity.create",
+        "wealth_entity",
+        deniedDetail = Json.obj("name" -> r.name.asJson, "kind" -> r.kind.asJson)
+      )(
+        r.parentEntityId
+          .fold(true.pure[ConnectionIO])(pid => WealthRepo.entityOwnedBy(pid, p.userId, p.tenantId))
+          .flatMap {
+            case false => (Left(notFound): Out[EntityView]).pure[ConnectionIO]
+            case true =>
+              val ccy = r.baseCurrency.getOrElse("GBP")
+              MutationBoundary
+                .auditedResult(p, "wealth.entity.create", "wealth_entity")(
+                  WealthRepo
+                    .createEntity(p.userId, r.name, r.kind, r.jurisdiction, ccy, r.parentEntityId, p.tenantId)
+                    .map(id => EntityView(id, r.name, r.kind, r.jurisdiction, ccy, r.parentEntityId))
+                )(
+                  targetIdOf = v => Some(v.id),
+                  detailOf =
+                    v => Json.obj("name" -> v.name.asJson, "kind" -> v.kind.asJson, "baseCurrency" -> ccy.asJson)
+                )
+                .map(Right(_): Out[EntityView])
+          }
       ).transact(xa)
 
   def updateEntity(xa: Transactor[IO], p: Principal, id: UUID, r: UpdateEntityReq): IO[Out[EntityView]] = {
     if (r.name.trim.isEmpty) IO.pure(Left(badReq("name required")))
     else if (r.parentEntityId.contains(id)) IO.pure(Left(badReq("an entity cannot own itself")))
     else {
-      val tx = for {
-        authz <- Authz.forUser(p.userId, p.role)
-        owned <- WealthRepo.entityOwnedBy(id, p.userId)
-        res <-
-          if (!authz.can(editA)) (Left(forbidden): Out[EntityView]).pure[ConnectionIO]
-          else if (!owned) (Left(notFound): Out[EntityView]).pure[ConnectionIO]
-          else
-            WealthRepo.updateEntity(id, p.userId, r.name, r.kind, r.jurisdiction, r.parentEntityId) *>
-              WealthRepo.entities(p.userId).map(_.find(_.id == id).map(ev).toRight(notFound))
-      } yield res
-      tx.transact(xa)
+      principalWrite(
+        p,
+        editA,
+        "wealth.entity.update",
+        "wealth_entity",
+        Some(id),
+        Json.obj("name" -> r.name.asJson)
+      )(
+        for {
+          owned <- WealthRepo.entityOwnedBy(id, p.userId, p.tenantId)
+          parentOk <- r.parentEntityId
+            .fold(true.pure[ConnectionIO])(pid => WealthRepo.entityOwnedBy(pid, p.userId, p.tenantId))
+          res <-
+            if (!owned || !parentOk) (Left(notFound): Out[EntityView]).pure[ConnectionIO]
+            else
+              MutationBoundary.audited(
+                p,
+                "wealth.entity.update",
+                "wealth_entity",
+                Some(id),
+                Json.obj("name" -> r.name.asJson, "kind" -> r.kind.asJson)
+              )(
+                WealthRepo.updateEntity(id, p.userId, r.name, r.kind, r.jurisdiction, r.parentEntityId, p.tenantId) *>
+                  WealthRepo.entities(p.userId, p.tenantId).map(_.find(_.id == id).map(ev).toRight(notFound))
+              )
+        } yield res
+      ).transact(xa)
     }
   }
 
   def accounts(xa: Transactor[IO], p: Principal, entity: Option[UUID]): IO[Out[List[AccountView]]] =
-    principal(p)(WealthRepo.accounts(p.userId, entity).map(_.map(av))).transact(xa)
+    principalRead(p)(WealthRepo.accounts(p.userId, entity, p.tenantId).map(_.map(av))).transact(xa)
+
   def createAccount(xa: Transactor[IO], p: Principal, r: CreateAccountReq): IO[Out[AccountView]] =
     if (!ACCOUNT_TYPES.contains(r.accountType))
       IO.pure(Left(badReq(s"type must be one of ${ACCOUNT_TYPES.mkString(", ")}")))
     else
-      principal(p, createA)(
-        WealthRepo
-          .createAccount(p.userId, r.entityId, r.code, r.name, r.accountType, r.currency.getOrElse("GBP"), r.subkind)
-          .map(id => AccountView(id, r.code, r.name, r.accountType, r.currency.getOrElse("GBP"), 0L, r.subkind))
+      principalWrite(
+        p,
+        createA,
+        "wealth.account.create",
+        "gl_account",
+        deniedDetail = Json.obj("entityId" -> r.entityId.asJson, "code" -> r.code.asJson)
+      )(
+        WealthRepo.entityOwnedBy(r.entityId, p.userId, p.tenantId).flatMap {
+          case false => (Left(notFound): Out[AccountView]).pure[ConnectionIO]
+          case true =>
+            val ccy = r.currency.getOrElse("GBP")
+            MutationBoundary
+              .auditedResult(p, "wealth.account.create", "gl_account")(
+                WealthRepo
+                  .createAccount(p.userId, r.entityId, r.code, r.name, r.accountType, ccy, r.subkind, p.tenantId)
+                  .map(id => AccountView(id, r.code, r.name, r.accountType, ccy, 0L, r.subkind))
+              )(
+                targetIdOf = v => Some(v.id),
+                detailOf = v =>
+                  Json.obj(
+                    "entityId" -> r.entityId.asJson,
+                    "code" -> v.code.asJson,
+                    "accountType" -> v.accountType.asJson
+                  )
+              )
+              .map(Right(_): Out[AccountView])
+        }
       ).transact(xa)
 
   /** F39 — post a balanced double-entry transaction; unbalanced splits are rejected (422). */
-  def post(xa: Transactor[IO], p: Principal, r: PostReq): IO[Out[PostResult]] = {
-    val tx = for {
-      a <- Authz.forUser(p.userId, p.role)
-      res <-
-        if (!a.can(editA)) (Left(forbidden): Out[PostResult]).pure[ConnectionIO]
-        else if (!GeneralLedger.balanced(r.splits.map(_.amountMinor)))
-          (Left(unbalanced): Out[PostResult]).pure[ConnectionIO]
-        else
-          for {
-            txn <- GlRepo.insertTransaction(
-              p.userId,
-              r.kind,
-              r.description,
-              r.occurredOn.getOrElse(LocalDate.now()),
-              None
-            )
-            _ <- r.splits.traverse_(s => GlRepo.insertSplit(txn, s.accountId, s.amountMinor, s.memo))
-          } yield Right(PostResult(txn, balanced = true)): Out[PostResult]
-    } yield res
-    tx.transact(xa)
-  }
+  def post(xa: Transactor[IO], p: Principal, r: PostReq): IO[Out[PostResult]] =
+    principalWrite(
+      p,
+      editA,
+      "wealth.post",
+      "gl_transaction",
+      deniedDetail = Json.obj("kind" -> r.kind.asJson)
+    )(
+      if (!GeneralLedger.balanced(r.splits.map(_.amountMinor)))
+        (Left(unbalanced): Out[PostResult]).pure[ConnectionIO]
+      else
+        r.splits
+          .map(_.accountId)
+          .distinct
+          .traverse(aid => GlRepo.accountExists(aid, p.tenantId))
+          .map(_.forall(identity))
+          .flatMap {
+            case false => (Left(notFound): Out[PostResult]).pure[ConnectionIO]
+            case true =>
+              MutationBoundary
+                .auditedResult(p, "wealth.post", "gl_transaction")(
+                  for {
+                    txn <- GlRepo.insertTransaction(
+                      p.userId,
+                      r.kind,
+                      r.description,
+                      r.occurredOn.getOrElse(LocalDate.now()),
+                      None,
+                      p.tenantId
+                    )
+                    _ <- r.splits
+                      .traverse_(s => GlRepo.insertSplit(txn, s.accountId, s.amountMinor, s.memo, p.tenantId))
+                  } yield PostResult(txn, balanced = true)
+                )(
+                  targetIdOf = pr => Some(pr.transactionId),
+                  detailOf = _ =>
+                    Json.obj(
+                      "entityId" -> r.entityId.asJson,
+                      "kind" -> r.kind.asJson,
+                      "splitCount" -> r.splits.size.asJson
+                    )
+                )
+                .map(Right(_): Out[PostResult])
+          }
+    ).transact(xa)
 
-  /** F43 — balance sheet from account-type balances; assets = liabilities + equity (incl. retained). */
   def balanceSheet(xa: Transactor[IO], p: Principal, entity: Option[UUID]): IO[Out[BalanceSheet]] =
-    principal(p)(WealthRepo.balanceByType(p.userId, entity).map { bt =>
+    principalRead(p)(WealthRepo.balanceByType(p.userId, entity, p.tenantId).map { bt =>
       val assets = bt.getOrElse("asset", 0L)
-      val liabilities = -bt.getOrElse("liability", 0L) // credit-normal → owed positive
+      val liabilities = -bt.getOrElse("liability", 0L)
       val equity =
-        -(bt.getOrElse("equity", 0L) + bt.getOrElse("income", 0L) + bt.getOrElse("expense", 0L)) // incl. retained
+        -(bt.getOrElse("equity", 0L) + bt.getOrElse("income", 0L) + bt.getOrElse("expense", 0L))
       BalanceSheet(entity, assets, liabilities, equity, balances = assets == liabilities + equity)
     }).transact(xa)
 
-  /** F43 — income statement over a period. */
   def incomeStatement(
       xa: Transactor[IO],
       p: Principal,
@@ -202,22 +302,21 @@ object Wealth {
       from: LocalDate,
       to: LocalDate
   ): IO[Out[IncomeStatement]] =
-    principal(p)(WealthRepo.flowByType(p.userId, entity, from, to).map { ft =>
-      val income = -ft.getOrElse("income", 0L) // credit-normal
-      val expense = ft.getOrElse("expense", 0L) // debit-normal
+    principalRead(p)(WealthRepo.flowByType(p.userId, entity, from, to, p.tenantId).map { ft =>
+      val income = -ft.getOrElse("income", 0L)
+      val expense = ft.getOrElse("expense", 0L)
       IncomeStatement(entity, from, to, income, expense, income - expense)
     }).transact(xa)
 
-  /** F41 — consolidated net worth = GL asset balances + investments at market − liabilities. */
   def netWorth(xa: Transactor[IO], p: Principal, entity: Option[UUID]): IO[Out[NetWorth]] =
-    principal(p)(for {
-      bt <- WealthRepo.balanceByType(p.userId, entity)
-      invest <- InvestmentRepo.holdingsValue(p.userId, entity)
+    principalRead(p)(for {
+      bt <- WealthRepo.balanceByType(p.userId, entity, p.tenantId)
+      invest <- InvestmentRepo.holdingsValue(p.userId, entity, p.tenantId)
       cash = bt.getOrElse("asset", 0L)
       liabilities = -bt.getOrElse("liability", 0L)
       assets = cash + invest
       net = assets - liabilities
-      _ <- WealthRepo.saveSnapshot(p.userId, entity, assets, liabilities, net, "GBP")
+      _ <- WealthRepo.saveSnapshot(p.userId, entity, assets, liabilities, net, "GBP", p.tenantId)
     } yield NetWorth(entity, cash, invest, assets, liabilities, net)).transact(xa)
 
   private val err = statusCode.and(jsonBody[ApiError])

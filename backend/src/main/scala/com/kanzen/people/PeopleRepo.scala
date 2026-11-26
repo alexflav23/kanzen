@@ -1,5 +1,6 @@
 package com.kanzen.people
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -28,25 +29,24 @@ final case class Person(
     photoDocumentId: Option[UUID] = None
 )
 
-/** F02 v2 — a Staff member's record-level scope: the person row that *is* them (`personId`, the assignee id space) +
-  * their property. Tasks/Lists scope a Staff viewer to "assigned to me, or unassigned in my property".
-  */
+/** F02 v2 — a Staff member's record-level scope: the person row that *is* them (`personId`) + their property. */
 final case class AssigneeScope(personId: UUID, propertyId: Option[UUID])
 
-/** F10 — staff/HR records + permit-expiry surfacing. */
+/** F10 — staff/HR records + permit-expiry surfacing, strictly scoped to `tenantId`. */
 object PeopleRepo {
 
-  /** Resolve the signed-in user's own person row → their assignee-scope (none if they have no employment record). */
-  def assigneeScope(userId: UUID): ConnectionIO[Option[AssigneeScope]] =
+  def assigneeScope(userId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[AssigneeScope]] =
     sql"""select id, property_id from employment_records
-          where user_id = $userId and deleted_at is null order by created_at limit 1"""
+          where user_id = $userId and tenant_id = $tenantId and deleted_at is null order by created_at limit 1"""
       .query[AssigneeScope]
       .option
 
   private val cols =
     fr"""id, user_id, name, role, jurisdiction, property_id, permit_expiry, review_due,
          contract_type, start_date, end_date, work_permit_no, emergency_contacts, payroll_ref, notes,
-         coalesce(photo_document_id, (select u.photo_document_id from users u where u.id = employment_records.user_id))"""
+         coalesce(photo_document_id,
+                  (select u.photo_document_id from users u
+                   where u.id = employment_records.user_id and u.tenant_id = employment_records.tenant_id))"""
 
   def insert(
       ownerId: UUID,
@@ -68,8 +68,8 @@ object PeopleRepo {
       .query[Person]
       .to[List]
 
-  def listForUser(userId: UUID): ConnectionIO[List[Person]] =
-    (fr"select" ++ cols ++ fr"from employment_records where user_id = $userId and deleted_at is null")
+  def listForUser(userId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[Person]] =
+    (fr"select" ++ cols ++ fr"from employment_records where user_id = $userId and tenant_id = $tenantId and deleted_at is null")
       .query[Person]
       .to[List]
 
@@ -78,20 +78,19 @@ object PeopleRepo {
       .query[Person]
       .option
 
-  /** Records whose permit expires within the next `withinDays` days. */
   def expiringPermits(tenantId: UUID, withinDays: Int): ConnectionIO[List[Person]] =
     (fr"select" ++ cols ++ fr"""from employment_records
           where deleted_at is null and tenant_id = $tenantId and permit_expiry is not null
             and permit_expiry between current_date and current_date + make_interval(days => $withinDays)
           order by permit_expiry""").query[Person].to[List]
 
-  /** Update a person's profile photo document (and mirror onto their linked `users` row if any). */
   def setPhoto(id: UUID, tenantId: UUID, documentId: Option[UUID]): ConnectionIO[Int] =
     for {
       n <-
         sql"update employment_records set photo_document_id = $documentId where id = $id and tenant_id = $tenantId and deleted_at is null".update.run
       _ <-
         sql"""update users set photo_document_id = $documentId
-              where id in (select user_id from employment_records where id = $id and tenant_id = $tenantId and user_id is not null)""".update.run
+              where tenant_id = $tenantId
+                and id in (select user_id from employment_records where id = $id and tenant_id = $tenantId and user_id is not null)""".update.run
     } yield n
 }

@@ -2,7 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
-import com.kanzen.audit.AuditRepo
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Authz, Level}
 import com.kanzen.config.AppConfig
@@ -76,7 +76,7 @@ object SystemStatus {
 
   def getStatus(xa: Transactor[IO], cfg: Option[AppConfig], devEnabled: Boolean, p: Principal): IO[Out[StatusResp]] = {
     val tid = p.tenantId
-    val tx: ConnectionIO[Out[StatusResp]] = Authz.forUser(p.userId, p.role).flatMap { authz =>
+    val tx: ConnectionIO[Out[StatusResp]] = Authz.forUser(p.userId, p.role, tid).flatMap { authz =>
       if (!authz.can(Level.Admin, "*")) (Left(forbidden): Out[StatusResp]).pure[ConnectionIO]
       else
         for {
@@ -109,7 +109,7 @@ object SystemStatus {
           linkedIds <-
             sql"""select count(*) from login_identities li
                   join users u on u.id = li.user_id
-                  where u.tenant_id = $tid and u.deleted_at is null""".query[Long].unique
+                  where li.tenant_id = $tid and u.tenant_id = $tid and u.deleted_at is null""".query[Long].unique
           auditCount <- sql"select count(*) from audit_log_entries where tenant_id = $tid".query[Long].unique
           pgVer <- sql"select current_setting('server_version')".query[String].unique
           flywayVer <-
@@ -217,7 +217,7 @@ object SystemStatus {
 
   def getPreferences(xa: Transactor[IO], p: Principal): IO[Out[TenantPreferences]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap { authz =>
         if (!authz.can(Level.Read, "*")) (Left(forbidden): Out[TenantPreferences]).pure[ConnectionIO]
         else TenantPreferencesRepo.get(p.tenantId).map(Right(_): Out[TenantPreferences])
@@ -243,21 +243,25 @@ object SystemStatus {
         billReminderDays = req.billReminderDays,
         onepasswordVaults = cleanVaults
       )
-      val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-        if (!authz.can(Level.Admin, "*")) (Left(forbidden): Out[TenantPreferences]).pure[ConnectionIO]
+      val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
+        if (!authz.can(Level.Admin, "*"))
+          MutationBoundary.deny[ApiError, TenantPreferences](
+            p,
+            "tenant.preferences.update",
+            "tenant",
+            Some(p.tenantId),
+            next.asJson,
+            forbidden
+          )
         else
-          for {
-            saved <- TenantPreferencesRepo.upsert(p.tenantId, next, p.userId)
-            _ <- AuditRepo.write(
-              "user",
-              Some(p.userId),
-              "tenant.preferences.update",
-              Some("tenant"),
-              Some(p.tenantId),
-              saved.asJson,
-              Some(p.userId)
+          MutationBoundary
+            .auditedResult(p, "tenant.preferences.update", "tenant")(
+              TenantPreferencesRepo.upsert(p.tenantId, next, p.userId)
+            )(
+              targetIdOf = _ => Some(p.tenantId),
+              detailOf = saved => saved.asJson
             )
-          } yield Right(saved): Out[TenantPreferences]
+            .map(Right(_): Out[TenantPreferences])
       }
       tx.transact(xa)
     }

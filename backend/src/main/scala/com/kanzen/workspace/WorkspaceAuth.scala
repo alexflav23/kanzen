@@ -1,6 +1,7 @@
 package com.kanzen.workspace
 
 import cats.effect.IO
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -25,7 +26,6 @@ object WorkspaceRepo {
       .query[WorkspaceIntegration]
       .option
 
-  /** Upsert the integration reference for a tenant (idempotent on (tenant_id, domain)). */
   def connect(
       tenantId: UUID,
       domain: String,
@@ -44,33 +44,21 @@ object WorkspaceRepo {
             validation_error = null
           returning id""".query[UUID].unique
 
-  def setValidated(id: UUID): ConnectionIO[Int] =
-    sql"update workspace_integrations set validated_at = now(), validation_error = null where id = $id".update.run
+  def setValidated(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update workspace_integrations set validated_at = now(), validation_error = null where id = $id and tenant_id = $tenantId".update.run
 
-  def setValidationError(id: UUID, err: String): ConnectionIO[Int] =
-    sql"update workspace_integrations set validation_error = $err, validated_at = null where id = $id".update.run
+  def setValidationError(id: UUID, err: String, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Int] =
+    sql"update workspace_integrations set validation_error = $err, validated_at = null where id = $id and tenant_id = $tenantId".update.run
 }
 
 /** Raised when a producer asks for a token but the tenant has no connected Workspace. */
 final case class WorkspaceNotConnected(tenantId: UUID)
     extends RuntimeException(s"No Google Workspace connected for tenant $tenantId")
 
-/** F44 §3 — the auth substrate the four downstream integrations (GmailSender, GmailWatcher, CalendarSyncConsumer,
-  * DriveReader) all share: a short-lived, impersonated, scope-minimal access token for `userEmail` in the tenant's
-  * Workspace. The live impl signs a service-account JWT (sub = userEmail) and exchanges it at Google's token endpoint,
-  * caching per (tenant, user, scopes) until exp-60s. In the sandbox we have no service account, so
-  * [[StubWorkspaceAuth]] stands in: it enforces the *contract* (WorkspaceNotConnected when the tenant hasn't connected)
-  * so every producer is already wired correctly, and the operator's only remaining step is dropping in the real token
-  * exchange.
-  */
 trait WorkspaceAuth {
   def tokenFor(tenantId: UUID, userEmail: String, scopes: List[String]): IO[String]
 }
 
-/** Sandbox stand-in: honours the connected/not-connected contract; returns a clearly-marked stub token when connected.
-  * Swapped for the real RS256-JWT + Google token-exchange impl behind this same trait once the operator provisions the
-  * service account JSON (per `SETUP.md`).
-  */
 final class StubWorkspaceAuth(xa: doobie.util.transactor.Transactor[IO]) extends WorkspaceAuth {
   def tokenFor(tenantId: UUID, userEmail: String, scopes: List[String]): IO[String] =
     WorkspaceRepo.find(tenantId).transact(xa).flatMap {

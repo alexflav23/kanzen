@@ -1,5 +1,6 @@
 package com.kanzen.finance
 
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -47,28 +48,45 @@ object ReconciliationService {
 
 object ReconciliationRepo {
 
-  /** Match a bank transaction to a receipt; marks the transaction reconciled. */
-  def matchTxnToReceipt(txnId: UUID, receiptId: UUID, amountMinor: Long): ConnectionIO[UUID] =
+  /** Match a bank transaction to a receipt within `tenantId`; marks the transaction reconciled. */
+  def matchTxnToReceipt(
+      txnId: UUID,
+      receiptId: UUID,
+      amountMinor: Long,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[UUID] =
     for {
       m <-
         sql"""insert into reconciliation_matches (tenant_id, state)
-              values (coalesce((select tenant_id from bank_transactions where id = $txnId), '7e000000-0000-0000-0000-000000000001'::uuid), 'matched')
+              values ($tenantId, 'matched')
               returning id""".query[UUID].unique
       _ <-
-        sql"insert into match_members (match_id, member_type, member_id, amount_minor) values ($m, 'transaction', $txnId, $amountMinor)".update.run
+        sql"""insert into match_members (tenant_id, match_id, member_type, member_id, amount_minor)
+              values ($tenantId, $m, 'transaction', $txnId, $amountMinor)""".update.run
       _ <-
-        sql"insert into match_members (match_id, member_type, member_id, amount_minor) values ($m, 'receipt', $receiptId, $amountMinor)".update.run
-      _ <- sql"update bank_transactions set reconciliation_state = 'matched' where id = $txnId".update.run
+        sql"""insert into match_members (tenant_id, match_id, member_type, member_id, amount_minor)
+              values ($tenantId, $m, 'receipt', $receiptId, $amountMinor)""".update.run
+      _ <-
+        sql"update bank_transactions set reconciliation_state = 'matched' where id = $txnId and tenant_id = $tenantId".update.run
     } yield m
 
-  def members(matchId: UUID): ConnectionIO[List[(String, UUID)]] =
-    sql"select member_type, member_id from match_members where match_id = $matchId".query[(String, UUID)].to[List]
+  def members(matchId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[(String, UUID)]] =
+    sql"select member_type, member_id from match_members where match_id = $matchId and tenant_id = $tenantId"
+      .query[(String, UUID)]
+      .to[List]
 
-  /** Receipts not yet a member of any match — the candidate pool for auto-suggestions. */
-  def unmatchedReceipts: ConnectionIO[List[(UUID, Option[String], Option[Long], Option[String])]] =
+  /** Receipts in `tenantId` not yet a member of any match — the candidate pool for auto-suggestions. */
+  def unmatchedReceipts(tenantId: UUID): ConnectionIO[List[(UUID, Option[String], Option[Long], Option[String])]] =
     sql"""select r.id, r.merchant, r.total_minor, r.currency from receipts r
-          where not exists (select 1 from match_members m where m.member_type = 'receipt' and m.member_id = r.id)
+          where r.tenant_id = $tenantId
+            and not exists (
+              select 1 from match_members m
+              where m.tenant_id = $tenantId and m.member_type = 'receipt' and m.member_id = r.id
+            )
           order by r.created_at desc"""
       .query[(UUID, Option[String], Option[Long], Option[String])]
       .to[List]
+
+  def unmatchedReceipts: ConnectionIO[List[(UUID, Option[String], Option[Long], Option[String])]] =
+    unmatchedReceipts(Tenant.DefaultId)
 }

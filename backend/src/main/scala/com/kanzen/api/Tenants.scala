@@ -2,13 +2,17 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
-import com.kanzen.auth.Auth
+import com.kanzen.audit.{AuditRepo, MutationBoundary}
+import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.identity.UserRepo
 import com.kanzen.mail.{Mailer, VerifyToken}
 import com.kanzen.tenant.TenantRepo
+import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -17,12 +21,8 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F46 §3.1 — public tenant signup (the `account` step). Creates the tenant, its principal user (in the new tenant),
-  * records the principal on the tenant, and seeds the onboarding state machine at `verify_email`. The magic-link email
-  * (SES) is operator-gated; in the sandbox the principal signs in via the dev-token path.
-  *
-  * This is the door multi-tenancy opens through: every domain row the new principal creates is tenant-scoped (F45), so
-  * a fresh tenant starts as a clean, isolated household.
+/** F46 §3.1 — public tenant signup + email verification + onboarding state machine. Every state transition is
+  * transactionally audited inside the target tenant.
   */
 object Tenants {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -37,11 +37,12 @@ object Tenants {
       note: String
   )
 
-  // slug: 2–40 chars, lowercase alphanumerics + hyphens (it's a subdomain label).
   private val slugRe = "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])$".r
   private def bad(msg: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", msg))
   private val slugTaken: (StatusCode, ApiError) =
     (StatusCode.Conflict, ApiError(409, "slug_taken", "That workspace address is already taken."))
+  private val forbiddenSetup: (StatusCode, ApiError) =
+    (StatusCode.Forbidden, ApiError(403, "forbidden", "Only the principal can run setup."))
 
   def create(
       xa: Transactor[IO],
@@ -59,13 +60,24 @@ object Tenants {
       val tx = for {
         taken <- TenantRepo.slugTaken(slug)
         res <-
-          if (taken) (Left(slugTaken): Out[CreateTenantResp]).pure[doobie.ConnectionIO]
+          if (taken) (Left(slugTaken): Out[CreateTenantResp]).pure[ConnectionIO]
           else
             for {
               tid <- TenantRepo.create(slug, req.name.trim)
               user <- UserRepo.createInTenant(req.principal.name.trim, email, "principal", tid)
               _ <- TenantRepo.setPrincipal(tid, user.id)
               _ <- TenantRepo.initSetup(tid, "verify_email")
+              _ <- AuditRepo.write(
+                actorType = "user",
+                actorId = Some(user.id),
+                action = "tenant.create",
+                targetType = Some("tenant"),
+                targetId = Some(tid),
+                detail = Json.obj("slug" -> slug.asJson, "name" -> req.name.trim.asJson, "email" -> email.asJson),
+                ownerId = Some(user.id),
+                tenantId = tid,
+                realActorId = Some(user.id)
+              )
             } yield Right(
               CreateTenantResp(
                 tid,
@@ -76,8 +88,6 @@ object Tenants {
               )
             ): Out[CreateTenantResp]
       } yield res
-      // After the durable commit, send the verification magic-link through the Mailer seam (StubMailer records it in
-      // the sandbox; SesMailer delivers it once the operator verifies the SES domain).
       tx.transact(xa).flatMap {
         case Right(resp) =>
           IO.realTimeInstant.flatMap { now =>
@@ -97,23 +107,34 @@ object Tenants {
     }
   }
 
-  // F46 — consume a verification magic-link: the token IS the capability (no bearer), so this is public. Advances the
-  // tenant's `verify_email` step → `workspace`. A bad/expired/tampered token → 400 (the link is dead).
   final case class VerifyResp(verified: Boolean, nextStep: Option[String])
 
   def verify(xa: Transactor[IO], verifySecret: String, token: String): IO[Out[VerifyResp]] =
     IO.realTimeInstant.flatMap { now =>
       VerifyToken.parse(token, verifySecret, now.getEpochSecond) match {
         case None => IO.pure(Left(bad("this verification link is invalid or has expired")))
-        case Some((tid, _)) =>
-          (TenantRepo.advance(tid, "verify_email") *> TenantRepo.setupState(tid)).transact(xa).map {
+        case Some((tid, uid)) =>
+          (for {
+            _ <- TenantRepo.advance(tid, "verify_email")
+            st <- TenantRepo.setupState(tid)
+            _ <- AuditRepo.write(
+              actorType = "user",
+              actorId = Some(uid),
+              action = "tenant.verify_email",
+              targetType = Some("tenant"),
+              targetId = Some(tid),
+              detail = Json.obj("step" -> "verify_email".asJson),
+              ownerId = Some(uid),
+              tenantId = tid,
+              realActorId = Some(uid)
+            )
+          } yield st).transact(xa).map {
             case Some((step, _)) => Right(VerifyResp(verified = true, step))
             case None => Right(VerifyResp(verified = true, None))
           }
       }
     }
 
-  // F46 §4 — the onboarding state the Dashboard banner reads. `completed` true → no banner.
   final case class SetupState(currentStep: Option[String], completed: Boolean)
   final case class AdvanceReq(step: String)
 
@@ -150,7 +171,7 @@ object Tenants {
       .transact(xa)
       .map {
         case Some((step, completed)) => SetupState(step, completed)
-        case None => SetupState(None, completed = true) // no row (e.g. legacy) → treat as done, no banner
+        case None => SetupState(None, completed = true)
       }
 
   val advanceEndpoint: Endpoint[String, AdvanceReq, (StatusCode, ApiError), SetupState, Any] =
@@ -165,10 +186,51 @@ object Tenants {
   def advance(xa: Transactor[IO], tenantId: UUID, step: String): IO[Out[SetupState]] =
     if (!TenantRepo.stepOrder.contains(step)) IO.pure(Left(bad(s"unknown onboarding step '$step'")))
     else
-      (TenantRepo.advance(tenantId, step) *> TenantRepo.setupState(tenantId)).transact(xa).map {
+      (for {
+        _ <- TenantRepo.advance(tenantId, step)
+        st <- TenantRepo.setupState(tenantId)
+        _ <- AuditRepo.write(
+          actorType = "system",
+          actorId = None,
+          action = "tenant.setup.advance",
+          targetType = Some("tenant"),
+          targetId = Some(tenantId),
+          detail = Json.obj("step" -> step.asJson),
+          ownerId = None,
+          tenantId = tenantId
+        )
+      } yield st).transact(xa).map {
         case Some((s, c)) => Right(SetupState(s, c))
         case None => Right(SetupState(None, completed = true))
       }
+
+  def advance(xa: Transactor[IO], p: Principal, step: String): IO[Out[SetupState]] =
+    if (p.role != "principal")
+      MutationBoundary
+        .deny[ApiError, SetupState](
+          p,
+          "tenant.setup.advance",
+          "tenant",
+          Some(p.tenantId),
+          Json.obj("step" -> step.asJson),
+          forbiddenSetup
+        )
+        .transact(xa)
+    else if (!TenantRepo.stepOrder.contains(step)) IO.pure(Left(bad(s"unknown onboarding step '$step'")))
+    else
+      MutationBoundary
+        .audited(
+          p,
+          "tenant.setup.advance",
+          "tenant",
+          Some(p.tenantId),
+          Json.obj("step" -> step.asJson)
+        )(TenantRepo.advance(p.tenantId, step) *> TenantRepo.setupState(p.tenantId))
+        .transact(xa)
+        .map {
+          case Some((s, c)) => Right(SetupState(s, c))
+          case None => Right(SetupState(None, completed = true))
+        }
 
   def publicServerEndpoints(xa: Transactor[IO], mailer: Mailer, verifySecret: String): List[ServerEndpoint[Any, IO]] =
     List(
@@ -183,13 +245,7 @@ object Tenants {
         .serverLogic(p => (_: Unit) => setup(xa, p.tenantId).map(Right(_): Out[SetupState])),
       advanceEndpoint
         .serverSecurityLogic(a.securityLogic)
-        // only the tenant's principal drives the wizard (F46 §5)
-        .serverLogic(p =>
-          (r: AdvanceReq) =>
-            if (p.role != "principal")
-              IO.pure(Left((StatusCode.Forbidden, ApiError(403, "forbidden", "Only the principal can run setup."))))
-            else advance(xa, p.tenantId, r.step)
-        )
+        .serverLogic(p => (r: AdvanceReq) => advance(xa, p, r.step))
     )
 
   val endpoints: List[AnyEndpoint] = List(createEndpoint, verifyEndpoint, setupEndpoint, advanceEndpoint)

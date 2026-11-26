@@ -2,7 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
-import com.kanzen.audit.AuditRepo
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz, Level, PermissionRepo, RbacAdminRepo}
 import doobie.ConnectionIO
@@ -22,9 +22,8 @@ import java.util.UUID
 
 /** F02 v2 (S4) — the enterprise RBAC builder's management API: permission sets + grants, role composition (sets +
   * parent inheritance), nested teams (members / roles / property scopes), multi-role users, and an
-  * **effective-permissions preview** (runs the real `Authz.forUser` resolution). The RBAC admin surface stays gated on
-  * the **root `*`-admin grant** (same as `Roles`/`Impersonate`) so authorization can't be delegated or escalated
-  * through it; every write is audited.
+  * **effective-permissions preview** (runs the real `Authz.forUser` resolution). Gated on `*`-admin, strictly isolated
+  * per tenant (`p.tenantId`), with immutable system starter sets and centralized transactional audit logging.
   */
 object RbacAdmin {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -75,78 +74,103 @@ object RbacAdmin {
   private def notFound(m: String): (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", m))
   private def conflict(m: String): (StatusCode, ApiError) = (StatusCode.Conflict, ApiError(409, "conflict", m))
 
-  private def adminOnly[A](p: Principal)(body: => ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+  private def adminOnlyRead[A](p: Principal)(body: => ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(authz => if (authz.can(Level.Admin, "*")) body else (Left(forbidden): Out[A]).pure[ConnectionIO])
 
-  private def audit(p: Principal, action: String, target: String, detail: Json): ConnectionIO[Int] =
-    AuditRepo.write("user", Some(p.userId), action, Some(target), None, detail, Some(p.userId))
+  private def adminOnlyWrite[A](
+      p: Principal,
+      auditAction: String,
+      targetType: String,
+      targetId: Option[UUID] = None,
+      deniedDetail: Json = Json.obj()
+  )(body: => ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(authz =>
+        if (authz.can(Level.Admin, "*")) body
+        else MutationBoundary.deny(p, auditAction, targetType, targetId, deniedDetail, forbidden)
+      )
 
   // ── permission sets ──────────────────────────────────────────────────────────────────────────
   def listSets(xa: Transactor[IO], p: Principal): IO[Out[List[SetDto]]] =
-    adminOnly(p)(
-      RbacAdminRepo.listSets.map(rs =>
-        Right(rs.map(s => SetDto(s.id, s.name, s.description, s.isSystem, s.grantCount))): Out[List[SetDto]]
-      )
+    adminOnlyRead(p)(
+      RbacAdminRepo
+        .listSets(p.tenantId)
+        .map(rs => Right(rs.map(s => SetDto(s.id, s.name, s.description, s.isSystem, s.grantCount))): Out[List[SetDto]])
     ).transact(xa)
 
   def createSet(xa: Transactor[IO], p: Principal, req: SetReq): IO[Out[SetDto]] =
-    adminOnly(p) {
+    adminOnlyWrite(p, "rbac.set.create", "permission_set", deniedDetail = Json.obj("name" -> req.name.asJson)) {
       val name = req.name.trim
       if (name.isEmpty) (Left(badReq("name is required")): Out[SetDto]).pure[ConnectionIO]
       else
-        RbacAdminRepo.setNameTaken(name).flatMap {
+        RbacAdminRepo.setNameTaken(name, p.tenantId).flatMap {
           case true =>
             (Left(conflict("a permission set with that name already exists")): Out[SetDto]).pure[ConnectionIO]
           case false =>
-            RbacAdminRepo.createSet(name, req.description).flatMap { id =>
-              audit(p, "rbac.set.create", "permission_set", Json.obj("id" -> id.asJson, "name" -> name.asJson))
-                .as(Right(SetDto(id, name, req.description, isSystem = false, 0)): Out[SetDto])
-            }
+            MutationBoundary
+              .auditedResult(p, "rbac.set.create", "permission_set")(
+                RbacAdminRepo
+                  .createSet(name, req.description, p.tenantId)
+                  .map(id => SetDto(id, name, req.description, isSystem = false, 0))
+              )(
+                targetIdOf = s => Some(s.id),
+                detailOf = s => Json.obj("id" -> s.id.asJson, "name" -> s.name.asJson)
+              )
+              .map(Right(_): Out[SetDto])
         }
     }.transact(xa)
 
   def updateSet(xa: Transactor[IO], p: Principal, id: UUID, req: SetReq): IO[Out[Ok]] =
-    adminOnly(p) {
+    adminOnlyWrite(p, "rbac.set.update", "permission_set", Some(id), Json.obj("name" -> req.name.asJson)) {
       val name = req.name.trim
       if (name.isEmpty) (Left(badReq("name is required")): Out[Ok]).pure[ConnectionIO]
       else
-        RbacAdminRepo.setExists(id).flatMap {
-          case false => (Left(notFound("no such permission set")): Out[Ok]).pure[ConnectionIO]
-          case true =>
-            RbacAdminRepo.updateSet(id, name, req.description) *>
-              audit(p, "rbac.set.update", "permission_set", Json.obj("id" -> id.asJson, "name" -> name.asJson))
-                .as(Right(Ok(true)): Out[Ok])
+        RbacAdminRepo.isSystemSet(id, p.tenantId).flatMap {
+          case None => (Left(notFound("no such permission set")): Out[Ok]).pure[ConnectionIO]
+          case Some(true) => (Left(conflict("system permission sets can't be modified")): Out[Ok]).pure[ConnectionIO]
+          case Some(false) =>
+            MutationBoundary
+              .audited(
+                p,
+                "rbac.set.update",
+                "permission_set",
+                Some(id),
+                Json.obj("id" -> id.asJson, "name" -> name.asJson)
+              )(RbacAdminRepo.updateSet(id, name, req.description, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
         }
     }.transact(xa)
 
   def deleteSet(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.isSystemSet(id).flatMap {
+    adminOnlyWrite(p, "rbac.set.delete", "permission_set", Some(id)) {
+      RbacAdminRepo.isSystemSet(id, p.tenantId).flatMap {
         case None => (Left(notFound("no such permission set")): Out[Ok]).pure[ConnectionIO]
         case Some(true) => (Left(conflict("system permission sets can't be deleted")): Out[Ok]).pure[ConnectionIO]
         case Some(false) =>
-          RbacAdminRepo.softDeleteSet(id) *>
-            audit(p, "rbac.set.delete", "permission_set", Json.obj("id" -> id.asJson)).as(Right(Ok(true)): Out[Ok])
+          MutationBoundary
+            .audited(p, "rbac.set.delete", "permission_set", Some(id), Json.obj("id" -> id.asJson))(
+              RbacAdminRepo.softDeleteSet(id, p.tenantId).as(Ok(true))
+            )
+            .map(Right(_): Out[Ok])
       }
     }.transact(xa)
 
   def grants(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[List[GrantDto]]] =
-    adminOnly(p) {
-      RbacAdminRepo.setExists(id).flatMap {
+    adminOnlyRead(p) {
+      RbacAdminRepo.setExists(id, p.tenantId).flatMap {
         case false => (Left(notFound("no such permission set")): Out[List[GrantDto]]).pure[ConnectionIO]
         case true =>
           RbacAdminRepo
-            .grantsForSet(id)
+            .grantsForSet(id, p.tenantId)
             .map(gs =>
               Right(gs.map(g => GrantDto(g.resource, g.action, g.field, g.scope, g.effect))): Out[List[GrantDto]]
             )
       }
     }.transact(xa)
 
-  /** Validate a grant against the catalogue: resource must be `*` or a real resource; action `*` or a real verb on it.
-    */
   private def validGrant(resource: String, action: String): Option[String] =
     if (resource == "*") None
     else if (!Actions.resources.contains(resource)) Some(s"unknown resource: $resource")
@@ -156,7 +180,7 @@ object RbacAdmin {
     else None
 
   def upsertGrant(xa: Transactor[IO], p: Principal, id: UUID, g: GrantDto): IO[Out[GrantDto]] =
-    adminOnly(p) {
+    adminOnlyWrite(p, "rbac.grant.set", "permission_set", Some(id), Json.obj("grant" -> g.asJson)) {
       val v = validGrant(g.resource, g.action)
       if (!SCOPES(g.scope))
         (Left(badReq(s"scope must be one of ${SCOPES.mkString(", ")}")): Out[GrantDto]).pure[ConnectionIO]
@@ -164,12 +188,20 @@ object RbacAdmin {
         (Left(badReq(s"effect must be one of ${EFFECTS.mkString(", ")}")): Out[GrantDto]).pure[ConnectionIO]
       else if (v.isDefined) (Left(badReq(v.get)): Out[GrantDto]).pure[ConnectionIO]
       else
-        RbacAdminRepo.setExists(id).flatMap {
-          case false => (Left(notFound("no such permission set")): Out[GrantDto]).pure[ConnectionIO]
-          case true =>
-            RbacAdminRepo.upsertGrant(id, g.resource, g.action, g.field, g.scope, g.effect) *>
-              audit(p, "rbac.grant.set", "permission_set", Json.obj("setId" -> id.asJson, "grant" -> g.asJson))
-                .as(Right(g): Out[GrantDto])
+        RbacAdminRepo.isSystemSet(id, p.tenantId).flatMap {
+          case None => (Left(notFound("no such permission set")): Out[GrantDto]).pure[ConnectionIO]
+          case Some(true) =>
+            (Left(conflict("system permission sets can't be modified")): Out[GrantDto]).pure[ConnectionIO]
+          case Some(false) =>
+            MutationBoundary
+              .audited(
+                p,
+                "rbac.grant.set",
+                "permission_set",
+                Some(id),
+                Json.obj("setId" -> id.asJson, "grant" -> g.asJson)
+              )(RbacAdminRepo.upsertGrant(id, g.resource, g.action, g.field, g.scope, g.effect).as(g))
+              .map(Right(_): Out[GrantDto])
         }
     }.transact(xa)
 
@@ -181,52 +213,79 @@ object RbacAdmin {
       action: String,
       field: String
   ): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.deleteGrant(id, resource, action, field) *>
-        audit(
-          p,
-          "rbac.grant.delete",
-          "permission_set",
-          Json.obj("setId" -> id.asJson, "resource" -> resource.asJson, "action" -> action.asJson)
-        ).as(Right(Ok(true)): Out[Ok])
+    adminOnlyWrite(
+      p,
+      "rbac.grant.delete",
+      "permission_set",
+      Some(id),
+      Json.obj("resource" -> resource.asJson, "action" -> action.asJson)
+    ) {
+      RbacAdminRepo.isSystemSet(id, p.tenantId).flatMap {
+        case None => (Left(notFound("no such permission set")): Out[Ok]).pure[ConnectionIO]
+        case Some(true) => (Left(conflict("system permission sets can't be modified")): Out[Ok]).pure[ConnectionIO]
+        case Some(false) =>
+          MutationBoundary
+            .audited(
+              p,
+              "rbac.grant.delete",
+              "permission_set",
+              Some(id),
+              Json.obj("setId" -> id.asJson, "resource" -> resource.asJson, "action" -> action.asJson)
+            )(RbacAdminRepo.deleteGrant(id, resource, action, field).as(Ok(true)))
+            .map(Right(_): Out[Ok])
+      }
     }.transact(xa)
 
   // ── role composition ──────────────────────────────────────────────────────────────────────────
   def composition(xa: Transactor[IO], p: Principal, role: String): IO[Out[RoleCompositionDto]] =
-    adminOnly(p) {
-      PermissionRepo.roleExists(role).flatMap {
+    adminOnlyRead(p) {
+      PermissionRepo.roleExists(role, p.tenantId).flatMap {
         case false => (Left(notFound("no such role")): Out[RoleCompositionDto]).pure[ConnectionIO]
         case true =>
           for {
-            parent <- RbacAdminRepo.parentOf(role)
-            sets <- RbacAdminRepo.setsForRole(role)
+            parent <- RbacAdminRepo.parentOf(role, p.tenantId)
+            sets <- RbacAdminRepo.setsForRole(role, p.tenantId)
           } yield Right(RoleCompositionDto(role, parent, sets)): Out[RoleCompositionDto]
       }
     }.transact(xa)
 
   def setParent(xa: Transactor[IO], p: Principal, role: String, req: ParentReq): IO[Out[Ok]] =
-    adminOnly(p) {
-      PermissionRepo.roleExists(role).flatMap {
-        case false => (Left(notFound("no such role")): Out[Ok]).pure[ConnectionIO]
-        case true =>
+    adminOnlyWrite(
+      p,
+      "rbac.role.parent",
+      "role",
+      deniedDetail = Json.obj("role" -> role.asJson, "parent" -> req.parent.asJson)
+    ) {
+      PermissionRepo.isSystemRole(role, p.tenantId).flatMap {
+        case None => (Left(notFound("no such role")): Out[Ok]).pure[ConnectionIO]
+        case Some(true) => (Left(conflict("system roles can't be reparented")): Out[Ok]).pure[ConnectionIO]
+        case Some(false) =>
           req.parent match {
             case None =>
-              RbacAdminRepo.setParentRole(role, None) *>
-                audit(p, "rbac.role.parent", "role", Json.obj("role" -> role.asJson, "parent" -> Json.Null))
-                  .as(Right(Ok(true)): Out[Ok])
+              MutationBoundary
+                .audited(p, "rbac.role.parent", "role", None, Json.obj("role" -> role.asJson, "parent" -> Json.Null))(
+                  RbacAdminRepo.setParentRole(role, None, p.tenantId).as(Ok(true))
+                )
+                .map(Right(_): Out[Ok])
             case Some(par) if par == role =>
               (Left(badReq("a role can't be its own parent")): Out[Ok]).pure[ConnectionIO]
             case Some(par) =>
-              PermissionRepo.roleExists(par).flatMap {
+              PermissionRepo.roleExists(par, p.tenantId).flatMap {
                 case false => (Left(badReq(s"no such parent role: $par")): Out[Ok]).pure[ConnectionIO]
                 case true =>
-                  RbacAdminRepo.wouldCycle(role, par).flatMap {
+                  RbacAdminRepo.wouldCycle(role, par, p.tenantId).flatMap {
                     case true =>
                       (Left(conflict("that parent would create an inheritance cycle")): Out[Ok]).pure[ConnectionIO]
                     case false =>
-                      RbacAdminRepo.setParentRole(role, Some(par)) *>
-                        audit(p, "rbac.role.parent", "role", Json.obj("role" -> role.asJson, "parent" -> par.asJson))
-                          .as(Right(Ok(true)): Out[Ok])
+                      MutationBoundary
+                        .audited(
+                          p,
+                          "rbac.role.parent",
+                          "role",
+                          None,
+                          Json.obj("role" -> role.asJson, "parent" -> par.asJson)
+                        )(RbacAdminRepo.setParentRole(role, Some(par), p.tenantId).as(Ok(true)))
+                        .map(Right(_): Out[Ok])
                   }
               }
           }
@@ -234,47 +293,72 @@ object RbacAdmin {
     }.transact(xa)
 
   def attachSet(xa: Transactor[IO], p: Principal, role: String, req: AttachSetReq): IO[Out[Ok]] =
-    adminOnly(p) {
+    adminOnlyWrite(
+      p,
+      "rbac.role.attach_set",
+      "role",
+      deniedDetail = Json.obj("role" -> role.asJson, "setId" -> req.setId.asJson)
+    ) {
       for {
-        roleOk <- PermissionRepo.roleExists(role)
-        setOk <- RbacAdminRepo.setExists(req.setId)
+        roleOk <- PermissionRepo.roleExists(role, p.tenantId)
+        setOk <- RbacAdminRepo.setExists(req.setId, p.tenantId)
         res <-
           if (!roleOk) (Left(notFound("no such role")): Out[Ok]).pure[ConnectionIO]
-          else if (!setOk) (Left(badReq("no such permission set")): Out[Ok]).pure[ConnectionIO]
+          else if (!setOk) (Left(notFound("no such permission set")): Out[Ok]).pure[ConnectionIO]
           else
-            RbacAdminRepo.attachSet(role, req.setId) *>
-              audit(p, "rbac.role.attach_set", "role", Json.obj("role" -> role.asJson, "setId" -> req.setId.asJson))
-                .as(Right(Ok(true)): Out[Ok])
+            MutationBoundary
+              .audited(
+                p,
+                "rbac.role.attach_set",
+                "role",
+                Some(req.setId),
+                Json.obj("role" -> role.asJson, "setId" -> req.setId.asJson)
+              )(RbacAdminRepo.attachSet(role, req.setId, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
       } yield res
     }.transact(xa)
 
   def detachSet(xa: Transactor[IO], p: Principal, role: String, setId: UUID): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.detachSet(role, setId) *>
-        audit(p, "rbac.role.detach_set", "role", Json.obj("role" -> role.asJson, "setId" -> setId.asJson))
-          .as(Right(Ok(true)): Out[Ok])
+    adminOnlyWrite(
+      p,
+      "rbac.role.detach_set",
+      "role",
+      Some(setId),
+      Json.obj("role" -> role.asJson, "setId" -> setId.asJson)
+    ) {
+      MutationBoundary
+        .audited(
+          p,
+          "rbac.role.detach_set",
+          "role",
+          Some(setId),
+          Json.obj("role" -> role.asJson, "setId" -> setId.asJson)
+        )(RbacAdminRepo.detachSet(role, setId, p.tenantId).as(Ok(true)))
+        .map(Right(_): Out[Ok])
     }.transact(xa)
 
   // ── teams ─────────────────────────────────────────────────────────────────────────────────────
   def listTeams(xa: Transactor[IO], p: Principal): IO[Out[List[TeamDto]]] =
-    adminOnly(p)(
-      RbacAdminRepo.listTeams.map(ts =>
-        Right(ts.map(t => TeamDto(t.id, t.name, t.parentTeamId, t.description, t.memberCount, t.roleCount))): Out[
-          List[TeamDto]
-        ]
-      )
+    adminOnlyRead(p)(
+      RbacAdminRepo
+        .listTeams(p.tenantId)
+        .map(ts =>
+          Right(
+            ts.map(t => TeamDto(t.id, t.name, t.parentTeamId, t.description, t.memberCount, t.roleCount))
+          ): Out[List[TeamDto]]
+        )
     ).transact(xa)
 
   def teamDetail(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[TeamDetailDto]] =
-    adminOnly(p) {
-      RbacAdminRepo.teamExists(id).flatMap {
+    adminOnlyRead(p) {
+      RbacAdminRepo.teamExists(id, p.tenantId).flatMap {
         case false => (Left(notFound("no such team")): Out[TeamDetailDto]).pure[ConnectionIO]
         case true =>
           for {
-            t <- RbacAdminRepo.listTeams.map(_.find(_.id == id))
-            members <- RbacAdminRepo.teamMembers(id)
-            roles <- RbacAdminRepo.teamRoles(id)
-            scopes <- RbacAdminRepo.teamScopes(id)
+            t <- RbacAdminRepo.listTeams(p.tenantId).map(_.find(_.id == id))
+            members <- RbacAdminRepo.teamMembers(id, p.tenantId)
+            roles <- RbacAdminRepo.teamRoles(id, p.tenantId)
+            scopes <- RbacAdminRepo.teamScopes(id, p.tenantId)
           } yield t match {
             case None => Left(notFound("no such team"))
             case Some(row) =>
@@ -284,167 +368,286 @@ object RbacAdmin {
     }.transact(xa)
 
   def createTeam(xa: Transactor[IO], p: Principal, req: TeamReq): IO[Out[TeamDto]] =
-    adminOnly(p) {
+    adminOnlyWrite(p, "rbac.team.create", "team", deniedDetail = Json.obj("name" -> req.name.asJson)) {
       val name = req.name.trim
       if (name.isEmpty) (Left(badReq("name is required")): Out[TeamDto]).pure[ConnectionIO]
       else
-        req.parentTeamId.fold(true.pure[ConnectionIO])(RbacAdminRepo.teamExists).flatMap { parentOk =>
-          if (!parentOk) (Left(badReq("no such parent team")): Out[TeamDto]).pure[ConnectionIO]
-          else
-            RbacAdminRepo.createTeam(name, req.parentTeamId, req.description).flatMap { id =>
-              audit(p, "rbac.team.create", "team", Json.obj("id" -> id.asJson, "name" -> name.asJson))
-                .as(Right(TeamDto(id, name, req.parentTeamId, req.description, 0, 0)): Out[TeamDto])
-            }
-        }
+        req.parentTeamId
+          .fold(true.pure[ConnectionIO])(pid => RbacAdminRepo.teamExists(pid, p.tenantId))
+          .flatMap { parentOk =>
+            if (!parentOk) (Left(notFound("no such parent team")): Out[TeamDto]).pure[ConnectionIO]
+            else
+              MutationBoundary
+                .auditedResult(p, "rbac.team.create", "team")(
+                  RbacAdminRepo
+                    .createTeam(name, req.parentTeamId, req.description, p.tenantId)
+                    .map(id => TeamDto(id, name, req.parentTeamId, req.description, 0, 0))
+                )(
+                  targetIdOf = t => Some(t.id),
+                  detailOf = t => Json.obj("id" -> t.id.asJson, "name" -> t.name.asJson)
+                )
+                .map(Right(_): Out[TeamDto])
+          }
     }.transact(xa)
 
   def updateTeam(xa: Transactor[IO], p: Principal, id: UUID, req: TeamReq): IO[Out[Ok]] =
-    adminOnly(p) {
+    adminOnlyWrite(p, "rbac.team.update", "team", Some(id), Json.obj("name" -> req.name.asJson)) {
       val name = req.name.trim
       if (name.isEmpty) (Left(badReq("name is required")): Out[Ok]).pure[ConnectionIO]
       else
-        RbacAdminRepo.teamExists(id).flatMap {
+        RbacAdminRepo.teamExists(id, p.tenantId).flatMap {
           case false => (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
           case true =>
-            val cycle = req.parentTeamId match {
-              case Some(par) if par == id => true.pure[ConnectionIO]
-              case Some(par) => RbacAdminRepo.teamWouldCycle(id, par)
-              case None => false.pure[ConnectionIO]
-            }
-            cycle.flatMap {
-              case true => (Left(conflict("that parent would create a team cycle")): Out[Ok]).pure[ConnectionIO]
-              case false =>
-                RbacAdminRepo.updateTeam(id, name, req.parentTeamId, req.description) *>
-                  audit(p, "rbac.team.update", "team", Json.obj("id" -> id.asJson, "name" -> name.asJson))
-                    .as(Right(Ok(true)): Out[Ok])
-            }
+            req.parentTeamId
+              .fold(true.pure[ConnectionIO])(par => RbacAdminRepo.teamExists(par, p.tenantId))
+              .flatMap {
+                case false => (Left(notFound("no such parent team")): Out[Ok]).pure[ConnectionIO]
+                case true =>
+                  val cycle = req.parentTeamId match {
+                    case Some(par) if par == id => true.pure[ConnectionIO]
+                    case Some(par) => RbacAdminRepo.teamWouldCycle(id, par, p.tenantId)
+                    case None => false.pure[ConnectionIO]
+                  }
+                  cycle.flatMap {
+                    case true => (Left(conflict("that parent would create a team cycle")): Out[Ok]).pure[ConnectionIO]
+                    case false =>
+                      MutationBoundary
+                        .audited(
+                          p,
+                          "rbac.team.update",
+                          "team",
+                          Some(id),
+                          Json.obj("id" -> id.asJson, "name" -> name.asJson)
+                        )(
+                          RbacAdminRepo.updateTeam(id, name, req.parentTeamId, req.description, p.tenantId).as(Ok(true))
+                        )
+                        .map(Right(_): Out[Ok])
+                  }
+              }
         }
     }.transact(xa)
 
   def deleteTeam(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.teamExists(id).flatMap {
+    adminOnlyWrite(p, "rbac.team.delete", "team", Some(id)) {
+      RbacAdminRepo.teamExists(id, p.tenantId).flatMap {
         case false => (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
         case true =>
-          RbacAdminRepo.softDeleteTeam(id) *>
-            audit(p, "rbac.team.delete", "team", Json.obj("id" -> id.asJson)).as(Right(Ok(true)): Out[Ok])
+          MutationBoundary
+            .audited(p, "rbac.team.delete", "team", Some(id), Json.obj("id" -> id.asJson))(
+              RbacAdminRepo.softDeleteTeam(id, p.tenantId).as(Ok(true))
+            )
+            .map(Right(_): Out[Ok])
       }
     }.transact(xa)
 
   def addMember(xa: Transactor[IO], p: Principal, id: UUID, req: MemberReq): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.teamExists(id).flatMap {
-        case false => (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
-        case true =>
-          RbacAdminRepo.addMember(id, req.userId) *>
-            audit(p, "rbac.team.add_member", "team", Json.obj("teamId" -> id.asJson, "userId" -> req.userId.asJson))
-              .as(Right(Ok(true)): Out[Ok])
-      }
+    adminOnlyWrite(
+      p,
+      "rbac.team.add_member",
+      "team",
+      Some(id),
+      Json.obj("userId" -> req.userId.asJson)
+    ) {
+      for {
+        teamOk <- RbacAdminRepo.teamExists(id, p.tenantId)
+        otherTenantUser <- RbacAdminRepo.userBelongsToOtherTenant(req.userId, p.tenantId)
+        res <-
+          if (!teamOk) (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
+          else if (otherTenantUser) (Left(notFound("no such user")): Out[Ok]).pure[ConnectionIO]
+          else
+            MutationBoundary
+              .audited(
+                p,
+                "rbac.team.add_member",
+                "team",
+                Some(id),
+                Json.obj("teamId" -> id.asJson, "userId" -> req.userId.asJson)
+              )(RbacAdminRepo.addMember(id, req.userId, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
+      } yield res
     }.transact(xa)
 
   def removeMember(xa: Transactor[IO], p: Principal, id: UUID, userId: UUID): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.removeMember(id, userId) *>
-        audit(p, "rbac.team.remove_member", "team", Json.obj("teamId" -> id.asJson, "userId" -> userId.asJson))
-          .as(Right(Ok(true)): Out[Ok])
+    adminOnlyWrite(
+      p,
+      "rbac.team.remove_member",
+      "team",
+      Some(id),
+      Json.obj("userId" -> userId.asJson)
+    ) {
+      RbacAdminRepo.teamExists(id, p.tenantId).flatMap {
+        case false => (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
+        case true =>
+          MutationBoundary
+            .audited(
+              p,
+              "rbac.team.remove_member",
+              "team",
+              Some(id),
+              Json.obj("teamId" -> id.asJson, "userId" -> userId.asJson)
+            )(RbacAdminRepo.removeMember(id, userId, p.tenantId).as(Ok(true)))
+            .map(Right(_): Out[Ok])
+      }
     }.transact(xa)
 
   def addTeamRole(xa: Transactor[IO], p: Principal, id: UUID, req: RoleNameReq): IO[Out[Ok]] =
-    adminOnly(p) {
+    adminOnlyWrite(p, "rbac.team.add_role", "team", Some(id), Json.obj("role" -> req.role.asJson)) {
       for {
-        teamOk <- RbacAdminRepo.teamExists(id)
-        roleOk <- PermissionRepo.roleExists(req.role)
+        teamOk <- RbacAdminRepo.teamExists(id, p.tenantId)
+        roleOk <- PermissionRepo.roleExists(req.role, p.tenantId)
         res <-
           if (!teamOk) (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
-          else if (!roleOk) (Left(badReq("no such role")): Out[Ok]).pure[ConnectionIO]
+          else if (!roleOk) (Left(notFound("no such role")): Out[Ok]).pure[ConnectionIO]
           else
-            RbacAdminRepo.addTeamRole(id, req.role) *>
-              audit(p, "rbac.team.add_role", "team", Json.obj("teamId" -> id.asJson, "role" -> req.role.asJson))
-                .as(Right(Ok(true)): Out[Ok])
+            MutationBoundary
+              .audited(
+                p,
+                "rbac.team.add_role",
+                "team",
+                Some(id),
+                Json.obj("teamId" -> id.asJson, "role" -> req.role.asJson)
+              )(RbacAdminRepo.addTeamRole(id, req.role, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
       } yield res
     }.transact(xa)
 
   def removeTeamRole(xa: Transactor[IO], p: Principal, id: UUID, role: String): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.removeTeamRole(id, role) *>
-        audit(p, "rbac.team.remove_role", "team", Json.obj("teamId" -> id.asJson, "role" -> role.asJson))
-          .as(Right(Ok(true)): Out[Ok])
+    adminOnlyWrite(p, "rbac.team.remove_role", "team", Some(id), Json.obj("role" -> role.asJson)) {
+      RbacAdminRepo.teamExists(id, p.tenantId).flatMap {
+        case false => (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
+        case true =>
+          MutationBoundary
+            .audited(
+              p,
+              "rbac.team.remove_role",
+              "team",
+              Some(id),
+              Json.obj("teamId" -> id.asJson, "role" -> role.asJson)
+            )(RbacAdminRepo.removeTeamRole(id, role, p.tenantId).as(Ok(true)))
+            .map(Right(_): Out[Ok])
+      }
     }.transact(xa)
 
   def addTeamScope(xa: Transactor[IO], p: Principal, id: UUID, req: ScopeReq): IO[Out[Ok]] =
-    adminOnly(p) {
+    adminOnlyWrite(
+      p,
+      "rbac.team.add_scope",
+      "team",
+      Some(id),
+      Json.obj("propertyId" -> req.propertyId.asJson)
+    ) {
       for {
-        teamOk <- RbacAdminRepo.teamExists(id)
-        propOk <- sql"select exists(select 1 from properties where id = ${req.propertyId})".query[Boolean].unique
+        teamOk <- RbacAdminRepo.teamExists(id, p.tenantId)
+        propOk <-
+          sql"select exists(select 1 from properties where id = ${req.propertyId} and tenant_id = ${p.tenantId} and deleted_at is null)"
+            .query[Boolean]
+            .unique
         res <-
           if (!teamOk) (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
-          else if (!propOk) (Left(badReq("no such property")): Out[Ok]).pure[ConnectionIO]
+          else if (!propOk) (Left(notFound("no such property")): Out[Ok]).pure[ConnectionIO]
           else
-            RbacAdminRepo.addTeamScope(id, req.propertyId) *>
-              audit(
+            MutationBoundary
+              .audited(
                 p,
                 "rbac.team.add_scope",
                 "team",
+                Some(id),
                 Json.obj("teamId" -> id.asJson, "propertyId" -> req.propertyId.asJson)
-              )
-                .as(Right(Ok(true)): Out[Ok])
+              )(RbacAdminRepo.addTeamScope(id, req.propertyId, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
       } yield res
     }.transact(xa)
 
   def removeTeamScope(xa: Transactor[IO], p: Principal, id: UUID, propertyId: UUID): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.removeTeamScope(id, propertyId) *>
-        audit(p, "rbac.team.remove_scope", "team", Json.obj("teamId" -> id.asJson, "propertyId" -> propertyId.asJson))
-          .as(Right(Ok(true)): Out[Ok])
+    adminOnlyWrite(p, "rbac.team.remove_scope", "team", Some(id), Json.obj("propertyId" -> propertyId.asJson)) {
+      RbacAdminRepo.teamExists(id, p.tenantId).flatMap {
+        case false => (Left(notFound("no such team")): Out[Ok]).pure[ConnectionIO]
+        case true =>
+          MutationBoundary
+            .audited(
+              p,
+              "rbac.team.remove_scope",
+              "team",
+              Some(id),
+              Json.obj("teamId" -> id.asJson, "propertyId" -> propertyId.asJson)
+            )(RbacAdminRepo.removeTeamScope(id, propertyId, p.tenantId).as(Ok(true)))
+            .map(Right(_): Out[Ok])
+      }
     }.transact(xa)
 
   // ── multi-role users ──────────────────────────────────────────────────────────────────────────
   final case class UserDto(id: UUID, displayName: String, email: String, role: String)
 
   def listUsers(xa: Transactor[IO], p: Principal): IO[Out[List[UserDto]]] =
-    adminOnly(p)(
+    adminOnlyRead(p)(
       RbacAdminRepo
         .listUsers(p.tenantId)
         .map(us => Right(us.map(u => UserDto(u.id, u.displayName, u.email, u.role))): Out[List[UserDto]])
     ).transact(xa)
 
   def userRoles(xa: Transactor[IO], p: Principal, userId: UUID): IO[Out[List[String]]] =
-    adminOnly(p)(RbacAdminRepo.rolesForUser(userId).map(rs => Right(rs): Out[List[String]])).transact(xa)
-
-  def addUserRole(xa: Transactor[IO], p: Principal, userId: UUID, req: RoleNameReq): IO[Out[Ok]] =
-    adminOnly(p) {
-      PermissionRepo.roleExists(req.role).flatMap {
-        case false => (Left(badReq("no such role")): Out[Ok]).pure[ConnectionIO]
-        case true =>
-          RbacAdminRepo.addUserRole(userId, req.role) *>
-            audit(p, "rbac.user.add_role", "user", Json.obj("userId" -> userId.asJson, "role" -> req.role.asJson))
-              .as(Right(Ok(true)): Out[Ok])
+    adminOnlyRead(p) {
+      RbacAdminRepo.userBelongsToOtherTenant(userId, p.tenantId).flatMap {
+        case true => (Left(notFound("no such user")): Out[List[String]]).pure[ConnectionIO]
+        case false => RbacAdminRepo.rolesForUser(userId, p.tenantId).map(rs => Right(rs): Out[List[String]])
       }
     }.transact(xa)
 
+  def addUserRole(xa: Transactor[IO], p: Principal, userId: UUID, req: RoleNameReq): IO[Out[Ok]] =
+    adminOnlyWrite(p, "rbac.user.add_role", "user", Some(userId), Json.obj("role" -> req.role.asJson)) {
+      for {
+        otherTenantUser <- RbacAdminRepo.userBelongsToOtherTenant(userId, p.tenantId)
+        roleOk <- PermissionRepo.roleExists(req.role, p.tenantId)
+        res <-
+          if (otherTenantUser) (Left(notFound("no such user")): Out[Ok]).pure[ConnectionIO]
+          else if (!roleOk) (Left(badReq("no such role")): Out[Ok]).pure[ConnectionIO]
+          else
+            MutationBoundary
+              .audited(
+                p,
+                "rbac.user.add_role",
+                "user",
+                Some(userId),
+                Json.obj("userId" -> userId.asJson, "role" -> req.role.asJson)
+              )(RbacAdminRepo.addUserRole(userId, req.role, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
+      } yield res
+    }.transact(xa)
+
   def removeUserRole(xa: Transactor[IO], p: Principal, userId: UUID, role: String): IO[Out[Ok]] =
-    adminOnly(p) {
-      RbacAdminRepo.removeUserRole(userId, role) *>
-        audit(p, "rbac.user.remove_role", "user", Json.obj("userId" -> userId.asJson, "role" -> role.asJson))
-          .as(Right(Ok(true)): Out[Ok])
+    adminOnlyWrite(p, "rbac.user.remove_role", "user", Some(userId), Json.obj("role" -> role.asJson)) {
+      RbacAdminRepo.userBelongsToOtherTenant(userId, p.tenantId).flatMap {
+        case true => (Left(notFound("no such user")): Out[Ok]).pure[ConnectionIO]
+        case false =>
+          MutationBoundary
+            .audited(
+              p,
+              "rbac.user.remove_role",
+              "user",
+              Some(userId),
+              Json.obj("userId" -> userId.asJson, "role" -> role.asJson)
+            )(RbacAdminRepo.removeUserRole(userId, role, p.tenantId).as(Ok(true)))
+            .map(Right(_): Out[Ok])
+      }
     }.transact(xa)
 
   // ── effective-permissions preview ──────────────────────────────────────────────────────────────
-  /** Runs the *real* `Authz.forUser` resolution for a user and reports the catalogue actions they can perform (with the
-    * narrowest scope), plus their effective role set — the builder's "what can this user actually do?".
-    */
   def effective(xa: Transactor[IO], p: Principal, userId: UUID): IO[Out[EffectiveDto]] =
-    adminOnly(p) {
-      for {
-        primary <- RbacAdminRepo.primaryRoleOf(userId, p.tenantId)
-        prim = primary.getOrElse("")
-        authz <- Authz.forUser(userId, prim)
-        roles <- PermissionRepo.effectiveRoleNames(userId, prim)
-      } yield {
-        val allowed = Actions.all.filter(authz.can).map { a =>
-          EffActionDto(a.key, a.resource, a.verb, authz.scopeFor(a).name, a.sensitive)
-        }
-        Right(EffectiveDto(userId, primary, roles.filter(_.nonEmpty).sorted, allowed)): Out[EffectiveDto]
+    adminOnlyRead(p) {
+      RbacAdminRepo.userBelongsToOtherTenant(userId, p.tenantId).flatMap {
+        case true => (Left(notFound("no such user")): Out[EffectiveDto]).pure[ConnectionIO]
+        case false =>
+          for {
+            primary <- RbacAdminRepo.primaryRoleOf(userId, p.tenantId)
+            prim = primary.getOrElse("")
+            authz <- Authz.forUser(userId, prim, p.tenantId)
+            roles <- PermissionRepo.effectiveRoleNames(userId, prim, p.tenantId)
+          } yield {
+            val allowed = Actions.all.filter(authz.can).map { a =>
+              EffActionDto(a.key, a.resource, a.verb, authz.scopeFor(a).name, a.sensitive)
+            }
+            Right(EffectiveDto(userId, primary, roles.filter(_.nonEmpty).sorted, allowed)): Out[EffectiveDto]
+          }
       }
     }.transact(xa)
 

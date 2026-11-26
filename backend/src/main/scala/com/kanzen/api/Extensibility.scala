@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
 import com.kanzen.ext.{CustomFieldDef, CustomFieldRepo, Tag, TagRepo, Taxonomy, TaxonomyRepo}
@@ -10,6 +11,7 @@ import doobie.implicits._
 import doobie.util.transactor.Transactor
 import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -70,81 +72,272 @@ object Extensibility {
 
   private def gate[A](p: Principal, action: Action)(q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
-      .forUser(p.userId, p.role)
+      .forUser(p.userId, p.role, p.tenantId)
       .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
+
+  private def gateWrite[A](
+      p: Principal,
+      action: Action,
+      auditAction: String,
+      targetType: String,
+      targetId: Option[UUID] = None,
+      deniedDetail: Json = Json.obj()
+  )(q: ConnectionIO[Out[A]]): ConnectionIO[Out[A]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap(a =>
+        if (a.can(action)) q
+        else MutationBoundary.deny(p, auditAction, targetType, targetId, deniedDetail, forbidden)
+      )
 
   // ---- tags -------------------------------------------------------------------------------
   def tags(xa: Transactor[IO], p: Principal): IO[Out[List[TagView]]] =
-    gate(p, Actions.byKey("tag:view"))(TagRepo.list.map(_.map(tv))).transact(xa)
+    gate(p, Actions.byKey("tag:view"))(TagRepo.list(p.tenantId).map(_.map(tv))).transact(xa)
+
   def createTag(xa: Transactor[IO], p: Principal, r: CreateTagReq): IO[Out[TagView]] =
     if (r.name.trim.isEmpty) IO.pure(Left(badReq("name required")))
     else
-      gate(p, Actions.byKey("tag:create"))(TagRepo.createTag(r.name, None).map(id => TagView(id, r.name))).transact(xa)
+      gateWrite(
+        p,
+        Actions.byKey("tag:create"),
+        "tag.create",
+        "tag",
+        deniedDetail = Json.obj("name" -> r.name.asJson)
+      )(
+        MutationBoundary
+          .auditedResult(p, "tag.create", "tag")(
+            TagRepo.createTag(r.name, None, p.tenantId).map(id => TagView(id, r.name))
+          )(
+            targetIdOf = v => Some(v.id),
+            detailOf = v => Json.obj("name" -> v.name.asJson)
+          )
+          .map(Right(_): Out[TagView])
+      ).transact(xa)
+
   def tagEntity(xa: Transactor[IO], p: Principal, r: TagLinkReq): IO[Out[Ok]] =
     if (!ENTITIES.contains(r.entityType)) IO.pure(Left(badReq(s"entityType must be one of ${ENTITIES.mkString(", ")}")))
     else
-      gate(p, Actions.byKey("tag:edit"))(TagRepo.tagEntity(r.tagId, r.entityType, r.entityId).as(Ok(true))).transact(xa)
+      gateWrite(
+        p,
+        Actions.byKey("tag:edit"),
+        "tag.link",
+        "tag",
+        Some(r.tagId),
+        Json.obj("entityType" -> r.entityType.asJson, "entityId" -> r.entityId.asJson)
+      )(
+        TagRepo.exists(r.tagId, p.tenantId).flatMap {
+          case false => (Left(notFound): Out[Ok]).pure[ConnectionIO]
+          case true =>
+            MutationBoundary
+              .audited(
+                p,
+                "tag.link",
+                "tag",
+                Some(r.tagId),
+                Json.obj("entityType" -> r.entityType.asJson, "entityId" -> r.entityId.asJson)
+              )(TagRepo.tagEntity(r.tagId, r.entityType, r.entityId, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
+        }
+      ).transact(xa)
+
   def entitiesWithTag(xa: Transactor[IO], p: Principal, tagId: UUID): IO[Out[List[TaggedEntity]]] =
-    gate(p, Actions.byKey("tag:view"))(TagRepo.entitiesWithTag(tagId).map(_.map { case (t, i) => TaggedEntity(t, i) }))
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(Actions.byKey("tag:view"))) (Left(forbidden): Out[List[TaggedEntity]]).pure[ConnectionIO]
+        else
+          TagRepo.exists(tagId, p.tenantId).flatMap {
+            case false => (Left(notFound): Out[List[TaggedEntity]]).pure[ConnectionIO]
+            case true =>
+              TagRepo
+                .entitiesWithTag(tagId, p.tenantId)
+                .map(es => Right(es.map { case (t, i) => TaggedEntity(t, i) }): Out[List[TaggedEntity]])
+          }
+      }
       .transact(xa)
 
   /** The tags on a given entity (asset/property/…) — for chip display + removal. */
   def tagsForEntity(xa: Transactor[IO], p: Principal, entityType: String, entityId: UUID): IO[Out[List[TagView]]] =
     if (!ENTITIES.contains(entityType)) IO.pure(Left(badReq(s"entityType must be one of ${ENTITIES.mkString(", ")}")))
-    else gate(p, Actions.byKey("tag:view"))(TagRepo.tagsForEntity(entityType, entityId).map(_.map(tv))).transact(xa)
+    else
+      gate(p, Actions.byKey("tag:view"))(TagRepo.tagsForEntity(entityType, entityId, p.tenantId).map(_.map(tv)))
+        .transact(xa)
+
   def untagEntity(xa: Transactor[IO], p: Principal, tagId: UUID, entityType: String, entityId: UUID): IO[Out[Ok]] =
     if (!ENTITIES.contains(entityType)) IO.pure(Left(badReq(s"entityType must be one of ${ENTITIES.mkString(", ")}")))
-    else gate(p, Actions.byKey("tag:edit"))(TagRepo.untagEntity(tagId, entityType, entityId).as(Ok(true))).transact(xa)
+    else
+      gateWrite(
+        p,
+        Actions.byKey("tag:edit"),
+        "tag.unlink",
+        "tag",
+        Some(tagId),
+        Json.obj("entityType" -> entityType.asJson, "entityId" -> entityId.asJson)
+      )(
+        TagRepo.exists(tagId, p.tenantId).flatMap {
+          case false => (Left(notFound): Out[Ok]).pure[ConnectionIO]
+          case true =>
+            MutationBoundary
+              .audited(
+                p,
+                "tag.unlink",
+                "tag",
+                Some(tagId),
+                Json.obj("entityType" -> entityType.asJson, "entityId" -> entityId.asJson)
+              )(TagRepo.untagEntity(tagId, entityType, entityId, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
+        }
+      ).transact(xa)
 
   // ---- taxonomies -------------------------------------------------------------------------
   def taxonomies(xa: Transactor[IO], p: Principal): IO[Out[List[TaxonomyView]]] =
-    gate(p, Actions.byKey("taxonomy:view"))(TaxonomyRepo.list.map(_.map(xv))).transact(xa)
+    gate(p, Actions.byKey("taxonomy:view"))(TaxonomyRepo.list(p.tenantId).map(_.map(xv))).transact(xa)
+
   def createTaxonomy(xa: Transactor[IO], p: Principal, r: CreateTaxonomyReq): IO[Out[TaxonomyView]] =
     if (r.name.trim.isEmpty) IO.pure(Left(badReq("name required")))
     else
-      gate(p, Actions.byKey("taxonomy:create"))(
-        TaxonomyRepo.create(r.name, r.appliesTo).map(id => TaxonomyView(id, r.name, r.appliesTo, isSystem = false))
+      gateWrite(
+        p,
+        Actions.byKey("taxonomy:create"),
+        "taxonomy.create",
+        "taxonomy",
+        deniedDetail = Json.obj("name" -> r.name.asJson, "appliesTo" -> r.appliesTo.asJson)
+      )(
+        MutationBoundary
+          .auditedResult(p, "taxonomy.create", "taxonomy")(
+            TaxonomyRepo
+              .create(r.name, r.appliesTo, p.tenantId)
+              .map(id => TaxonomyView(id, r.name, r.appliesTo, isSystem = false))
+          )(
+            targetIdOf = v => Some(v.id),
+            detailOf = v => Json.obj("name" -> v.name.asJson, "appliesTo" -> v.appliesTo.asJson)
+          )
+          .map(Right(_): Out[TaxonomyView])
       ).transact(xa)
+
   def nodes(xa: Transactor[IO], p: Principal, taxonomyId: UUID): IO[Out[List[NodeView]]] =
-    gate(p, Actions.byKey("taxonomy:view"))(
-      TaxonomyRepo.nodes(taxonomyId).map(_.map { case (id, par, n) => NodeView(id, par, n) })
-    ).transact(xa)
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { a =>
+        if (!a.can(Actions.byKey("taxonomy:view"))) (Left(forbidden): Out[List[NodeView]]).pure[ConnectionIO]
+        else
+          TaxonomyRepo.exists(taxonomyId, p.tenantId).flatMap {
+            case false => (Left(notFound): Out[List[NodeView]]).pure[ConnectionIO]
+            case true =>
+              TaxonomyRepo
+                .nodes(taxonomyId, p.tenantId)
+                .map(ns => Right(ns.map { case (id, par, n) => NodeView(id, par, n) }): Out[List[NodeView]])
+          }
+      }
+      .transact(xa)
+
   def addNode(xa: Transactor[IO], p: Principal, taxonomyId: UUID, r: NodeReq): IO[Out[NodeView]] = {
     val tx = for {
-      a <- Authz.forUser(p.userId, p.role)
-      exists <- TaxonomyRepo.exists(taxonomyId)
+      a <- Authz.forUser(p.userId, p.role, p.tenantId)
+      exists <- TaxonomyRepo.exists(taxonomyId, p.tenantId)
+      parentOk <- r.parentId.fold(true.pure[ConnectionIO])(pid => TaxonomyRepo.nodeExists(pid, p.tenantId))
       res <-
-        if (!a.can(Actions.byKey("taxonomy:create"))) (Left(forbidden): Out[NodeView]).pure[ConnectionIO]
-        else if (!exists) (Left(notFound): Out[NodeView]).pure[ConnectionIO]
+        if (!a.can(Actions.byKey("taxonomy:create")))
+          MutationBoundary.deny[ApiError, NodeView](
+            p,
+            "taxonomy.add_node",
+            "taxonomy",
+            Some(taxonomyId),
+            Json.obj("name" -> r.name.asJson),
+            forbidden
+          )
+        else if (!exists || !parentOk) (Left(notFound): Out[NodeView]).pure[ConnectionIO]
         else
-          TaxonomyRepo
-            .addNode(taxonomyId, r.parentId, r.name)
-            .map(id => Right(NodeView(id, r.parentId, r.name)): Out[NodeView])
+          MutationBoundary
+            .auditedResult(p, "taxonomy.add_node", "taxonomy_node")(
+              TaxonomyRepo
+                .addNode(taxonomyId, r.parentId, r.name, p.tenantId)
+                .map(id => NodeView(id, r.parentId, r.name))
+            )(
+              targetIdOf = v => Some(v.id),
+              detailOf = v => Json.obj("taxonomyId" -> taxonomyId.asJson, "name" -> v.name.asJson)
+            )
+            .map(Right(_): Out[NodeView])
     } yield res
     tx.transact(xa)
   }
+
   def linkTaxonomy(xa: Transactor[IO], p: Principal, r: TaxonomyLinkReq): IO[Out[Ok]] =
     if (!ENTITIES.contains(r.entityType)) IO.pure(Left(badReq(s"entityType must be one of ${ENTITIES.mkString(", ")}")))
     else
-      gate(p, Actions.byKey("taxonomy:edit"))(TaxonomyRepo.link(r.nodeId, r.entityType, r.entityId).as(Ok(true)))
-        .transact(xa)
+      gateWrite(
+        p,
+        Actions.byKey("taxonomy:edit"),
+        "taxonomy.link",
+        "taxonomy_node",
+        Some(r.nodeId),
+        Json.obj("entityType" -> r.entityType.asJson, "entityId" -> r.entityId.asJson)
+      )(
+        TaxonomyRepo.nodeExists(r.nodeId, p.tenantId).flatMap {
+          case false => (Left(notFound): Out[Ok]).pure[ConnectionIO]
+          case true =>
+            MutationBoundary
+              .audited(
+                p,
+                "taxonomy.link",
+                "taxonomy_node",
+                Some(r.nodeId),
+                Json.obj("entityType" -> r.entityType.asJson, "entityId" -> r.entityId.asJson)
+              )(TaxonomyRepo.link(r.nodeId, r.entityType, r.entityId, p.tenantId).as(Ok(true)))
+              .map(Right(_): Out[Ok])
+        }
+      ).transact(xa)
 
   // ---- custom fields ----------------------------------------------------------------------
   def customFields(xa: Transactor[IO], p: Principal, entityType: String): IO[Out[List[CustomFieldView]]] =
-    gate(p, Actions.byKey("custom_field:view"))(CustomFieldRepo.listFor(entityType).map(_.map(cv))).transact(xa)
+    gate(p, Actions.byKey("custom_field:view"))(CustomFieldRepo.listFor(entityType, p.tenantId).map(_.map(cv)))
+      .transact(xa)
+
   def createField(xa: Transactor[IO], p: Principal, r: CreateFieldReq): IO[Out[CustomFieldView]] =
     if (!ENTITIES.contains(r.entityType)) IO.pure(Left(badReq(s"entityType must be one of ${ENTITIES.mkString(", ")}")))
     else if (!TYPES.contains(r.`type`)) IO.pure(Left(badReq(s"type must be one of ${TYPES.mkString(", ")}")))
     else {
       val enumJson = r.enumValues.map(vs => Json.fromValues(vs.map(Json.fromString)))
-      gate(p, Actions.byKey("custom_field:create"))(
-        CustomFieldRepo
-          .create(p.userId, r.entityType, r.key, r.label, r.`type`, enumJson, r.sensitive.getOrElse(false))
-          .map(cv)
+      gateWrite(
+        p,
+        Actions.byKey("custom_field:create"),
+        "custom_field.create",
+        "custom_field",
+        deniedDetail = Json.obj("entityType" -> r.entityType.asJson, "key" -> r.key.asJson)
+      )(
+        MutationBoundary
+          .auditedResult(p, "custom_field.create", "custom_field")(
+            CustomFieldRepo
+              .create(
+                p.userId,
+                r.entityType,
+                r.key,
+                r.label,
+                r.`type`,
+                enumJson,
+                r.sensitive.getOrElse(false),
+                p.tenantId
+              )
+              .map(cv)
+          )(
+            targetIdOf = v => Some(v.id),
+            detailOf = v =>
+              Json.obj("entityType" -> v.entityType.asJson, "key" -> v.key.asJson, "sensitive" -> v.sensitive.asJson)
+          )
+          .map(Right(_): Out[CustomFieldView])
       ).transact(xa)
     }
+
   def deleteField(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] =
-    gate(p, Actions.byKey("custom_field:delete"))(CustomFieldRepo.delete(id).map(n => Ok(n > 0))).transact(xa)
+    gateWrite(p, Actions.byKey("custom_field:delete"), "custom_field.delete", "custom_field", Some(id))(
+      CustomFieldRepo.delete(id, p.tenantId).flatMap {
+        case 0 => (Left(notFound): Out[Ok]).pure[ConnectionIO]
+        case _ =>
+          MutationBoundary
+            .audited(p, "custom_field.delete", "custom_field", Some(id))(Ok(true).pure[ConnectionIO])
+            .map(Right(_): Out[Ok])
+      }
+    ).transact(xa)
 
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()

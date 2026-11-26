@@ -1,11 +1,14 @@
 package com.kanzen.api
 
 import cats.effect.IO
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.brand.BrandRepo
 import doobie.implicits._
 import doobie.util.transactor.Transactor
+import io.circe.Json
 import io.circe.generic.auto._
+import io.circe.syntax._
 import sttp.model.StatusCode
 import sttp.tapir._
 import sttp.tapir.generic.auto._
@@ -14,17 +17,13 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** The global brand catalogue (specs/03-brand-catalogue.md): shared, crowd-enriched maker/brand reference data with
-  * per-account hot caches. Any **authenticated** principal may read + add — brands are shared reference data, not
-  * Principal-private. Stays global under future multi-tenancy.
-  */
+/** Global brand catalogue with tenant-scoped hot-cache (`brand_usage`), audited via `MutationBoundary`. */
 object Brands {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
   final case class BrandView(id: UUID, name: String, category: String, status: String)
   final case class RecordReq(name: String, category: String)
 
-  // Asset category name → canonical catalogue key (case-insensitive, with a few aliases).
   private val ALIASES = Map(
     "jewelry" -> "jewellery",
     "cars" -> "vehicles",
@@ -45,7 +44,6 @@ object Brands {
   private def view(b: com.kanzen.brand.Brand): BrandView = BrandView(b.id, b.name, b.category, b.status)
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
 
-  /** Ranked suggestions for a category (hot cache → global usage → verified → alpha). */
   def search(
       xa: Transactor[IO],
       p: Principal,
@@ -54,21 +52,26 @@ object Brands {
       limit: Option[Int]
   ): IO[Out[List[BrandView]]] =
     BrandRepo
-      .search(normCat(category), q, p.userId, limit.getOrElse(8).max(1).min(50))
+      .search(normCat(category), q, p.userId, limit.getOrElse(8).max(1).min(50), p.tenantId)
       .map(bs => Right(bs.map(view)): Out[List[BrandView]])
       .transact(xa)
 
-  /** Find-or-create + record a use — populates the catalogue + this account's hot cache. */
   def record(xa: Transactor[IO], p: Principal, req: RecordReq): IO[Out[BrandView]] =
     if (req.name.trim.isEmpty) IO.pure(Left(badReq("name is required")))
     else if (req.category.trim.isEmpty) IO.pure(Left(badReq("category is required")))
-    else
-      BrandRepo
-        .findOrCreateAndUse(normCat(req.category), req.name.trim, p.userId)
+    else {
+      val cat = normCat(req.category)
+      MutationBoundary
+        .auditedResult(p, "brand.record", "brand")(
+          BrandRepo.findOrCreateAndUse(cat, req.name.trim, p.userId, p.tenantId)
+        )(
+          targetIdOf = b => Some(b.id),
+          detailOf = b => Json.obj("name" -> b.name.asJson, "category" -> b.category.asJson)
+        )
         .map(b => Right(view(b)): Out[BrandView])
         .transact(xa)
+    }
 
-  // ---- endpoints ----
   private val err = statusCode.and(jsonBody[ApiError])
 
   val searchEndpoint
@@ -81,7 +84,7 @@ object Brands {
       .in(query[Option[Int]]("limit"))
       .errorOut(err)
       .out(jsonBody[List[BrandView]])
-      .summary("Search the brand catalogue for a category (ranked: hot cache → usage → verified)")
+      .summary("Search the brand catalogue for a category (ranked: tenant hot cache → usage → verified)")
 
   val recordEndpoint: Endpoint[String, RecordReq, (StatusCode, ApiError), BrandView, Any] =
     sttp.tapir.endpoint.post
@@ -90,7 +93,7 @@ object Brands {
       .in(jsonBody[RecordReq])
       .errorOut(err)
       .out(jsonBody[BrandView])
-      .summary("Add a brand to the global catalogue + record a use (find-or-create; crowd enrichment)")
+      .summary("Add a brand to the global catalogue + record a tenant-scoped use")
 
   def serverEndpoints(a: Auth, xa: Transactor[IO]): List[ServerEndpoint[Any, IO]] = List(
     searchEndpoint

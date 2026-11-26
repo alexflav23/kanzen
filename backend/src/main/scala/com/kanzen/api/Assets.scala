@@ -6,15 +6,14 @@ import cats.syntax.all._
 import com.kanzen.asset.{
   Asset,
   AssetRepo,
-  Category,
   CustodyHistoryRow,
   LocationHistoryRow,
   TemplateRepo,
   TemplateService,
   ValuationRepo
 }
-import com.kanzen.audit.AuditRepo
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
+import com.kanzen.audit.MutationBoundary
+import com.kanzen.events.Events
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz, Scope}
 import com.kanzen.docs.DocumentRepo
@@ -35,15 +34,10 @@ import sttp.tapir.server.ServerEndpoint
 import java.time.LocalDate
 import java.util.UUID
 
-/** F04 — the asset registry. Principal-private with the Manager carve-out (F02): Staff get 403 (asset = none);
-  * Manager/Principal read+write. Field-level stripping of valuation fields is applied here once F20 adds them
-  * (mechanism: Authorizer.filterReadable).
-  */
+/** F04 — the asset registry, strictly tenant-scoped and audited via `MutationBoundary`. */
 object Assets {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
-  // F02 v2 — the catalogue actions this domain gates on. `can(action)` falls back to the legacy level (asset:view=Read,
-  // the rest=Write) for un-granted roles, so this is behaviour-preserving while enabling per-action set grants + scope.
   private val viewA = Actions.byKey("asset:view")
   private val createA = Actions.byKey("asset:create")
   private val editA = Actions.byKey("asset:edit")
@@ -65,10 +59,9 @@ object Assets {
       acquisitionCostMinor: Option[Long],
       acquisitionCurrency: Option[String],
       propertyId: Option[UUID],
-      locationId: Option[UUID] = None, // F03 W4: current node, for grouping under the Bible's location tree
-      heroUrl: Option[String] = None, // F04: signed blob URL of the hero photo (for the grid card thumbnail)
-      attributes: Json =
-        Json.obj() // F22/F24: typed vertical attributes (e.g. vehicle reg/colour/MOT) for bespoke cards
+      locationId: Option[UUID] = None,
+      heroUrl: Option[String] = None,
+      attributes: Json = Json.obj()
   )
   final case class AssetDetail(
       id: UUID,
@@ -87,16 +80,13 @@ object Assets {
       attributes: Json,
       custodyStatus: String,
       heroDocumentId: Option[UUID],
-      // resolved current-location label (W1.4)
       locationName: Option[String] = None,
       propertyName: Option[String] = None,
-      // F20 — Principal-only; stripped server-side for Manager (F02/F04 AC5)
       marketValueMinor: Option[Long] = None,
       insuredValueMinor: Option[Long] = None,
       valuationCurrency: Option[String] = None
   )
   final case class CategoryView(id: UUID, name: String, parentId: Option[UUID])
-  // W1.4 — move / custody / hero requests + history views
   final case class MoveReq(locationId: Option[UUID], note: Option[String])
   final case class CustodyReq(custodyStatus: String, note: Option[String])
   final case class HeroReq(documentId: UUID)
@@ -182,7 +172,7 @@ object Assets {
   private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such asset."))
   private def badReq(msg: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", msg))
 
-  private val HERO_TTL = 3600 // grid thumbnails — long enough to outlast a browsing session
+  private val HERO_TTL = 3600
 
   def list(
       xa: Transactor[IO],
@@ -198,8 +188,7 @@ object Assets {
       location: Option[UUID] = None
   ): IO[Out[List[AssetView]]] = {
     type Rows = List[(Asset, Option[UUID], Option[String])]
-    val tx: ConnectionIO[Out[Rows]] = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      // Own-scope (F02 v2): a grant scoped to records I created restricts the list to my own assets.
+    val tx: ConnectionIO[Out[Rows]] = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       val owner = if (authz.scopeFor(viewA) == Scope.Own) Some(p.userId) else None
       def run(cats: Option[NonEmptyList[UUID]]) =
         AssetRepo
@@ -210,7 +199,7 @@ object Assets {
         category match {
           case None => run(None)
           case Some(cid) =>
-            AssetRepo.categoryDescendants(cid).flatMap { ds =>
+            AssetRepo.categoryDescendants(cid, p.tenantId).flatMap { ds =>
               NonEmptyList.fromList(ds) match {
                 case None => (Right(List.empty[(Asset, Option[UUID], Option[String])]): Out[Rows]).pure[ConnectionIO]
                 case Some(nel) => run(Some(nel))
@@ -218,7 +207,6 @@ object Assets {
             }
         }
     }
-    // Presign each hero key into a browser-fetchable blob URL (one signature per card; assets without a hero stay None).
     tx.transact(xa).flatMap {
       case Left(e) => IO.pure(Left(e))
       case Right(rows) =>
@@ -233,41 +221,39 @@ object Assets {
   }
 
   def categories(xa: Transactor[IO], p: Principal): IO[Out[List[CategoryView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
+    val tx = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       if (!authz.can(viewA)) (Left(forbidden): Out[List[CategoryView]]).pure[ConnectionIO]
       else
-        AssetRepo.listCategories.map(cs =>
-          Right(cs.map(c => CategoryView(c.id, c.name, c.parentId))): Out[List[CategoryView]]
-        )
+        AssetRepo
+          .listCategories(p.tenantId)
+          .map(cs => Right(cs.map(c => CategoryView(c.id, c.name, c.parentId))): Out[List[CategoryView]])
     }
     tx.transact(xa)
   }
 
-  /** Build the field-filtered detail (valuation stripping + resolved location label) for a principal. */
   private def loadDetail(p: Principal, id: UUID): ConnectionIO[Out[AssetDetail]] =
-    Authz.forUser(p.userId, p.role).flatMap { authz =>
+    Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       if (!authz.can(viewA)) (Left(forbidden): Out[AssetDetail]).pure[ConnectionIO]
       else
         AssetRepo.get(id, p.tenantId).flatMap {
           case None => (Left(notFound): Out[AssetDetail]).pure[ConnectionIO]
           case Some(a) =>
-            // Own-scope (F02 v2): a view grant scoped to records I created hides others (no leak → 404).
             val ownerOk =
-              if (authz.scopeFor(viewA) == Scope.Own) AssetRepo.ownerOf(id).map(_.contains(p.userId))
+              if (authz.scopeFor(viewA) == Scope.Own) AssetRepo.ownerOf(id, p.tenantId).map(_.contains(p.userId))
               else true.pure[ConnectionIO]
             ownerOk.flatMap {
               case false => (Left(notFound): Out[AssetDetail]).pure[ConnectionIO]
               case true =>
-                // Field-level stripping (F02/F04 AC5): valuation is read only if the role may
-                // read the field — Manager is denied (asset.market_value/insured_value = none).
                 val mkt =
-                  if (authz.canRead("asset", Some("market_value"))) ValuationRepo.latest(a.id, "market")
+                  if (authz.canRead("asset", Some("market_value"))) ValuationRepo.latest(a.id, "market", p.tenantId)
                   else Option.empty[com.kanzen.asset.Valuation].pure[ConnectionIO]
                 val ins =
-                  if (authz.canRead("asset", Some("insured_value"))) ValuationRepo.latest(a.id, "insured")
+                  if (authz.canRead("asset", Some("insured_value"))) ValuationRepo.latest(a.id, "insured", p.tenantId)
                   else Option.empty[com.kanzen.asset.Valuation].pure[ConnectionIO]
                 val lbl = a.locationId
-                  .fold(Option.empty[com.kanzen.asset.LocationLabel].pure[ConnectionIO])(AssetRepo.locationLabel)
+                  .fold(Option.empty[com.kanzen.asset.LocationLabel].pure[ConnectionIO])(lid =>
+                    AssetRepo.locationLabel(lid, p.tenantId)
+                  )
                 for { m <- mkt; i <- ins; l <- lbl } yield Right(
                   detailOf(a).copy(
                     locationName = l.map(_.locationName),
@@ -284,12 +270,6 @@ object Assets {
   def detail(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[AssetDetail]] =
     loadDetail(p, id).transact(xa)
 
-  /** F34 — emit an asset-subject event (the realtime layer (F48) live-updates the asset view; the RAG IndexConsumer
-    * re-indexes immediately rather than waiting on the ~15s reconcile loop). Runs in the caller's tx beside the write.
-    */
-  private def emitAsset(p: Principal, id: UUID, eventType: String, payload: Json): ConnectionIO[Unit] =
-    EventRepo.emit(Envelope(eventType, Actor.user(p.userId), Subject("asset", id), p.userId, None, payload)).void
-
   def create(xa: Transactor[IO], p: Principal, req: CreateReq): IO[Out[AssetDetail]] = {
     if (!MODES.contains(req.trackingMode))
       IO.pure(Left(badReq(s"tracking_mode must be one of ${MODES.mkString(", ")}")))
@@ -297,226 +277,243 @@ object Assets {
     else {
       val attrs = req.attributes.getOrElse(Json.obj())
       val tx = for {
-        authz <- Authz.forUser(p.userId, p.role)
-        catOk <- AssetRepo.categoryExists(req.categoryId)
+        authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+        catOk <- AssetRepo.categoryExists(req.categoryId, p.tenantId)
         parentOk <- req.parentAssetId.fold(true.pure[ConnectionIO])(pid => AssetRepo.exists(pid, p.tenantId))
-        // F22: validate attributes against the vertical's template (if any). Unknown keys
-        // are allowed (freehand); required/typed keys are enforced.
+        locProp <- req.locationId.fold(Option.empty[UUID].pure[ConnectionIO])(lid =>
+          AssetRepo.propertyOfLocation(lid, p.tenantId)
+        )
         tplErrors <- req.vertical.fold(List.empty[String].pure[ConnectionIO])(v =>
           TemplateRepo
-            .schemaFor(v)
+            .schemaFor(v, p.tenantId)
             .map(_.fold(List.empty[String])(s => TemplateService.validate(attrs, TemplateService.parseSchema(s))))
         )
         res <-
-          if (!authz.can(createA)) (Left(forbidden): Out[AssetDetail]).pure[ConnectionIO]
+          if (!authz.can(createA))
+            MutationBoundary.deny[ApiError, AssetDetail](
+              p,
+              "asset.create",
+              "asset",
+              detail = Json.obj("title" -> req.title.asJson),
+              err = forbidden
+            )
           else if (!catOk) (Left(badReq("category not found")): Out[AssetDetail]).pure[ConnectionIO]
           else if (!parentOk) (Left(badReq("parent asset not found")): Out[AssetDetail]).pure[ConnectionIO]
+          else if (req.locationId.isDefined && locProp.isEmpty)
+            (Left(badReq("location not found")): Out[AssetDetail]).pure[ConnectionIO]
           else if (tplErrors.nonEmpty)
             (Left(badReq(s"attributes invalid: ${tplErrors.mkString("; ")}")): Out[AssetDetail]).pure[ConnectionIO]
-          else
-            AssetRepo
-              .insert(
-                p.userId,
-                p.tenantId,
-                req.title,
-                req.maker,
-                req.categoryId,
-                req.vertical,
-                req.trackingMode,
-                req.quantity,
-                req.parentAssetId,
-                req.acquisitionCostMinor,
-                req.acquisitionCurrency,
-                req.acquisitionDate,
-                req.locationId,
-                attrs
+          else {
+            val payload = Json.obj(
+              "title" -> req.title.asJson,
+              "categoryId" -> req.categoryId.asJson,
+              "vertical" -> req.vertical.asJson
+            )
+            MutationBoundary
+              .auditedResult(p, "asset.create", "asset")(
+                AssetRepo.insert(
+                  p.userId,
+                  p.tenantId,
+                  req.title,
+                  req.maker,
+                  req.categoryId,
+                  req.vertical,
+                  req.trackingMode,
+                  req.quantity,
+                  req.parentAssetId,
+                  req.acquisitionCostMinor,
+                  req.acquisitionCurrency,
+                  req.acquisitionDate,
+                  req.locationId,
+                  attrs
+                )
+              )(
+                targetIdOf = a => Some(a.id),
+                detailOf = _ => payload,
+                emitEventOf = a => Some((Events.Asset.Created, a.id, locProp, payload))
               )
-              .flatMap(a =>
-                emitAsset(
-                  p,
-                  a.id,
-                  Events.Asset.Created,
-                  Json.obj(
-                    "title" -> req.title.asJson,
-                    "categoryId" -> req.categoryId.asJson,
-                    "vertical" -> req.vertical.asJson
-                  )
-                ).as(Right(detailOf(a)): Out[AssetDetail])
-              )
+              .map(a => Right(detailOf(a)): Out[AssetDetail])
+          }
       } yield res
       tx.transact(xa)
     }
   }
 
-  /** Edit an existing asset's key facts (the generic record edit — Manager+). */
   def update(xa: Transactor[IO], p: Principal, id: UUID, req: EditReq): IO[Out[AssetDetail]] = {
     if (req.title.trim.isEmpty) IO.pure(Left(badReq("title is required")))
     else if (!STATUSES.contains(req.ownershipStatus))
       IO.pure(Left(badReq(s"status must be one of ${STATUSES.mkString(", ")}")))
     else {
+      val payload = Json.obj(
+        "title" -> req.title.trim.asJson,
+        "ownershipStatus" -> req.ownershipStatus.asJson,
+        "categoryId" -> req.categoryId.asJson
+      )
       val tx = for {
-        authz <- Authz.forUser(p.userId, p.role)
+        authz <- Authz.forUser(p.userId, p.role, p.tenantId)
         exists <- AssetRepo.exists(id, p.tenantId)
-        catOk <- AssetRepo.categoryExists(req.categoryId)
+        catOk <- AssetRepo.categoryExists(req.categoryId, p.tenantId)
         res <-
-          if (!authz.can(editA)) (Left(forbidden): Out[AssetDetail]).pure[ConnectionIO]
+          if (!authz.can(editA))
+            MutationBoundary.deny[ApiError, AssetDetail](p, "asset.update", "asset", Some(id), payload, forbidden)
           else if (!exists) (Left(notFound): Out[AssetDetail]).pure[ConnectionIO]
           else if (!catOk) (Left(badReq("category not found")): Out[AssetDetail]).pure[ConnectionIO]
           else
-            AssetRepo.update(id, req.title.trim, req.maker, req.categoryId, req.ownershipStatus, req.attributes) *>
-              emitAsset(
+            MutationBoundary
+              .audited(
                 p,
-                id,
-                Events.Asset.Updated,
-                Json.obj(
-                  "title" -> req.title.trim.asJson,
-                  "ownershipStatus" -> req.ownershipStatus.asJson,
-                  "categoryId" -> req.categoryId.asJson
-                )
-              ) *>
-              AssetRepo.get(id, p.tenantId).map(_.map(detailOf).toRight(notFound): Out[AssetDetail])
+                "asset.update",
+                "asset",
+                Some(id),
+                payload,
+                emitEvent = Some((Events.Asset.Updated, None, payload))
+              )(
+                AssetRepo.update(
+                  id,
+                  req.title.trim,
+                  req.maker,
+                  req.categoryId,
+                  req.ownershipStatus,
+                  req.attributes,
+                  p.tenantId
+                ) *> AssetRepo.get(id, p.tenantId)
+              )
+              .map(_.map(detailOf).toRight(notFound): Out[AssetDetail])
       } yield res
       tx.transact(xa)
     }
   }
 
-  /** Move the asset to a new location — Manager+. The target location must be in the actor's scope (AC4: a
-    * Wardian-scoped Manager moving to a Singapore location → 403). Updates the current location AND writes an
-    * `asset_location_history` row (corrections are events) + audit.
-    */
   def move(xa: Transactor[IO], p: Principal, id: UUID, req: MoveReq): IO[Out[AssetDetail]] = {
+    val detail = Json.obj("locationId" -> req.locationId.map(_.toString).asJson, "note" -> req.note.asJson)
+    val evPayload = Json.obj(
+      "to_location_id" -> req.locationId.map(_.toString).asJson,
+      "moved_by" -> p.userId.asJson,
+      "note" -> req.note.asJson
+    )
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       exists <- AssetRepo.exists(id, p.tenantId)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
-      targetProp <- req.locationId.fold(Option.empty[UUID].pure[ConnectionIO])(AssetRepo.propertyOfLocation)
+      targetProp <- req.locationId.fold(Option.empty[UUID].pure[ConnectionIO])(lid =>
+        AssetRepo.propertyOfLocation(lid, p.tenantId)
+      )
       res <-
-        if (!authz.can(moveA)) (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+        if (!authz.can(moveA))
+          MutationBoundary.deny[ApiError, Unit](p, "asset.move", "asset", Some(id), detail, forbidden)
         else if (!exists) (Left(notFound): Out[Unit]).pure[ConnectionIO]
         else if (req.locationId.isDefined && targetProp.isEmpty)
           (Left(badReq("location not found")): Out[Unit]).pure[ConnectionIO]
         else if (targetProp.exists(tp => !scoped.contains(tp)))
-          (Left(forbidden): Out[Unit]).pure[ConnectionIO] // AC4 — target location out of the actor's scope
+          MutationBoundary.deny[ApiError, Unit](p, "asset.move", "asset", Some(id), detail, forbidden)
         else
-          (AssetRepo.move(id, req.locationId, p.userId, req.note) *>
-            AuditRepo.write(
-              "user",
-              Some(p.userId),
-              "asset.move",
-              Some("asset"),
-              Some(id),
-              Json.obj("locationId" -> req.locationId.map(_.toString).asJson, "note" -> req.note.asJson),
-              Some(p.userId)
-            ) *>
-            emitAsset(
+          MutationBoundary
+            .audited(
               p,
-              id,
-              Events.Asset.Moved,
-              Json.obj(
-                "to_location_id" -> req.locationId.map(_.toString).asJson,
-                "moved_by" -> p.userId.asJson,
-                "note" -> req.note.asJson
-              )
-            )).as(Right(()): Out[Unit])
+              "asset.move",
+              "asset",
+              Some(id),
+              detail,
+              emitEvent = Some((Events.Asset.Moved, targetProp, evPayload))
+            )(AssetRepo.move(id, req.locationId, p.userId, req.note, p.tenantId).void)
+            .map(Right(_): Out[Unit])
     } yield res
     tx.transact(xa).flatMap {
       case Left(e) => IO.pure(Left(e))
-      case Right(_) => detail(xa, p, id) // refreshed detail (resolved location label)
+      case Right(_) => this.detail(xa, p, id)
     }
   }
 
-  /** Change custody — Manager+. Updates current custody AND writes an `asset_custody_history` row + audit. */
   def changeCustody(xa: Transactor[IO], p: Principal, id: UUID, req: CustodyReq): IO[Out[AssetDetail]] =
     if (!CUSTODY.contains(req.custodyStatus))
       IO.pure(Left(badReq(s"custody_status must be one of ${CUSTODY.mkString(", ")}")))
     else {
+      val detail = Json.obj("custodyStatus" -> req.custodyStatus.asJson, "note" -> req.note.asJson)
+      val evPayload = Json.obj(
+        "to_status" -> req.custodyStatus.asJson,
+        "changed_by" -> p.userId.asJson,
+        "note" -> req.note.asJson
+      )
       val tx = for {
-        authz <- Authz.forUser(p.userId, p.role)
+        authz <- Authz.forUser(p.userId, p.role, p.tenantId)
         exists <- AssetRepo.exists(id, p.tenantId)
         res <-
-          if (!authz.can(custodyA)) (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+          if (!authz.can(custodyA))
+            MutationBoundary.deny[ApiError, Unit](p, "asset.custody", "asset", Some(id), detail, forbidden)
           else if (!exists) (Left(notFound): Out[Unit]).pure[ConnectionIO]
           else
-            (AssetRepo.changeCustody(id, req.custodyStatus, p.userId, req.note) *>
-              AuditRepo.write(
-                "user",
-                Some(p.userId),
-                "asset.custody",
-                Some("asset"),
-                Some(id),
-                Json.obj("custodyStatus" -> req.custodyStatus.asJson, "note" -> req.note.asJson),
-                Some(p.userId)
-              ) *>
-              emitAsset(
+            MutationBoundary
+              .audited(
                 p,
-                id,
-                Events.Asset.CustodyChanged,
-                Json.obj(
-                  "to_status" -> req.custodyStatus.asJson,
-                  "changed_by" -> p.userId.asJson,
-                  "note" -> req.note.asJson
-                )
-              )).as(Right(()): Out[Unit])
+                "asset.custody",
+                "asset",
+                Some(id),
+                detail,
+                emitEvent = Some((Events.Asset.CustodyChanged, None, evPayload))
+              )(AssetRepo.changeCustody(id, req.custodyStatus, p.userId, req.note, p.tenantId).void)
+              .map(Right(_): Out[Unit])
       } yield res
       tx.transact(xa).flatMap {
         case Left(e) => IO.pure(Left(e))
-        case Right(_) => detail(xa, p, id)
+        case Right(_) => this.detail(xa, p, id)
       }
     }
 
-  /** Set the hero photo from an existing document (F05) — Manager+. */
   def setHero(xa: Transactor[IO], p: Principal, id: UUID, req: HeroReq): IO[Out[AssetDetail]] = {
+    val detail = Json.obj("documentId" -> req.documentId.toString.asJson)
+    val evPayload = Json.obj("document_id" -> req.documentId.toString.asJson)
     val tx = for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       exists <- AssetRepo.exists(id, p.tenantId)
       doc <- DocumentRepo.find(req.documentId, p.tenantId)
       res <-
-        if (!authz.can(heroA)) (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+        if (!authz.can(heroA))
+          MutationBoundary.deny[ApiError, Unit](p, "asset.hero", "asset", Some(id), detail, forbidden)
         else if (!exists) (Left(notFound): Out[Unit]).pure[ConnectionIO]
         else if (doc.isEmpty) (Left(badReq("document not found")): Out[Unit]).pure[ConnectionIO]
         else
-          (AssetRepo.setHero(id, req.documentId) *>
-            AuditRepo.write(
-              "user",
-              Some(p.userId),
+          MutationBoundary
+            .audited(
+              p,
               "asset.hero",
-              Some("asset"),
+              "asset",
               Some(id),
-              Json.obj("documentId" -> req.documentId.toString.asJson),
-              Some(p.userId)
-            ) *>
-            emitAsset(p, id, Events.Asset.SetHero, Json.obj("document_id" -> req.documentId.toString.asJson)))
-            .as(Right(()): Out[Unit])
+              detail,
+              emitEvent = Some((Events.Asset.SetHero, None, evPayload))
+            )(AssetRepo.setHero(id, req.documentId, p.tenantId).void)
+            .map(Right(_): Out[Unit])
     } yield res
     tx.transact(xa).flatMap {
       case Left(e) => IO.pure(Left(e))
-      case Right(_) => detail(xa, p, id)
+      case Right(_) => this.detail(xa, p, id)
     }
   }
 
-  /** Location + custody history (newest first) — Manager+ read. */
   def history(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[HistoryView]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(viewA)) (Left(forbidden): Out[HistoryView]).pure[ConnectionIO]
-      else
-        for {
-          loc <- AssetRepo.locationHistory(id)
-          cus <- AssetRepo.custodyHistory(id)
-        } yield Right(
-          HistoryView(
-            loc.map((r: LocationHistoryRow) =>
-              LocationHistoryView(r.id, r.locationName, r.propertyName, r.movedBy, r.movedAt.toString, r.note)
-            ),
-            cus.map((r: CustodyHistoryRow) =>
-              CustodyHistoryView(r.id, r.custodyStatus, r.changedBy, r.changedAt.toString, r.note)
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      exists <- AssetRepo.exists(id, p.tenantId)
+      res <-
+        if (!authz.can(viewA)) (Left(forbidden): Out[HistoryView]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[HistoryView]).pure[ConnectionIO]
+        else
+          for {
+            loc <- AssetRepo.locationHistory(id, p.tenantId)
+            cus <- AssetRepo.custodyHistory(id, p.tenantId)
+          } yield Right(
+            HistoryView(
+              loc.map((r: LocationHistoryRow) =>
+                LocationHistoryView(r.id, r.locationName, r.propertyName, r.movedBy, r.movedAt.toString, r.note)
+              ),
+              cus.map((r: CustodyHistoryRow) =>
+                CustodyHistoryView(r.id, r.custodyStatus, r.changedBy, r.changedAt.toString, r.note)
+              )
             )
-          )
-        ): Out[HistoryView]
-    }
+          ): Out[HistoryView]
+    } yield res
     tx.transact(xa)
   }
 
-  // ---- endpoints ----
   private val err = statusCode.and(jsonBody[ApiError])
 
   val listEndpoint: Endpoint[
@@ -548,9 +545,7 @@ object Assets {
       .in(query[Option[UUID]]("location"))
       .errorOut(err)
       .out(jsonBody[List[AssetView]])
-      .summary(
-        "List assets (Principal-private; faceted by category/q/vertical/property/collection/status/tag/location)"
-      )
+      .summary("List assets (Principal-private; tenant-scoped)")
 
   val detailEndpoint: Endpoint[String, UUID, (StatusCode, ApiError), AssetDetail, Any] =
     sttp.tapir.endpoint.get
@@ -584,7 +579,7 @@ object Assets {
       .in("api" / "categories")
       .errorOut(err)
       .out(jsonBody[List[CategoryView]])
-      .summary("The asset category tree (Principal-private)")
+      .summary("The asset category tree (tenant-scoped)")
 
   val moveEndpoint: Endpoint[String, (UUID, MoveReq), (StatusCode, ApiError), AssetDetail, Any] =
     sttp.tapir.endpoint.post
@@ -593,7 +588,7 @@ object Assets {
       .in(jsonBody[MoveReq])
       .errorOut(err)
       .out(jsonBody[AssetDetail])
-      .summary("Move an asset to a location (Manager+; target must be in scope) — writes location history")
+      .summary("Move an asset to a location (Manager+; target must be in scope)")
 
   val custodyEndpoint: Endpoint[String, (UUID, CustodyReq), (StatusCode, ApiError), AssetDetail, Any] =
     sttp.tapir.endpoint.post
@@ -602,7 +597,7 @@ object Assets {
       .in(jsonBody[CustodyReq])
       .errorOut(err)
       .out(jsonBody[AssetDetail])
-      .summary("Change an asset's custody (Manager+) — writes custody history")
+      .summary("Change an asset's custody (Manager+)")
 
   val heroEndpoint: Endpoint[String, (UUID, HeroReq), (StatusCode, ApiError), AssetDetail, Any] =
     sttp.tapir.endpoint.post

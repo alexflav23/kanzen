@@ -2,6 +2,7 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Authz, Level}
 import com.kanzen.property.{Defect, DefectRepo, PropertyRepo}
@@ -10,7 +11,7 @@ import com.kanzen.vendor.VendorRepo
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
-import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
+import com.kanzen.events.Events
 import io.circe.Json
 import io.circe.generic.auto._
 import io.circe.syntax._
@@ -22,10 +23,7 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F03 — defects on a property. Staff may **raise** (write `defect`) but not transition status (field-level deny on
-  * `defect.status`); Managers manage fully. Lifecycle: open → in_progress → resolved|wont_fix, reopening allowed
-  * (AC5/AC6).
-  */
+/** F03 — defects on a property, strictly tenant-scoped and audited via `MutationBoundary`. */
 object Defects {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
@@ -38,7 +36,6 @@ object Defects {
       severity: String,
       status: String,
       reportedBy: Option[UUID],
-      // W4: the vendor responsible (resolved to its name) + whether a fix-task has been spawned
       assignedVendorId: Option[UUID] = None,
       assignedVendorName: Option[String] = None,
       hasTask: Boolean = false
@@ -81,12 +78,9 @@ object Defects {
     (StatusCode.Conflict, ApiError(409, "archived", "Property is archived; new activity is blocked."))
   private def badReq(msg: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", msg))
 
-  /** Property in scope? (else 404, no leak); writes blocked on archived (409, AC8); then the role check on
-    * `defect`(+field). Reads are allowed on archived (read-only).
-    */
   private def authorize(p: Principal, propertyId: UUID, level: Level, field: Option[String]): ConnectionIO[Out[Unit]] =
     for {
-      authz <- Authz.forUser(p.userId, p.role)
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       prop <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.find(_.id == propertyId))
     } yield prop match {
       case None => Left(notFound)
@@ -95,23 +89,13 @@ object Defects {
       case Some(_) => Right(())
     }
 
-  /** F34 — emit a defect event (subject: defect; the property carries it for the Bible's realtime updates). */
-  private def emitDefect(
-      p: Principal,
-      id: UUID,
-      propertyId: UUID,
-      eventType: String,
-      payload: Json
-  ): ConnectionIO[Unit] =
-    EventRepo
-      .emit(Envelope(eventType, Actor.user(p.userId), Subject("defect", id), p.userId, Some(propertyId), payload))
-      .void
-
   def list(xa: Transactor[IO], p: Principal, propertyId: UUID, status: Option[String]): IO[Out[List[DefectView]]] = {
     val tx = authorize(p, propertyId, Level.Read, None).flatMap {
       case Left(e) => (Left(e): Out[List[DefectView]]).pure[ConnectionIO]
       case Right(_) =>
-        DefectRepo.listWithVendor(propertyId, status).map(ds => Right(ds.map(viewT)): Out[List[DefectView]])
+        DefectRepo
+          .listWithVendor(propertyId, status, p.tenantId)
+          .map(ds => Right(ds.map(viewT)): Out[List[DefectView]])
     }
     tx.transact(xa)
   }
@@ -120,29 +104,30 @@ object Defects {
     if (!SEVERITIES.contains(req.severity))
       IO.pure(Left(badReq(s"severity must be one of ${SEVERITIES.mkString(", ")}")))
     else {
+      val payload = Json.obj("title" -> req.title.asJson, "severity" -> req.severity.asJson)
       val tx = authorize(p, req.propertyId, Level.Write, None).flatMap {
+        case Left(e) if e._1 == StatusCode.Forbidden =>
+          MutationBoundary.deny[ApiError, DefectView](p, "defect.raise", "defect", detail = payload, err = e)
         case Left(e) => (Left(e): Out[DefectView]).pure[ConnectionIO]
         case Right(_) =>
-          DefectRepo
-            .raise(
-              p.userId,
-              p.tenantId,
-              req.propertyId,
-              req.locationId,
-              req.title,
-              req.description,
-              req.severity,
-              p.userId
-            )
-            .flatMap(d =>
-              emitDefect(
-                p,
-                d.id,
+          MutationBoundary
+            .auditedResult(p, "defect.raise", "defect")(
+              DefectRepo.raise(
+                p.userId,
+                p.tenantId,
                 req.propertyId,
-                Events.Defect.Raised,
-                Json.obj("title" -> req.title.asJson, "severity" -> req.severity.asJson)
-              ).as(Right(view(d)): Out[DefectView])
+                req.locationId,
+                req.title,
+                req.description,
+                req.severity,
+                p.userId
+              )
+            )(
+              targetIdOf = d => Some(d.id),
+              detailOf = _ => payload,
+              emitEventOf = d => Some((Events.Defect.Raised, d.id, Some(req.propertyId), payload))
             )
+            .map(d => Right(view(d)): Out[DefectView])
       }
       tx.transact(xa)
     }
@@ -151,21 +136,29 @@ object Defects {
   def transition(xa: Transactor[IO], p: Principal, id: UUID, status: String): IO[Out[DefectView]] = {
     if (!STATUSES.contains(status)) IO.pure(Left(badReq(s"status must be one of ${STATUSES.mkString(", ")}")))
     else {
-      val tx = DefectRepo.find(id).flatMap {
+      val payload = Json.obj("status" -> status.asJson)
+      val evType = if (status == "resolved") Events.Defect.Resolved else Events.Defect.Transitioned
+      val tx = DefectRepo.find(id, p.tenantId).flatMap {
         case None => (Left(notFound): Out[DefectView]).pure[ConnectionIO]
         case Some(d) =>
           authorize(p, d.propertyId, Level.Write, Some("status")).flatMap {
+            case Left(e) if e._1 == StatusCode.Forbidden =>
+              MutationBoundary.deny[ApiError, DefectView](p, "defect.status", "defect", Some(id), payload, e)
             case Left(e) => (Left(e): Out[DefectView]).pure[ConnectionIO]
             case Right(_) =>
-              DefectRepo.setStatus(id, status) *>
-                emitDefect(
+              MutationBoundary
+                .audited(
                   p,
-                  id,
-                  d.propertyId,
-                  if (status == "resolved") Events.Defect.Resolved else Events.Defect.Transitioned,
-                  Json.obj("status" -> status.asJson)
-                ) *>
-                DefectRepo.findWithVendor(id).map(_.map(viewT).toRight(notFound))
+                  "defect.status",
+                  "defect",
+                  Some(id),
+                  payload,
+                  emitEvent = Some((evType, Some(d.propertyId), payload))
+                )(
+                  DefectRepo.setStatus(id, status, p.tenantId) *>
+                    DefectRepo.findWithVendor(id, p.tenantId)
+                )
+                .map(_.map(viewT).toRight(notFound))
           }
       }
       tx.transact(xa)
@@ -176,14 +169,20 @@ object Defects {
     if (!SEVERITIES.contains(req.severity))
       IO.pure(Left(badReq(s"severity must be one of ${SEVERITIES.mkString(", ")}")))
     else {
-      val tx = DefectRepo.find(id).flatMap {
+      val payload = Json.obj("title" -> req.title.asJson, "severity" -> req.severity.asJson)
+      val tx = DefectRepo.find(id, p.tenantId).flatMap {
         case None => (Left(notFound): Out[DefectView]).pure[ConnectionIO]
         case Some(d) =>
           authorize(p, d.propertyId, Level.Write, None).flatMap {
+            case Left(e) if e._1 == StatusCode.Forbidden =>
+              MutationBoundary.deny[ApiError, DefectView](p, "defect.patch", "defect", Some(id), payload, e)
             case Left(e) => (Left(e): Out[DefectView]).pure[ConnectionIO]
             case Right(_) =>
-              DefectRepo.patch(id, req.title, req.description, req.severity) *> DefectRepo
-                .findWithVendor(id)
+              MutationBoundary
+                .audited(p, "defect.patch", "defect", Some(id), payload)(
+                  DefectRepo.patch(id, req.title, req.description, req.severity, p.tenantId) *>
+                    DefectRepo.findWithVendor(id, p.tenantId)
+                )
                 .map(_.map(viewT).toRight(notFound))
           }
       }
@@ -191,23 +190,34 @@ object Defects {
     }
   }
 
-  /** Assign (or clear) the vendor responsible for a defect (Manager+; F09). */
   def assign(xa: Transactor[IO], p: Principal, id: UUID, req: AssignReq): IO[Out[DefectView]] = {
-    val tx = DefectRepo.find(id).flatMap {
+    val payload = Json.obj("vendorId" -> req.vendorId.asJson)
+    val tx = DefectRepo.find(id, p.tenantId).flatMap {
       case None => (Left(notFound): Out[DefectView]).pure[ConnectionIO]
       case Some(d) =>
         authorize(p, d.propertyId, Level.Write, None).flatMap {
+          case Left(e) if e._1 == StatusCode.Forbidden =>
+            MutationBoundary.deny[ApiError, DefectView](p, "defect.assign_vendor", "defect", Some(id), payload, e)
           case Left(e) => (Left(e): Out[DefectView]).pure[ConnectionIO]
           case Right(_) =>
             def doAssign(v: Option[UUID]) =
-              DefectRepo.assignVendor(id, v) *>
-                emitDefect(p, id, d.propertyId, Events.Defect.Assigned, Json.obj("vendorId" -> v.asJson)) *>
-                DefectRepo.findWithVendor(id).map(_.map(viewT).toRight(notFound))
+              MutationBoundary
+                .audited(
+                  p,
+                  "defect.assign_vendor",
+                  "defect",
+                  Some(id),
+                  payload,
+                  emitEvent = Some((Events.Defect.Assigned, Some(d.propertyId), payload))
+                )(
+                  DefectRepo.assignVendor(id, v, p.tenantId) *>
+                    DefectRepo.findWithVendor(id, p.tenantId)
+                )
+                .map(_.map(viewT).toRight(notFound))
             req.vendorId match {
-              case None => doAssign(None) // clear the assignment
+              case None => doAssign(None)
               case Some(vid) =>
-                // F09 scope: only a vendor approved for this property + currently insured may be assigned
-                VendorRepo.selectableFor(d.propertyId).flatMap { sel =>
+                VendorRepo.selectableFor(d.propertyId, p.tenantId).flatMap { sel =>
                   if (sel.exists(_.id == vid)) doAssign(Some(vid))
                   else
                     (Left(badReq("vendor is not approved + insured for this property")): Out[DefectView])
@@ -219,28 +229,37 @@ object Defects {
     tx.transact(xa)
   }
 
-  /** Spawn a "fix" task into the property's native task project (F06) and link it to the defect (Manager+). */
   def spawnTask(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[DefectView]] = {
-    val tx = DefectRepo.find(id).flatMap {
+    val tx = DefectRepo.find(id, p.tenantId).flatMap {
       case None => (Left(notFound): Out[DefectView]).pure[ConnectionIO]
       case Some(d) =>
         authorize(p, d.propertyId, Level.Write, None).flatMap {
+          case Left(e) if e._1 == StatusCode.Forbidden =>
+            MutationBoundary.deny[ApiError, DefectView](p, "defect.spawn_task", "defect", Some(id), err = e)
           case Left(e) => (Left(e): Out[DefectView]).pure[ConnectionIO]
           case Right(_) =>
-            PropertyRepo.taskProjectId(d.propertyId).flatMap {
+            PropertyRepo.taskProjectId(d.propertyId, p.tenantId).flatMap {
               case None =>
                 (Left(badReq("this property has no linked task project")): Out[DefectView]).pure[ConnectionIO]
               case Some(projectId) =>
-                TaskRepo.createTask(p.tenantId, projectId, s"Fix: ${d.title}", None, None).flatMap { t =>
-                  DefectRepo.setTask(id, t.id) *> DefectRepo.findWithVendor(id).map(_.map(viewT).toRight(notFound))
-                }
+                MutationBoundary
+                  .auditedResult(p, "defect.spawn_task", "defect")(
+                    for {
+                      t <- TaskRepo.createTask(p.tenantId, projectId, s"Fix: ${d.title}", None, None)
+                      _ <- DefectRepo.setTask(id, t.id, p.tenantId)
+                      res <- DefectRepo.findWithVendor(id, p.tenantId)
+                    } yield (t.id, res)
+                  )(
+                    targetIdOf = _ => Some(id),
+                    detailOf = { case (tid, _) => Json.obj("taskId" -> tid.asJson) }
+                  )
+                  .map { case (_, res) => res.map(viewT).toRight(notFound) }
             }
         }
     }
     tx.transact(xa)
   }
 
-  // ---- endpoints ----
   private val err = statusCode.and(jsonBody[ApiError])
 
   val listEndpoint: Endpoint[String, (UUID, Option[String]), (StatusCode, ApiError), List[DefectView], Any] =

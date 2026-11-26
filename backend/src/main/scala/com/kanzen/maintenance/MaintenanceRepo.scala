@@ -1,5 +1,7 @@
 package com.kanzen.maintenance
 
+import cats.syntax.all._
+import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -38,7 +40,7 @@ object MaintenanceRepo {
       frequency: String,
       firstDue: LocalDate,
       leadDays: Int,
-      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+      tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[Plan] =
     sql"""insert into maintenance_plans (tenant_id, frequency, next_due, lead_days)
           values ($tenantId, $frequency, $firstDue, $leadDays)
@@ -58,30 +60,60 @@ object MaintenanceRepo {
           values ($ownerId, $tenantId, $title, $propertyId, $vendor, $frequency, $firstDue, $leadDays)
           returning id, title, frequency, next_due, lead_days, vendor, property_id""".query[PlanRow].unique
 
-  def list: ConnectionIO[List[PlanRow]] =
-    sql"select id, title, frequency, next_due, lead_days, vendor, property_id from maintenance_plans where active order by next_due nulls last"
+  def list(tenantId: UUID): ConnectionIO[List[PlanRow]] =
+    sql"""select id, title, frequency, next_due, lead_days, vendor, property_id from maintenance_plans
+          where active and tenant_id = $tenantId order by next_due nulls last"""
       .query[PlanRow]
       .to[List]
 
-  def exists(id: UUID): ConnectionIO[Boolean] =
-    sql"select exists(select 1 from maintenance_plans where id = $id)".query[Boolean].unique
+  def list: ConnectionIO[List[PlanRow]] = list(Tenant.DefaultId)
 
-  /** Complete a service: write a log and roll next_due forward. Returns the new next_due. */
-  def complete(planId: UUID, performedOn: LocalDate, costMinor: Option[Long]): ConnectionIO[LocalDate] =
-    for {
-      cur <- sql"select frequency, next_due from maintenance_plans where id = $planId".query[(String, LocalDate)].unique
-      next = MaintenanceService.rollNextDue(cur._2, cur._1)
-      _ <-
-        sql"insert into maintenance_logs (plan_id, performed_on, cost_minor) values ($planId, $performedOn, $costMinor)".update.run
-      _ <- sql"update maintenance_plans set next_due = $next where id = $planId".update.run
-    } yield next
+  def exists(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Boolean] =
+    sql"select exists(select 1 from maintenance_plans where id = $id and tenant_id = $tenantId)".query[Boolean].unique
 
-  def get(planId: UUID): ConnectionIO[Option[Plan]] =
-    sql"select id, frequency, next_due from maintenance_plans where id = $planId".query[Plan].option
+  /** Complete a service safely within `tenantId`; returns `None` when the plan is missing or in another tenant. */
+  def completeOpt(
+      planId: UUID,
+      performedOn: LocalDate,
+      costMinor: Option[Long],
+      tenantId: UUID
+  ): ConnectionIO[Option[LocalDate]] =
+    sql"select frequency, next_due from maintenance_plans where id = $planId and tenant_id = $tenantId"
+      .query[(String, LocalDate)]
+      .option
+      .flatMap {
+        case None => Option.empty[LocalDate].pure[ConnectionIO]
+        case Some((freq, curDue)) =>
+          val next = MaintenanceService.rollNextDue(curDue, freq)
+          for {
+            _ <-
+              sql"""insert into maintenance_logs (tenant_id, plan_id, performed_on, cost_minor)
+                    values ($tenantId, $planId, $performedOn, $costMinor)""".update.run
+            _ <-
+              sql"update maintenance_plans set next_due = $next where id = $planId and tenant_id = $tenantId".update.run
+          } yield Some(next)
+      }
 
-  /** Full plan row (title + property + next-due) — for spawning a task from a plan (F11). */
-  def findRow(id: UUID): ConnectionIO[Option[PlanRow]] =
-    sql"select id, title, frequency, next_due, lead_days, vendor, property_id from maintenance_plans where id = $id"
+  def complete(
+      planId: UUID,
+      performedOn: LocalDate,
+      costMinor: Option[Long],
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[LocalDate] =
+    completeOpt(planId, performedOn, costMinor, tenantId).flatMap {
+      case Some(next) => next.pure[ConnectionIO]
+      case None => FC.raiseError(new NoSuchElementException(s"Maintenance plan $planId not found in tenant $tenantId"))
+    }
+
+  def get(planId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[Plan]] =
+    sql"select id, frequency, next_due from maintenance_plans where id = $planId and tenant_id = $tenantId"
+      .query[Plan]
+      .option
+
+  /** Full plan row (title + property + next-due) within `tenantId` — for spawning a task from a plan (F11). */
+  def findRow(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[PlanRow]] =
+    sql"""select id, title, frequency, next_due, lead_days, vendor, property_id from maintenance_plans
+          where id = $id and tenant_id = $tenantId"""
       .query[PlanRow]
       .option
 }

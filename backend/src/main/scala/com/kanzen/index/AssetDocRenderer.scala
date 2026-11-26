@@ -11,10 +11,11 @@ import java.time.{Instant, LocalDate}
 import java.util.UUID
 
 /** F32 / NL-2 — render an asset (current state + location + attributes + lifecycle timeline) to the text the RAG index
-  * stores. The IndexConsumer calls this on every asset event, so the document always reflects current truth.
+  * stores, preserving the asset's `tenant_id`.
   */
 object AssetDocRenderer {
   private final case class Core(
+      tenantId: UUID,
       title: String,
       maker: Option[String],
       category: Option[String],
@@ -42,7 +43,7 @@ object AssetDocRenderer {
   )
 
   private def core(id: UUID): ConnectionIO[Option[Core]] =
-    sql"""select a.title, a.maker, c.name, a.vertical, a.acquisition_date, a.acquisition_cost_minor, a.acquisition_currency,
+    sql"""select a.tenant_id, a.title, a.maker, c.name, a.vertical, a.acquisition_date, a.acquisition_cost_minor, a.acquisition_currency,
                  a.ownership_status, a.condition_status, a.custody_status, a.attributes, a.notes, a.owner_id,
                  l.name, p.name, l.property_id
           from assets a
@@ -51,14 +52,13 @@ object AssetDocRenderer {
           left join properties p on p.id = l.property_id
           where a.id = $id and a.deleted_at is null""".query[Core].option
 
-  private def events(id: UUID): ConnectionIO[List[Ev]] =
+  private def events(id: UUID, tenantId: UUID): ConnectionIO[List[Ev]] =
     sql"""select type, occurred_at, cost_minor, currency, party, note from asset_events
-          where asset_id = $id order by occurred_at desc limit 50""".query[Ev].to[List]
+          where asset_id = $id and tenant_id = $tenantId order by occurred_at desc limit 50""".query[Ev].to[List]
 
   private def money(m: Option[Long], ccy: Option[String]): String =
     m.map(v => f"${ccy.getOrElse("GBP")} ${v / 100}%,d").getOrElse("—")
 
-  // flatten the JSONB attributes (registration, colour, model, mot_due, …) into "key: value" pairs
   private def attrLine(j: Json): String =
     j.asObject
       .map(
@@ -77,7 +77,7 @@ object AssetDocRenderer {
     core(id).flatMap {
       case None => Option.empty[RenderedDoc].pure[ConnectionIO]
       case Some(a) =>
-        events(id).map { evs =>
+        events(id, a.tenantId).map { evs =>
           val where = List(a.prop, a.loc).flatten match {
             case Nil => "no location on record"; case xs => xs.mkString(" · ")
           }
@@ -101,11 +101,13 @@ object AssetDocRenderer {
             )
             .mkString(" | ")
           val body = if (timeline.isEmpty) facts else s"$facts. Timeline: $timeline"
-          Some(RenderedDoc("asset", id, a.owner, a.propertyId, "household", a.title, body))
+          Some(RenderedDoc("asset", id, a.owner, a.propertyId, "household", a.title, body, a.tenantId))
         }
     }
 
-  /** All non-deleted asset ids — for the boot backfill. */
   def allIds: ConnectionIO[List[UUID]] =
     sql"select id from assets where deleted_at is null".query[UUID].to[List]
+
+  def allIdsForTenant(tenantId: UUID): ConnectionIO[List[UUID]] =
+    sql"select id from assets where deleted_at is null and tenant_id = $tenantId".query[UUID].to[List]
 }
