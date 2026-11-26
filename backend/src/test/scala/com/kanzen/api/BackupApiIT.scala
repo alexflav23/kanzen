@@ -70,4 +70,40 @@ object BackupApiIT extends IOSuite {
   test("backup is Principal-only — Manager gets 403") { xa =>
     Backup.export(xa, lorna).map(r => expect(r.left.exists(_._1.code == 403)))
   }
+
+  test(
+    "multi-tenant isolation (#3, #1) — fresh tenant exports zero demo rows, blocks cross-tenant restore, and scopes Insights + Preferences"
+  ) { xa =>
+    for {
+      demoExp <- Backup.export(xa, toby).map(_.toOption.get)
+      tidB <- com.kanzen.tenant.TenantRepo
+        .create(s"real-ws-${UUID.randomUUID().toString.take(8)}", "Real Household")
+        .transact(xa)
+      userB <- com.kanzen.identity.UserRepo
+        .createInTenant("Alex", s"alex-${tidB.toString.take(8)}@real.family", "principal", tidB)
+        .transact(xa)
+      principalB = Principal(userB.id, userB.id.toString, userB.email, "principal", None, tidB)
+      expB <- Backup.export(xa, principalB).map(_.toOption.get)
+      crossRestore <- Backup.restore(xa, principalB, RestoreReq(demoExp.archive, "full"))
+      analyticsB <- Insights.analytics(xa, principalB).map(_.toOption.get)
+      prefsSaved <- SystemStatus
+        .updatePreferences(
+          xa,
+          principalB,
+          SystemStatus.PreferencesPatchReq(300000L, 450000L, "GBP", 10, 7, List("Main Vault"))
+        )
+        .map(_.toOption.get)
+      prefsDemo <- SystemStatus.getPreferences(xa, toby).map(_.toOption.get)
+      statusB <- SystemStatus.getStatus(xa, None, devEnabled = true, principalB).map(_.toOption.get)
+    } yield expect(expB.archive.data("assets").asArray.exists(_.isEmpty)) and
+      expect(expB.archive.data("properties").asArray.exists(_.isEmpty)) and
+      expect(expB.archive.data("users").asArray.exists(_.size == 1)) and
+      expect(crossRestore.left.exists(_._1.code == 422)) and
+      expect(analyticsB.assetTotal == 0L) and
+      expect(analyticsB.lifetimeSpendMinor == 0L) and
+      expect(prefsSaved.approvalThresholdGbpMinor == 300000L) and
+      expect(prefsDemo.approvalThresholdGbpMinor == 150000L) and
+      expect(statusB.security.activeUsers == 1L) and
+      expect(statusB.integrations.size == 7)
+  }
 }

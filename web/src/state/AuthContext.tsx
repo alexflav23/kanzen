@@ -25,6 +25,8 @@ type AuthState = {
   /** Restore the real admin's session. */
   stopImpersonating: () => void;
   setToken: (t: string | null) => void;
+  /** Re-fetch `/api/me` after updating profile attributes (photo/colour). */
+  refreshMe: () => Promise<void>;
 };
 
 const TOKEN_KEY = "kanzen.token";
@@ -75,6 +77,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setTokenState(t);
   }, []);
 
+  const refreshMe = useCallback(async () => {
+    if (!token) return;
+    const m = await getMe(token);
+    setMe(m);
+  }, [token]);
+
   const signIn = useCallback(async (p: Persona) => {
     const t = await devToken(p.email, p.role);
     localStorage.setItem(TOKEN_KEY, t);
@@ -120,8 +128,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const impersonating = !!(claims?.impersonatedBy ?? me?.impersonatedBy);
 
   const value = useMemo<AuthState>(
-    () => ({ token, persona, me, role, userId, can, meLoading, impersonating, signIn, signOut, impersonate, stopImpersonating, setToken }),
-    [token, persona, me, role, userId, can, meLoading, impersonating, signIn, signOut, impersonate, stopImpersonating, setToken],
+    () => ({ token, persona, me, role, userId, can, meLoading, impersonating, signIn, signOut, impersonate, stopImpersonating, setToken, refreshMe }),
+    [token, persona, me, role, userId, can, meLoading, impersonating, signIn, signOut, impersonate, stopImpersonating, setToken, refreshMe],
   );
   return <AuthCtx.Provider value={value}>{children}</AuthCtx.Provider>;
 }

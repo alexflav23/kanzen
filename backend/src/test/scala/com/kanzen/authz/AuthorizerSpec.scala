@@ -1,5 +1,6 @@
 package com.kanzen.authz
 
+import java.util.UUID
 import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -49,5 +50,38 @@ class AuthorizerSpec extends AnyFreeSpec with Matchers {
     maintenance.canRead("asset", Some("acquisition_cost")) shouldBe false
     val asset = Map("title" -> "Royal Oak", "acquisition_cost" -> "35000", "serial" -> "ABC123")
     maintenance.filterReadable("asset", asset).keySet shouldBe Set("title", "serial")
+  }
+
+  "Per-grant property scope" - {
+    val wardian = UUID.fromString("20000000-0000-0000-0000-000000000001")
+    val singapore = UUID.fromString("20000000-0000-0000-0000-000000000002")
+
+    "restricts a grant to its listed properties while leaving unscoped grants global" in {
+      val staffWardian = Authorizer(
+        List(
+          Rule("list", None, Write, Some(Set(wardian))),
+          Rule("calendar", None, Read, None)
+        )
+      )
+      staffWardian.propertyScope("list") shouldBe Some(Set(wardian))
+      staffWardian.canInProperty(Write, "list", wardian) shouldBe true
+      staffWardian.canInProperty(Write, "list", singapore) shouldBe false
+      staffWardian.propertyScope("calendar") shouldBe None
+      staffWardian.canInProperty(Read, "calendar", singapore) shouldBe true
+    }
+
+    "composes property scopes across multiple roles (union when scoped, global if any role is global)" in {
+      val roleW = List(Rule("list", None, Write, Some(Set(wardian))))
+      val roleS = List(Rule("list", None, Write, Some(Set(singapore))))
+      val roleAll = List(Rule("list", None, Write, None))
+
+      val both = Authorizer.compose(List(roleW, roleS), Nil)
+      both.propertyScope("list") shouldBe Some(Set(wardian, singapore))
+      both.canInProperty(Write, "list", wardian) shouldBe true
+      both.canInProperty(Write, "list", singapore) shouldBe true
+
+      val globalWins = Authorizer.compose(List(roleW, roleAll), Nil)
+      globalWins.propertyScope("list") shouldBe None
+    }
   }
 }

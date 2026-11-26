@@ -130,7 +130,13 @@ object Assets {
       locationId: Option[UUID],
       attributes: Option[Json]
   )
-  final case class EditReq(title: String, maker: Option[String], categoryId: UUID, ownershipStatus: String)
+  final case class EditReq(
+      title: String,
+      maker: Option[String],
+      categoryId: UUID,
+      ownershipStatus: String,
+      attributes: Option[Json] = None
+  )
 
   private def view(a: Asset, propertyId: Option[UUID], heroUrl: Option[String]): AssetView =
     AssetView(
@@ -357,7 +363,7 @@ object Assets {
           else if (!exists) (Left(notFound): Out[AssetDetail]).pure[ConnectionIO]
           else if (!catOk) (Left(badReq("category not found")): Out[AssetDetail]).pure[ConnectionIO]
           else
-            AssetRepo.update(id, req.title.trim, req.maker, req.categoryId, req.ownershipStatus) *>
+            AssetRepo.update(id, req.title.trim, req.maker, req.categoryId, req.ownershipStatus, req.attributes) *>
               emitAsset(
                 p,
                 id,

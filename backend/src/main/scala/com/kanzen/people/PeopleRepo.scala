@@ -24,7 +24,8 @@ final case class Person(
     workPermitNo: Option[String],
     emergencyContacts: Json,
     payrollRef: Option[String],
-    notes: Option[String]
+    notes: Option[String],
+    photoDocumentId: Option[UUID] = None
 )
 
 /** F02 v2 — a Staff member's record-level scope: the person row that *is* them (`personId`, the assignee id space) +
@@ -44,7 +45,8 @@ object PeopleRepo {
 
   private val cols =
     fr"""id, user_id, name, role, jurisdiction, property_id, permit_expiry, review_due,
-         contract_type, start_date, end_date, work_permit_no, emergency_contacts, payroll_ref, notes"""
+         contract_type, start_date, end_date, work_permit_no, emergency_contacts, payroll_ref, notes,
+         coalesce(photo_document_id, (select u.photo_document_id from users u where u.id = employment_records.user_id))"""
 
   def insert(
       ownerId: UUID,
@@ -82,4 +84,14 @@ object PeopleRepo {
           where deleted_at is null and tenant_id = $tenantId and permit_expiry is not null
             and permit_expiry between current_date and current_date + make_interval(days => $withinDays)
           order by permit_expiry""").query[Person].to[List]
+
+  /** Update a person's profile photo document (and mirror onto their linked `users` row if any). */
+  def setPhoto(id: UUID, tenantId: UUID, documentId: Option[UUID]): ConnectionIO[Int] =
+    for {
+      n <-
+        sql"update employment_records set photo_document_id = $documentId where id = $id and tenant_id = $tenantId and deleted_at is null".update.run
+      _ <-
+        sql"""update users set photo_document_id = $documentId
+              where id in (select user_id from employment_records where id = $id and tenant_id = $tenantId and user_id is not null)""".update.run
+    } yield n
 }

@@ -37,6 +37,11 @@ object Backup {
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
   private val invalid: (StatusCode, ApiError) =
     (StatusCode.UnprocessableEntity, ApiError(422, "invalid_archive", "Archive failed validation."))
+  private val crossTenant: (StatusCode, ApiError) =
+    (
+      StatusCode.UnprocessableEntity,
+      ApiError(422, "cross_tenant_archive", "Archive contains foreign tenant identifiers.")
+    )
 
   private val viewA = Actions.byKey("backup:view")
   private val runA = Actions.byKey("backup:run")
@@ -47,30 +52,34 @@ object Backup {
       .forUser(p.userId, p.role)
       .flatMap(a => if (a.can(action)) q.map(Right(_): Out[A]) else (Left(forbidden): Out[A]).pure[ConnectionIO])
 
-  /** AC1 — full export: dependency-ordered sections + a manifest (counts, per-section sha256). */
+  /** AC1 — full export: dependency-ordered sections + a manifest (counts, per-section sha256), scoped to `p.tenantId`.
+    */
   def export(xa: Transactor[IO], p: Principal): IO[Out[ExportResult]] =
     principalOnly(p, runA) {
       for {
-        sections <- BackupRepo.exportAll
+        sections <- BackupRepo.exportAll(p.tenantId)
         manifest = BackupService.archiveManifest(sections)
         size = manifest.noSpaces.length.toLong + sections.values.map(_.noSpaces.length.toLong).sum
         job <- BackupRepo.recordExportJob(
           p.userId,
           manifest.hcursor.get[Json]("object_counts").getOrElse(Json.obj()),
           manifest,
-          size
+          size,
+          p.tenantId
         )
       } yield ExportResult(job, manifest, Archive(manifest, sections))
     }.transact(xa)
 
-  /** AC2 — validate: recompute section checksums + schema compat; itemised errors. */
+  /** AC2 — validate: recompute section checksums + schema compat + tenant match; itemised errors. */
   def validate(xa: Transactor[IO], p: Principal, r: ValidateReq): IO[Out[ValidateResult]] =
     principalOnly(p) {
       val (ok, errors) = BackupService.validate(r.archive.data, r.archive.manifest, BackupService.schemaVersion)
-      ValidateResult(ok, errors).pure[ConnectionIO]
+      val tenantOk = BackupRepo.rowsMatchTenant(r.archive.data, p.tenantId)
+      val allErrors = if (tenantOk) errors else errors :+ "archive contains records belonging to a different tenant"
+      ValidateResult(ok && tenantOk, allErrors).pure[ConnectionIO]
     }.transact(xa)
 
-  /** AC3 dry-run (writes nothing) / AC4 full restore (dependency order, id-preserving). */
+  /** AC3 dry-run (writes nothing) / AC4 full restore (dependency order, id-preserving, tenant-safe). */
   def restore(xa: Transactor[IO], p: Principal, r: RestoreReq): IO[Out[RestoreResult]] = {
     if (r.mode != "dry_run" && r.mode != "full") IO.pure(Left(badReq("mode must be dry_run or full")))
     else {
@@ -81,26 +90,38 @@ object Backup {
           else {
             val (ok, _) = BackupService.validate(r.archive.data, r.archive.manifest, BackupService.schemaVersion)
             if (!ok) (Left(invalid): Out[RestoreResult]).pure[ConnectionIO]
-            else if (r.mode == "dry_run") {
-              // report counts per section in dependency order; write nothing
-              val plan = BackupRepo.tables
-                .flatMap(t => r.archive.data.get(t).map(j => t -> j.asArray.map(_.size.toLong).getOrElse(0L)))
-                .toMap
-              BackupRepo
-                .recordRestoreJob(p.userId, "dry_run", plan.asJson)
-                .as(Right(RestoreResult("dry_run", Map.empty, plan)): Out[RestoreResult])
-            } else
-              for {
-                applied <- BackupRepo.tables
-                  .traverse { t =>
-                    r.archive.data.get(t) match {
-                      case Some(rows) => BackupRepo.restoreTable(t, rows).map(n => t -> n)
-                      case None => (t -> 0).pure[ConnectionIO]
-                    }
-                  }
-                  .map(_.toMap)
-                _ <- BackupRepo.recordRestoreJob(p.userId, "full", applied.asJson)
-              } yield Right(RestoreResult("full", applied, Map.empty)): Out[RestoreResult]
+            else if (!BackupRepo.rowsMatchTenant(r.archive.data, p.tenantId))
+              (Left(crossTenant): Out[RestoreResult]).pure[ConnectionIO]
+            else
+              BackupRepo.tables
+                .traverse(t =>
+                  r.archive.data
+                    .get(t)
+                    .map(rows => BackupRepo.hasCrossTenantIdCollision(t, rows, p.tenantId))
+                    .getOrElse(false.pure[ConnectionIO])
+                )
+                .flatMap { collisions =>
+                  if (collisions.exists(identity)) (Left(crossTenant): Out[RestoreResult]).pure[ConnectionIO]
+                  else if (r.mode == "dry_run") {
+                    val plan = BackupRepo.tables
+                      .flatMap(t => r.archive.data.get(t).map(j => t -> j.asArray.map(_.size.toLong).getOrElse(0L)))
+                      .toMap
+                    BackupRepo
+                      .recordRestoreJob(p.userId, "dry_run", plan.asJson, p.tenantId)
+                      .as(Right(RestoreResult("dry_run", Map.empty, plan)): Out[RestoreResult])
+                  } else
+                    for {
+                      applied <- BackupRepo.tables
+                        .traverse { t =>
+                          r.archive.data.get(t) match {
+                            case Some(rows) => BackupRepo.restoreTable(t, rows, p.tenantId).map(n => t -> n)
+                            case None => (t -> 0).pure[ConnectionIO]
+                          }
+                        }
+                        .map(_.toMap)
+                      _ <- BackupRepo.recordRestoreJob(p.userId, "full", applied.asJson, p.tenantId)
+                    } yield Right(RestoreResult("full", applied, Map.empty)): Out[RestoreResult]
+                }
           }
       } yield res
       tx.transact(xa)

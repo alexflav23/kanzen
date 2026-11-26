@@ -17,5 +17,13 @@ object Jwks {
   def inMemory(keys: Map[String, RSAPublicKey]): Jwks =
     (kid: String) => IO.pure(keys.get(kid))
 
+  /** Compose two keysets (e.g. live Cognito JWKS + local Demo Household keypair when demo mode is enabled). */
+  def orElse(primary: Jwks, fallback: Jwks): Jwks =
+    (kid: String) =>
+      primary.keyFor(kid).flatMap {
+        case found @ Some(_) => IO.pure(found)
+        case None => fallback.keyFor(kid)
+      }
+
   val empty: Jwks = inMemory(Map.empty)
 }

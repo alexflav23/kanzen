@@ -2,14 +2,29 @@ import * as stylex from "@stylexjs/stylex";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { colors, radius, fonts } from "../styles/tokens.stylex";
 import { darkTheme } from "../styles/themes/dark.stylex";
+import { kanzenTheme } from "../styles/themes/kanzen.stylex";
 
-type Mode = "light" | "dark";
-type Ctx = { theme: Mode; toggle: () => void; setTheme: (m: Mode) => void };
+export type ThemeMode = "kanzen" | "light" | "dark";
+export const THEME_MODES: readonly ThemeMode[] = ["kanzen", "light", "dark"] as const;
 
-const ThemeContext = createContext<Ctx | null>(null);
+type Ctx = {
+  theme: ThemeMode;
+  isDark: boolean;
+  toggle: () => void;
+  setTheme: (m: ThemeMode) => void;
+};
+
+const FALLBACK_CTX: Ctx = {
+  theme: "kanzen",
+  isDark: true,
+  toggle: () => {},
+  setTheme: () => {},
+};
+
+const ThemeContext = createContext<Ctx>(FALLBACK_CTX);
 const KEY = "kanzen-theme";
 
-function persist(m: Mode) {
+function persist(m: ThemeMode) {
   try {
     window.localStorage.setItem(KEY, m);
   } catch {
@@ -17,15 +32,35 @@ function persist(m: Mode) {
   }
 }
 
-function initialMode(): Mode {
-  if (typeof window === "undefined") return "light";
-  const saved = window.localStorage?.getItem(KEY);
-  if (saved === "light" || saved === "dark") return saved;
-  return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+function isThemeMode(v: string | null): v is ThemeMode {
+  return v === "kanzen" || v === "light" || v === "dark";
+}
+
+function initialMode(): ThemeMode {
+  if (typeof window === "undefined") return "kanzen";
+  try {
+    const saved = window.localStorage?.getItem(KEY) ?? null;
+    if (isThemeMode(saved)) return saved;
+  } catch {
+    /* ignore */
+  }
+  return "kanzen";
+}
+
+function nextMode(current: ThemeMode): ThemeMode {
+  const idx = THEME_MODES.indexOf(current);
+  return THEME_MODES[(idx + 1) % THEME_MODES.length];
 }
 
 const styles = stylex.create({
-  root: { minHeight: "100vh", backgroundColor: colors.bg, color: colors.ink, fontFamily: fonts.sans, fontFeatureSettings: '"ss01", "cv11"', WebkitFontSmoothing: "antialiased" },
+  root: {
+    minHeight: "100vh",
+    backgroundColor: colors.bg,
+    color: colors.ink,
+    fontFamily: fonts.sans,
+    fontFeatureSettings: '"ss01", "cv11"',
+    WebkitFontSmoothing: "antialiased",
+  },
   toggle: {
     display: "flex",
     alignItems: "center",
@@ -55,22 +90,22 @@ const styles = stylex.create({
 });
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setThemeState] = useState<Mode>(initialMode);
+  const [theme, setThemeState] = useState<ThemeMode>(initialMode);
 
-  const setTheme = useCallback((m: Mode) => {
+  const setTheme = useCallback((m: ThemeMode) => {
     setThemeState(m);
     persist(m);
   }, []);
 
   const toggle = useCallback(() => {
     setThemeState((t) => {
-      const next: Mode = t === "dark" ? "light" : "dark";
+      const next = nextMode(t);
       persist(next);
       return next;
     });
   }, []);
 
-  // ⌘D / Ctrl-D toggles the theme (matches the design prototype).
+  // ⌘D / Ctrl-D cycles through Kanzen -> Light -> Dark.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && (e.key === "d" || e.key === "D")) {
@@ -82,11 +117,19 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [toggle]);
 
-  const value = useMemo(() => ({ theme, toggle, setTheme }), [theme, toggle, setTheme]);
+  const isDark = theme === "kanzen" || theme === "dark";
+  const value = useMemo(() => ({ theme, isDark, toggle, setTheme }), [theme, isDark, toggle, setTheme]);
 
   return (
     <ThemeContext.Provider value={value}>
-      <div data-theme={theme} {...stylex.props(styles.root, theme === "dark" && darkTheme)}>
+      <div
+        data-theme={theme}
+        {...stylex.props(
+          styles.root,
+          theme === "dark" && darkTheme,
+          theme === "kanzen" && kanzenTheme,
+        )}
+      >
         {children}
       </div>
     </ThemeContext.Provider>
@@ -94,17 +137,27 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 }
 
 export function useTheme(): Ctx {
-  const ctx = useContext(ThemeContext);
-  if (!ctx) throw new Error("useTheme must be used within a ThemeProvider");
-  return ctx;
+  return useContext(ThemeContext);
 }
 
-/** Left-nav theme switch (⌘D also works). */
+const LABELS: Record<ThemeMode, string> = {
+  kanzen: "✦ Kanzen",
+  light: "☀︎ Light",
+  dark: "☾ Dark",
+};
+
+/** Left-nav theme cycle switch (⌘D also works). */
 export function ThemeToggle() {
   const { theme, toggle } = useTheme();
   return (
-    <button type="button" onClick={toggle} data-testid="theme-toggle" aria-label="Toggle light/dark theme" {...stylex.props(styles.toggle)}>
-      {theme === "dark" ? "☀︎ Light" : "☾ Dark"}
+    <button
+      type="button"
+      onClick={toggle}
+      data-testid="theme-toggle"
+      aria-label="Cycle theme (Kanzen, Light, Dark)"
+      {...stylex.props(styles.toggle)}
+    >
+      {LABELS[theme]}
       <span {...stylex.props(styles.kbd)}>⌘D</span>
     </button>
   );

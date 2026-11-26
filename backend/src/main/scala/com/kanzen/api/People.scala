@@ -4,8 +4,10 @@ import cats.effect.IO
 import cats.syntax.all._
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
+import com.kanzen.docs.DocumentRepo
 import com.kanzen.people.{Person, PeopleRepo}
 import com.kanzen.property.PropertyRepo
+import com.kanzen.s3.ObjectStore
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.postgres.implicits._
@@ -49,8 +51,10 @@ object People {
       payrollRef: Option[String],
       notes: Option[String],
       // F47 — the identity colour of the underlying login user (palette key / hex). Drives the avatar glow.
-      colour: Option[String]
+      colour: Option[String],
+      photoUrl: Option[String] = None
   )
+  final case class PhotoReq(documentId: Option[UUID])
   final case class CreateReq(
       name: String,
       role: Option[String],
@@ -64,7 +68,9 @@ object People {
   private def contacts(j: Json): List[EmergencyContact] =
     Decoder[List[EmergencyContact]].decodeJson(j).getOrElse(Nil)
 
-  private def view(p: Person, colours: Map[UUID, String]): PersonView =
+  private val PHOTO_TTL = 3600
+
+  private def view(p: Person, colours: Map[UUID, String], photos: Map[UUID, String] = Map.empty): PersonView =
     PersonView(
       p.id,
       p.userId,
@@ -81,8 +87,30 @@ object People {
       contacts(p.emergencyContacts),
       p.payrollRef,
       p.notes,
-      p.userId.flatMap(colours.get)
+      p.userId.flatMap(colours.get),
+      p.photoDocumentId.flatMap(photos.get)
     )
+
+  /** Batch-resolve presigned avatar URLs for any person rows carrying a `photoDocumentId`. */
+  private def photoUrlMap(
+      store: Option[ObjectStore],
+      xa: Transactor[IO],
+      tenantId: UUID,
+      docIds: Set[UUID]
+  ): IO[Map[UUID, String]] =
+    (store, cats.data.NonEmptyList.fromList(docIds.toList)) match {
+      case (Some(st), Some(nel)) =>
+        import doobie.util.fragments.in
+        (fr"select id, s3_key from documents where tenant_id = $tenantId and deleted_at is null and s3_key is not null and" ++ in(
+          fr"id",
+          nel
+        ))
+          .query[(UUID, String)]
+          .to[List]
+          .transact(xa)
+          .flatMap(_.traverse { case (did, key) => st.presignGet(key, PHOTO_TTL).map(did -> _) }.map(_.toMap))
+      case _ => IO.pure(Map.empty)
+    }
 
   /** Batch-fetch the F47 identity colour for each unique user_id we're about to render. One small query per request. */
   private def colourMap(ids: Set[UUID]): ConnectionIO[Map[UUID, String]] =
@@ -103,7 +131,7 @@ object People {
   private def scopedSet(p: Principal): ConnectionIO[Set[UUID]] =
     PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
 
-  def list(xa: Transactor[IO], p: Principal): IO[Out[List[PersonView]]] = {
+  def list(xa: Transactor[IO], p: Principal, store: Option[ObjectStore] = None): IO[Out[List[PersonView]]] = {
     val tx = for {
       authz <- Authz.forUser(p.userId, p.role)
       scoped <- scopedSet(p)
@@ -112,11 +140,16 @@ object People {
         else if (p.role == "staff") PeopleRepo.listForUser(p.userId)
         else PeopleRepo.list(p.tenantId).map(_.filter(_.propertyId.forall(scoped.contains)))
       colours <- colourMap(rows.flatMap(_.userId).toSet)
-    } yield if (!authz.can(Actions.byKey("person:view"))) Left(forbidden) else Right(rows.map(view(_, colours)))
-    tx.transact(xa)
+    } yield if (!authz.can(Actions.byKey("person:view"))) Left(forbidden) else Right((rows, colours))
+    tx.transact(xa).flatMap {
+      case Left(e) => IO.pure(Left(e))
+      case Right((rows, colours)) =>
+        photoUrlMap(store, xa, p.tenantId, rows.flatMap(_.photoDocumentId).toSet)
+          .map(photos => Right(rows.map(view(_, colours, photos))))
+    }
   }
 
-  def detail(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[PersonView]] = {
+  def detail(xa: Transactor[IO], p: Principal, id: UUID, store: Option[ObjectStore] = None): IO[Out[PersonView]] = {
     val tx = for {
       authz <- Authz.forUser(p.userId, p.role)
       scoped <- scopedSet(p)
@@ -129,12 +162,17 @@ object People {
           case None => Left(notFound)
           case Some(per) =>
             if (p.role == "staff") {
-              if (per.userId.contains(p.userId)) Right(view(per, colours))
+              if (per.userId.contains(p.userId)) Right((per, colours))
               else Left(forbidden) // other staff records denied (AC3)
-            } else if (per.propertyId.forall(scoped.contains)) Right(view(per, colours))
+            } else if (per.propertyId.forall(scoped.contains)) Right((per, colours))
             else Left(notFound) // out of scope — no leak
         }
-    tx.transact(xa)
+    tx.transact(xa).flatMap {
+      case Left(e) => IO.pure(Left(e))
+      case Right((per, colours)) =>
+        photoUrlMap(store, xa, p.tenantId, per.photoDocumentId.toSet)
+          .map(photos => Right(view(per, colours, photos)))
+    }
   }
 
   def create(xa: Transactor[IO], p: Principal, req: CreateReq): IO[Out[PersonView]] = {
@@ -169,7 +207,12 @@ object People {
     tx.transact(xa)
   }
 
-  def expiring(xa: Transactor[IO], p: Principal, days: Int): IO[Out[List[PersonView]]] = {
+  def expiring(
+      xa: Transactor[IO],
+      p: Principal,
+      days: Int,
+      store: Option[ObjectStore] = None
+  ): IO[Out[List[PersonView]]] = {
     val tx = for {
       authz <- Authz.forUser(p.userId, p.role)
       scoped <- scopedSet(p)
@@ -183,9 +226,44 @@ object People {
         val visible = rows.filter(per =>
           if (p.role == "staff") per.userId.contains(p.userId) else per.propertyId.forall(scoped.contains)
         )
-        Right(visible.map(view(_, colours)))
+        Right((visible, colours))
       }
-    tx.transact(xa)
+    tx.transact(xa).flatMap {
+      case Left(e) => IO.pure(Left(e))
+      case Right((visible, colours)) =>
+        photoUrlMap(store, xa, p.tenantId, visible.flatMap(_.photoDocumentId).toSet)
+          .map(photos => Right(visible.map(view(_, colours, photos))))
+    }
+  }
+
+  def setPhoto(
+      xa: Transactor[IO],
+      p: Principal,
+      id: UUID,
+      req: PhotoReq,
+      store: Option[ObjectStore] = None
+  ): IO[Out[PersonView]] = {
+    val tx: ConnectionIO[Out[Unit]] = for {
+      authz <- Authz.forUser(p.userId, p.role)
+      scoped <- scopedSet(p)
+      person <- PeopleRepo.find(id, p.tenantId)
+      docOk <- req.documentId.fold(true.pure[ConnectionIO])(did => DocumentRepo.find(did, p.tenantId).map(_.isDefined))
+      res <- person match {
+        case None => (Left(notFound): Out[Unit]).pure[ConnectionIO]
+        case Some(per) =>
+          val isSelf = per.userId.contains(p.userId)
+          val canEdit = isSelf || (authz.can(Actions.byKey("person:create")) && per.propertyId.forall(scoped.contains))
+          if (!canEdit) (Left(forbidden): Out[Unit]).pure[ConnectionIO]
+          else if (!docOk)
+            (Left((StatusCode.BadRequest, ApiError(400, "bad_request", "Document not found."))): Out[Unit])
+              .pure[ConnectionIO]
+          else PeopleRepo.setPhoto(id, p.tenantId, req.documentId).as(Right(()): Out[Unit])
+      }
+    } yield res
+    tx.transact(xa).flatMap {
+      case Left(e) => IO.pure(Left(e))
+      case Right(()) => detail(xa, p, id, store)
+    }
   }
 
   // ---- endpoints ----
@@ -225,12 +303,30 @@ object People {
       .out(jsonBody[PersonView])
       .summary("Add a person (Manager+)")
 
-  def serverEndpoints(a: Auth, xa: Transactor[IO]): List[ServerEndpoint[Any, IO]] = List(
-    listEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => list(xa, p)),
-    expiringEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (days: Int) => expiring(xa, p, days)),
-    detailEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => detail(xa, p, id)),
-    createEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: CreateReq) => create(xa, p, r))
+  val photoEndpoint: Endpoint[String, (UUID, PhotoReq), (StatusCode, ApiError), PersonView, Any] =
+    sttp.tapir.endpoint.post
+      .securityIn(auth.bearer[String]())
+      .in("api" / "people" / path[UUID]("id") / "photo")
+      .in(jsonBody[PhotoReq])
+      .errorOut(err)
+      .out(jsonBody[PersonView])
+      .summary("Set or clear a person's profile avatar photo (Manager+ or self)")
+
+  def serverEndpoints(
+      a: Auth,
+      xa: Transactor[IO],
+      store: Option[ObjectStore] = None
+  ): List[ServerEndpoint[Any, IO]] = List(
+    listEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => list(xa, p, store)),
+    expiringEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (days: Int) => expiring(xa, p, days, store)),
+    detailEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => detail(xa, p, id, store)),
+    createEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: CreateReq) => create(xa, p, r)),
+    photoEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => { case (id, r) => setPhoto(xa, p, id, r, store) })
   )
 
-  val endpoints: List[AnyEndpoint] = List(listEndpoint, expiringEndpoint, detailEndpoint, createEndpoint)
+  val endpoints: List[AnyEndpoint] = List(listEndpoint, expiringEndpoint, detailEndpoint, createEndpoint, photoEndpoint)
 }

@@ -10,7 +10,9 @@ test("Vehicles shows the seeded vehicle and only vehicles (the registry's 'vehic
   await expect(rr).toBeVisible();
   await expect(rr.getByTestId("reg-plate")).toHaveText("KA21 NZN");
   await expect(rr.getByText("MOT")).toBeVisible();
+  await expect(rr.getByText("Road tax")).toBeVisible();
   await expect(rr.getByText("Insurance")).toBeVisible();
+  await expect(rr.getByTestId("vehicle-slot-interior")).toBeVisible();
   // other verticals (watches) are filtered out — proving it's vertical-scoped, not the whole registry
   await expect(page.getByText("Royal Oak 15500ST")).toHaveCount(0);
 });
@@ -19,7 +21,7 @@ test("Vehicles shows the seeded vehicle and only vehicles (the registry's 'vehic
 // New-asset form; they round-trip to the asset's Specifications section.
 test("creating a vehicle captures typed template specs (registration) that show on its detail", async ({ page }) => {
   await page.goto("/vehicles");
-  await page.getByRole("button", { name: "New vehicle" }).click();
+  await page.getByRole("button", { name: "Add vehicle" }).click();
   await expect(page.getByTestId("new-asset")).toBeVisible();
   await expect(page.getByTestId("spec-fields")).toBeVisible(); // typed fields from the vehicle template
   const reg = `KAN ${Date.now() % 1000}`;
@@ -30,7 +32,7 @@ test("creating a vehicle captures typed template specs (registration) that show 
   await page.getByRole("button", { name: "Add asset" }).click();
   await expect(page.getByTestId("new-asset")).toHaveCount(0); // created
 
-  await page.getByText(title).click();
+  await page.getByRole("button", { name: title, exact: true }).click();
   await expect(page.getByRole("heading", { name: title })).toBeVisible();
   await expect(page.getByTestId("spec-row").filter({ hasText: reg })).toBeVisible(); // spec persisted + shown
 });

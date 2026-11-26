@@ -30,8 +30,15 @@ object UserRepo {
           returning id, display_name, email, role, status, tenant_id""".query[User].unique
 
   def linkIdentity(userId: UUID, provider: String, cognitoSub: String, emailAtLink: String): ConnectionIO[Int] =
-    sql"""insert into login_identities (user_id, provider, cognito_sub, email_at_link)
-          values ($userId, $provider, $cognitoSub, $emailAtLink)""".update.run
+    sql"""insert into login_identities (user_id, provider, cognito_sub, email_at_link, last_used_at)
+          values ($userId, $provider, $cognitoSub, $emailAtLink, now())
+          on conflict (provider, cognito_sub) do update set last_used_at = now()""".update.run
+
+  def touchIdentity(cognitoSub: String): ConnectionIO[Int] =
+    sql"update login_identities set last_used_at = now() where cognito_sub = $cognitoSub".update.run
+
+  def activateInvited(userId: UUID): ConnectionIO[Int] =
+    sql"update users set status = 'active', updated_at = now() where id = $userId and status = 'invited'".update.run
 
   def findByCognitoSub(sub: String): ConnectionIO[Option[User]] =
     sql"""select u.id, u.display_name, u.email, u.role, u.status, u.tenant_id

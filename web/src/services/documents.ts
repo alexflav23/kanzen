@@ -35,10 +35,18 @@ export type UploadReq = {
   propertyId?: string | null;
 };
 
-export function listDocuments(token: string | null, category?: string | null, q?: string | null): Promise<Document[]> {
+export function listDocuments(
+  token: string | null,
+  category?: string | null,
+  q?: string | null,
+  from?: string | null,
+  to?: string | null,
+): Promise<Document[]> {
   const params = new URLSearchParams();
   if (category) params.set("category", category);
   if (q) params.set("q", q);
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
   const qs = params.toString();
   return api(`/api/documents${qs ? `?${qs}` : ""}`, z.array(DocumentSchema), { token });
 }
@@ -65,6 +73,7 @@ export const LinkedDocSchema = z.object({
   sizeBytes: z.number().nullable(),
   url: z.string(),
   expiresInSeconds: z.number(),
+  role: z.string().nullable().optional(),
 });
 export type LinkedDoc = z.infer<typeof LinkedDocSchema>;
 
@@ -105,7 +114,7 @@ export async function uploadAndLink(
   targetType: string,
   targetId: string,
   token: string | null,
-  opts?: { category?: string; propertyId?: string | null },
+  opts?: { category?: string; propertyId?: string | null; role?: string | null },
 ): Promise<string> {
   const contentBase64 = await fileToBase64(file);
   const { document } = await uploadDocument(
@@ -118,6 +127,6 @@ export async function uploadAndLink(
     },
     token,
   );
-  await linkDocument(document.id, targetType, targetId, token);
+  await linkDocument(document.id, targetType, targetId, token, opts?.role ?? null);
   return document.id;
 }

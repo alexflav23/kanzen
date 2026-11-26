@@ -133,7 +133,7 @@ object Agent {
     ).transact(xa)
 
   def inbox(xa: Transactor[IO], p: Principal): IO[Out[InboxView]] =
-    read(p, InboxRepo.counts.map(c => InboxView(c, c.values.sum))).transact(xa)
+    read(p, InboxRepo.counts(p.tenantId).map(c => InboxView(c, c.values.sum))).transact(xa)
 
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()

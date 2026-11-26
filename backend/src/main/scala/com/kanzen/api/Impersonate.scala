@@ -53,7 +53,7 @@ object Impersonate {
           res <-
             if (!authz.can(Level.Admin, "*")) (Left(forbidden): Out[ImpersonateResult]).pure[ConnectionIO]
             else
-              target.filter(_.status == "active") match {
+              target.filter(u => u.status == "active" && u.tenantId == p.tenantId) match {
                 case None => (Left(notFound): Out[ImpersonateResult]).pure[ConnectionIO]
                 case Some(u) =>
                   val token = d.mint(u.email, u.role, Some(p.userId.toString))

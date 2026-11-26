@@ -1,6 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
 import { BrowserRouter, Link, Route, Routes, useLocation } from "react-router-dom";
 import { lazy, Suspense, type ComponentType } from "react";
+import { useIsFetching, useQuery } from "@tanstack/react-query";
 import { colors, radius } from "./styles/tokens.stylex";
 // Route-level code-splitting (perf): each page is its own chunk, so the initial bundle is small and first paint is
 // fast — the build's >500kB single-chunk warning is resolved. A named export becomes the chunk's default.
@@ -54,13 +55,16 @@ const Chat = lazy(() => named(import("./pages/Chat"), "Chat"));
 import { CommandPalette } from "./components/CommandPalette";
 import { NotificationsBell } from "./components/NotificationsBell";
 import { BootSplash } from "./components/BootSplash";
+import { KanzenCrestBadge } from "./components/KanzenCrestBadge";
+import { ThemeQuickBar } from "./components/ThemePicker";
+import { AvatarSlot } from "./components/AvatarSlot";
 import { useTheme } from "./theme/ThemeContext";
 import * as I from "./components/icons";
 import { useAuth } from "./state/AuthContext";
 import { DevLogin } from "./auth/DevLogin";
-import { CognitoLogin } from "./auth/CognitoLogin";
-import { cognitoEnabled } from "./services/cognito";
-import { PERSONAS } from "./services/auth";
+import { cognitoSignOut } from "./services/cognito";
+import { setMyPhoto } from "./services/auth";
+import { listUsers } from "./services/rbac";
 
 // F00 app shell — grouped left navigation (SPEC §5; design: input/app.jsx) + routed content.
 type NavItem = { label: string; route: string; icon: ComponentType<{ size?: number }>; external?: boolean };
@@ -137,7 +141,33 @@ const styles = stylex.create({
   topbar: { height: "56px", display: "flex", alignItems: "center", gap: "12px", padding: "0 28px", borderBottom: `1px solid ${colors.line}`, backgroundColor: colors.bgOverlay, position: "sticky", top: 0, zIndex: 10, backdropFilter: "saturate(180%) blur(20px)" },
   search: { display: "flex", alignItems: "center", gap: "8px", height: "34px", padding: "0 12px", borderRadius: "10px", backgroundColor: colors.bgSunken, color: colors.ink3, fontSize: "13px", width: "320px", cursor: "text", border: `1px solid transparent`, textAlign: "left" },
   kbd: { marginLeft: "auto", fontSize: "11px", color: colors.ink3, backgroundColor: colors.bgElev, border: `1px solid ${colors.line}`, borderRadius: "4px", padding: "1px 5px" },
-  topRight: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "8px" },
+  topRight: { marginLeft: "auto", display: "flex", alignItems: "center", gap: "10px" },
+  demoChip: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "8px",
+    padding: "4px 10px",
+    borderRadius: radius.pill,
+    border: `1px solid ${colors.line}`,
+    backgroundColor: colors.bgElev,
+    fontSize: "11.5px",
+    color: colors.ink3,
+  },
+  demoDot: {
+    width: "6px",
+    height: "6px",
+    borderRadius: "999px",
+    backgroundColor: colors.accent,
+  },
+  demoAction: {
+    border: 0,
+    background: "transparent",
+    color: colors.accent,
+    fontWeight: 600,
+    fontSize: "11.5px",
+    cursor: "pointer",
+    padding: 0,
+  },
   content: { overflowY: "auto", flex: 1 },
   page: { maxWidth: "1280px", margin: "0 auto", padding: "40px 40px 80px" },
   // impersonation banner
@@ -148,10 +178,12 @@ const styles = stylex.create({
 });
 
 const openPalette = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true }));
-const initials = (name?: string) => (name ?? "?").split(" ").map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 
 export function App() {
-  const { token } = useAuth();
+  const { token, meLoading } = useAuth();
+  const fetching = useIsFetching();
+  // Hold the cold-boot gate until /api/me + initial homepage/route queries finish settling.
+  const bootReady = !token || (!meLoading && fetching === 0);
   // F46 — the email-verification magic-link must resolve even before sign-in (it's clicked from an email in a fresh
   // browser): the token is the capability, so /verify is public.
   const onVerify = typeof window !== "undefined" && window.location.pathname === "/verify";
@@ -159,17 +191,34 @@ export function App() {
     <>
       {onVerify ? <BrowserRouter><Suspense fallback={<div {...stylex.props(styles.routeFallback)} aria-busy="true" />}><Verify /></Suspense></BrowserRouter>
         : token ? <BrowserRouter><Shell /></BrowserRouter>
-        : cognitoEnabled ? <CognitoLogin /> : <DevLogin />}
-      <BootSplash />
+        : <DevLogin />}
+      <BootSplash appReady={bootReady} />
     </>
   );
 }
 
 function Shell() {
-  const { persona, signOut, can, meLoading, me, role, impersonating, impersonate, stopImpersonating } = useAuth();
+  const { token, persona, signOut, can, meLoading, me, role, impersonating, impersonate, stopImpersonating, refreshMe } = useAuth();
   const { theme, toggle } = useTheme();
   const { pathname } = useLocation();
   const canImpersonate = !impersonating && can("*", "admin");
+  const workspaceUsersQ = useQuery({
+    queryKey: ["rbac-users", token],
+    queryFn: () => listUsers(token),
+    enabled: !!token && canImpersonate,
+  });
+  const otherUsers = (workspaceUsersQ.data ?? []).filter((u) => u.email !== me?.email);
+  const isDemoHousehold = Boolean((me?.email ?? persona?.email ?? "").endsWith("@kanzen.local"));
+
+  const handleSignOut = () => {
+    cognitoSignOut();
+    signOut();
+  };
+
+  const startRealWorkspace = () => {
+    sessionStorage.setItem("kanzen.authMode", "signup");
+    handleSignOut();
+  };
   const visible = (label: string) => {
     if (label === "Settings") return !meLoading && can("*", "admin");
     const resource = NAV_RESOURCE[label];
@@ -180,7 +229,7 @@ function Shell() {
       <div {...stylex.props(styles.app)}>
         <nav {...stylex.props(styles.sidebar)} aria-label="Primary">
           <div {...stylex.props(styles.brand)}>
-            <span {...stylex.props(styles.mark)}>完</span>
+            <KanzenCrestBadge size={26} />
             <span {...stylex.props(styles.brandName)}>Kanzen</span>
           </div>
 
@@ -208,25 +257,43 @@ function Shell() {
           <span {...stylex.props(styles.spacer)} />
 
           <div {...stylex.props(styles.account)}>
-            <span {...stylex.props(styles.avatar)}>{initials(persona?.name)}</span>
+            <AvatarSlot
+              name={me?.name ?? persona?.name ?? "Signed in"}
+              photoUrl={me?.photoUrl}
+              colour={me?.colour}
+              size={28}
+              label="Update your profile photo"
+              testId="sidebar-avatar"
+              onUploaded={async (docId) => {
+                await setMyPhoto(token, docId);
+                await refreshMe();
+              }}
+            />
             <div {...stylex.props(styles.who)}>
-              <div {...stylex.props(styles.whoName)}>{persona?.name ?? "Signed in"}</div>
+              <div {...stylex.props(styles.whoName)}>{persona?.name ?? me?.name ?? "Signed in"}</div>
               <div {...stylex.props(styles.whoRole)}>{role ?? persona?.role}</div>
             </div>
-            <button type="button" onClick={toggle} {...stylex.props(styles.iconBtn)} data-testid="theme-toggle" aria-label="Toggle light/dark theme">
-              {theme === "dark" ? <I.Sun size={15} /> : <I.Moon size={15} />}
+            <button type="button" onClick={toggle} {...stylex.props(styles.iconBtn)} data-testid="theme-toggle" aria-label="Cycle theme (Kanzen, Light, Dark)" title={`Theme: ${theme} (⌘D)`}>
+              {theme === "kanzen" ? <I.Star size={15} /> : theme === "light" ? <I.Sun size={15} /> : <I.Moon size={15} />}
             </button>
-            <button type="button" onClick={signOut} {...stylex.props(styles.signout)}>Sign out</button>
+            <button type="button" onClick={handleSignOut} {...stylex.props(styles.signout)}>Sign out</button>
           </div>
+
+          <ThemeQuickBar />
 
           {canImpersonate && (
             <div {...stylex.props(styles.impersonate)} data-testid="impersonate">
               <div {...stylex.props(styles.impersonateLabel)}>View as</div>
-              <select {...stylex.props(styles.impersonateSelect)} aria-label="Impersonate a user" value=""
-                onChange={(e) => { if (e.target.value) void impersonate(e.target.value); }}>
-                <option value="">Impersonate…</option>
-                {PERSONAS.filter((p) => p.email !== me?.email).map((p) => (
-                  <option key={p.email} value={p.email}>{p.name} ({p.role})</option>
+              <select
+                {...stylex.props(styles.impersonateSelect)}
+                aria-label="Impersonate a user"
+                value=""
+                disabled={otherUsers.length === 0}
+                onChange={(e) => { if (e.target.value) void impersonate(e.target.value); }}
+              >
+                <option value="">{otherUsers.length > 0 ? "Impersonate…" : "No other members yet"}</option>
+                {otherUsers.map((u) => (
+                  <option key={u.id} value={u.email}>{u.displayName} ({u.role})</option>
                 ))}
               </select>
             </div>
@@ -239,6 +306,16 @@ function Shell() {
               <I.Search size={14} /> <span>Search Kanzen…</span><span {...stylex.props(styles.kbd)}>⌘K</span>
             </button>
             <span {...stylex.props(styles.topRight)}>
+              {isDemoHousehold && (
+                <span {...stylex.props(styles.demoChip)} data-testid="demo-session-chip">
+                  <span {...stylex.props(styles.demoDot)} />
+                  <span>Demo household</span>
+                  <span>·</span>
+                  <button type="button" {...stylex.props(styles.demoAction)} onClick={startRealWorkspace}>
+                    Create real workspace
+                  </button>
+                </span>
+              )}
               <NotificationsBell />
             </span>
           </div>

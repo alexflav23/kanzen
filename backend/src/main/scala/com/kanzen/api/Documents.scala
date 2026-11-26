@@ -17,7 +17,7 @@ import sttp.tapir.generic.auto._
 import sttp.tapir.json.circe._
 import sttp.tapir.server.ServerEndpoint
 
-import java.time.Instant
+import java.time.{Instant, LocalDate}
 import java.util.{Base64, UUID}
 import scala.util.Try
 
@@ -70,7 +70,8 @@ object Documents {
       contentType: Option[String],
       sizeBytes: Option[Long],
       url: String,
-      expiresInSeconds: Int
+      expiresInSeconds: Int,
+      role: Option[String] = None
   )
 
   private def view(d: Document): DocumentView =
@@ -160,13 +161,16 @@ object Documents {
       xa: Transactor[IO],
       p: Principal,
       category: Option[String],
-      q: Option[String]
+      q: Option[String],
+      from: Option[LocalDate] = None,
+      to: Option[LocalDate] = None
   ): IO[Out[List[DocumentView]]] = {
     val tx = for {
       authz <- Authz.forUser(p.userId, p.role)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
       docs <-
-        if (authz.can(viewA)) DocumentRepo.list(p.tenantId, category, q) else List.empty[Document].pure[ConnectionIO]
+        if (authz.can(viewA)) DocumentRepo.list(p.tenantId, category, q, from, to)
+        else List.empty[Document].pure[ConnectionIO]
     } yield
       if (!authz.can(viewA)) Left(forbidden)
       else Right(docs.filter(d => visibleTo(p, d, scoped)).map(view))
@@ -243,24 +247,24 @@ object Documents {
       authz <- Authz.forUser(p.userId, p.role)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
       docs <-
-        if (authz.can(viewA)) DocumentRepo.documentsFor(targetType, targetId, p.tenantId)
-        else List.empty[Document].pure[ConnectionIO]
+        if (authz.can(viewA)) DocumentRepo.documentsForWithRole(targetType, targetId, p.tenantId)
+        else List.empty[(Document, Option[String])].pure[ConnectionIO]
     } yield
       if (!authz.can(viewA)) Left(forbidden)
-      else Right(docs.filter(d => visibleTo(p, d, scoped)))
+      else Right(docs.filter { case (d, _) => visibleTo(p, d, scoped) })
     tx.transact(xa).flatMap {
       case Left(e) => IO.pure(Left(e))
       case Right(docs) =>
         docs
-          .traverse(d =>
+          .traverse { case (d, linkRole) =>
             d.s3Key match {
               case Some(k) =>
                 store
                   .presignGet(k, PRESIGN_TTL)
-                  .map(u => Some(LinkedDoc(d.id, d.name, d.contentType, d.sizeBytes, u, PRESIGN_TTL)))
+                  .map(u => Some(LinkedDoc(d.id, d.name, d.contentType, d.sizeBytes, u, PRESIGN_TTL, linkRole)))
               case None => IO.pure(None)
             }
-          )
+          }
           .map(xs => Right(xs.flatten))
     }
   }
@@ -298,16 +302,23 @@ object Documents {
       .out(jsonBody[UploadResult])
       .summary("Upload a document (write-once original + sha256; dedup by checksum)")
 
-  val listEndpoint
-      : Endpoint[String, (Option[String], Option[String]), (StatusCode, ApiError), List[DocumentView], Any] =
+  val listEndpoint: Endpoint[
+    String,
+    (Option[String], Option[String], Option[LocalDate], Option[LocalDate]),
+    (StatusCode, ApiError),
+    List[DocumentView],
+    Any
+  ] =
     sttp.tapir.endpoint.get
       .securityIn(auth.bearer[String]())
       .in("api" / "documents")
       .in(query[Option[String]]("category"))
       .in(query[Option[String]]("q"))
+      .in(query[Option[LocalDate]]("from"))
+      .in(query[Option[LocalDate]]("to"))
       .errorOut(err)
       .out(jsonBody[List[DocumentView]])
-      .summary("List documents (visibility + scope filtered)")
+      .summary("List documents (visibility + scope + uploaded-date filtered)")
 
   val detailEndpoint: Endpoint[String, UUID, (StatusCode, ApiError), DocumentView, Any] =
     sttp.tapir.endpoint.get
@@ -368,7 +379,9 @@ object Documents {
 
   def serverEndpoints(a: Auth, xa: Transactor[IO], store: ObjectStore): List[ServerEndpoint[Any, IO]] = List(
     uploadEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: UploadReq) => upload(store, xa, p, r)),
-    listEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => { case (c, q) => list(xa, p, c, q) }),
+    listEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => { case (c, q, from, to) => list(xa, p, c, q, from, to) }),
     detailEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => detail(xa, p, id)),
     downloadEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => download(store, xa, p, id)),
     linkEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => { case (id, r) => addLink(xa, p, id, r) }),

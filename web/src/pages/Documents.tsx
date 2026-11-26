@@ -4,9 +4,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Card } from "../components/Card";
 import { Pill } from "../components/Pill";
-import { Plus, Search, Shield, Documents as DocIcon, Image as ImageIcon, X, External, ChevronLeft, ChevronRight } from "../components/icons";
+import { Plus, Search, Shield, Calendar as CalendarIcon, Documents as DocIcon, Image as ImageIcon, X, External, ChevronLeft, ChevronRight } from "../components/icons";
 import { documentDownloadUrl, fileToBase64, listDocuments, uploadDocument, type Document } from "../services/documents";
 import { useAuth } from "../state/AuthContext";
+import { useTheme } from "../theme/ThemeContext";
 import { Loading, EmptyState, ErrorState } from "../components/states";
 
 const CATEGORIES = ["receipt", "invoice", "warranty", "appraisal", "statement", "insurance", "service", "legal", "other"];
@@ -25,8 +26,25 @@ const styles = stylex.create({
   kpiLabel: { fontSize: "11.5px", color: colors.ink3 },
   kpiVal: { fontSize: "28px", fontWeight: 600, letterSpacing: "-0.022em", marginTop: "4px", color: colors.ink, fontVariantNumeric: "tabular-nums" },
   kpiSub: { fontSize: "11.5px", color: colors.ink3, marginTop: "4px" },
-  toolbar: { display: "flex", alignItems: "center", gap: "12px", padding: "10px 14px", border: `1px solid ${colors.line}`, borderRadius: radius.lg, backgroundColor: colors.bgElev, marginBottom: "16px" },
-  input: { border: 0, background: "transparent", padding: 0, fontSize: "14px", height: "28px", flex: 1, color: colors.ink, outline: "none" },
+  toolbarCard: { padding: "12px 16px", border: `1px solid ${colors.line}`, borderRadius: radius.lg, backgroundColor: colors.bgElev, marginBottom: "16px" },
+  toolbar: { display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" },
+  searchIcon: { color: colors.ink3, display: "inline-flex", flexShrink: 0 },
+  input: { border: 0, background: "transparent", padding: 0, fontSize: "14px", height: "28px", flex: 1, minWidth: "160px", color: colors.ink, outline: "none" },
+  dateRow: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" },
+  dateIcon: { color: colors.ink3, display: "inline-flex" },
+  dateIconActive: { color: colors.accent },
+  dateLabel: { fontSize: "12px", color: colors.ink3 },
+  dateDash: { fontSize: "12px", color: colors.ink4 },
+  dateInput: { height: "30px", padding: "0 8px", borderRadius: radius.sm, border: `1px solid ${colors.lineStrong}`, backgroundColor: colors.bgElev, color: colors.ink, fontSize: "12.5px", fontFamily: "inherit", cursor: "text" },
+  dateLight: { colorScheme: "light" },
+  dateDark: { colorScheme: "dark" },
+  clearBtn: { width: "28px", height: "28px", display: "inline-grid", placeItems: "center", borderRadius: "8px", border: 0, backgroundColor: "transparent", color: colors.ink3, cursor: "pointer" },
+  filterBar: { display: "flex", alignItems: "center", gap: "12px", marginTop: "10px", paddingTop: "10px", borderTop: `1px solid ${colors.line}`, flexWrap: "wrap" },
+  segs: { display: "flex", gap: "6px", flexWrap: "wrap" },
+  seg: { padding: "5px 11px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, cursor: "pointer", fontSize: "12.5px", color: colors.ink2, textTransform: "capitalize" },
+  segActive: { backgroundColor: colors.accent, color: colors.accentInk, borderColor: colors.accent },
+  spacer: { flex: 1 },
+  countLabel: { fontSize: "12px", color: colors.ink3, fontVariantNumeric: "tabular-nums" },
   viewToggle: { display: "inline-flex", borderRadius: radius.sm, border: `1px solid ${colors.line}`, overflow: "hidden", flexShrink: 0 },
   viewBtn: { padding: "5px 12px", border: 0, borderLeft: `1px solid ${colors.line}`, backgroundColor: colors.bg, color: colors.ink3, cursor: "pointer", fontSize: "12.5px" },
   viewBtnFirst: { borderLeft: 0 },
@@ -45,9 +63,6 @@ const styles = stylex.create({
   pager: { display: "flex", alignItems: "center", justifyContent: "flex-end", gap: "10px", marginTop: "16px" },
   pagerInfo: { fontSize: "12.5px", color: colors.ink3, fontVariantNumeric: "tabular-nums" },
   pagerBtn: { display: "inline-grid", placeItems: "center", width: "30px", height: "30px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", ":disabled": { opacity: 0.4, cursor: "default" } },
-  segs: { display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "16px" },
-  seg: { padding: "5px 11px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, cursor: "pointer", fontSize: "12.5px", color: colors.ink2, textTransform: "capitalize" },
-  segActive: { backgroundColor: colors.accent, color: colors.accentInk, borderColor: colors.accent },
   table: { width: "100%", borderCollapse: "collapse" },
   th: { textAlign: "left", fontSize: "11px", letterSpacing: "0.04em", textTransform: "uppercase", color: colors.ink3, padding: "12px 16px", borderBottom: `1px solid ${colors.line}` },
   row: { cursor: "pointer", ":hover": { backgroundColor: colors.bgSunken } },
@@ -108,17 +123,24 @@ function DocPreview({ doc, token, onClose }: { doc: Document; token: string | nu
 
 export function Documents() {
   const { token } = useAuth();
+  const { isDark } = useTheme();
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState<string | null>(null);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [preview, setPreview] = useState<Document | null>(null);
   const [dragging, setDragging] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
   const [page, setPage] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
-  useEffect(() => setPage(0), [category, search, view]); // reset paging when the view changes
+  const dateActive = Boolean(fromDate || toDate);
+  useEffect(() => setPage(0), [category, search, fromDate, toDate, view]); // reset paging when the view changes
 
-  const docsQ = useQuery({ queryKey: ["documents", category, search, token], queryFn: () => listDocuments(token, category, search) });
+  const docsQ = useQuery({
+    queryKey: ["documents", category, search, fromDate, toDate, token],
+    queryFn: () => listDocuments(token, category, search, fromDate || null, toDate || null),
+  });
   // KPI tiles reflect the whole store, independent of the active filter/search.
   const allQ = useQuery({ queryKey: ["documents", "all", token], queryFn: () => listDocuments(token, null, null) });
 
@@ -167,29 +189,80 @@ export function Documents() {
         ))}
       </div>
 
-      <div {...stylex.props(styles.toolbar)}>
-        <Search size={15} />
-        <input {...stylex.props(styles.input)} placeholder="Search documents by name…" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search documents" />
-        <div {...stylex.props(styles.viewToggle)} role="group" aria-label="View">
-          <button type="button" {...stylex.props(styles.viewBtn, styles.viewBtnFirst, view === "grid" && styles.viewBtnOn)} aria-pressed={view === "grid"} onClick={() => setView("grid")}>Grid</button>
-          <button type="button" {...stylex.props(styles.viewBtn, view === "list" && styles.viewBtnOn)} aria-pressed={view === "list"} onClick={() => setView("list")}>List</button>
+      <div {...stylex.props(styles.toolbarCard)}>
+        <div {...stylex.props(styles.toolbar)}>
+          <span {...stylex.props(styles.searchIcon)}><Search size={14} /></span>
+          <input {...stylex.props(styles.input)} placeholder="Search documents…" value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search documents" />
+          <div {...stylex.props(styles.dateRow)}>
+            <span {...stylex.props(styles.dateIcon, dateActive && styles.dateIconActive)}><CalendarIcon size={14} /></span>
+            <span {...stylex.props(styles.dateLabel)}>Uploaded</span>
+            <input
+              type="date"
+              aria-label="Uploaded from"
+              value={fromDate}
+              max={toDate || undefined}
+              onChange={(e) => setFromDate(e.target.value)}
+              {...stylex.props(styles.dateInput, isDark ? styles.dateDark : styles.dateLight)}
+            />
+            <span {...stylex.props(styles.dateDash)}>–</span>
+            <input
+              type="date"
+              aria-label="Uploaded to"
+              value={toDate}
+              min={fromDate || undefined}
+              onChange={(e) => setToDate(e.target.value)}
+              {...stylex.props(styles.dateInput, isDark ? styles.dateDark : styles.dateLight)}
+            />
+            {dateActive && (
+              <button
+                type="button"
+                {...stylex.props(styles.clearBtn)}
+                title="Clear date range"
+                aria-label="Clear date range"
+                onClick={() => { setFromDate(""); setToDate(""); }}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
+          <div {...stylex.props(styles.viewToggle)} role="group" aria-label="View">
+            <button type="button" {...stylex.props(styles.viewBtn, styles.viewBtnFirst, view === "grid" && styles.viewBtnOn)} aria-pressed={view === "grid"} onClick={() => setView("grid")}>Grid</button>
+            <button type="button" {...stylex.props(styles.viewBtn, view === "list" && styles.viewBtnOn)} aria-pressed={view === "list"} onClick={() => setView("list")}>List</button>
+          </div>
         </div>
-      </div>
-
-      <div {...stylex.props(styles.segs)}>
-        <button type="button" onClick={() => setCategory(null)} {...stylex.props(styles.seg, category === null && styles.segActive)}>All</button>
-        {CATEGORIES.map((c) => (
-          <button key={c} type="button" onClick={() => setCategory(c)} {...stylex.props(styles.seg, category === c && styles.segActive)}>{c}</button>
-        ))}
+        <div {...stylex.props(styles.filterBar)}>
+          <div {...stylex.props(styles.segs)}>
+            <button type="button" onClick={() => setCategory(null)} {...stylex.props(styles.seg, category === null && styles.segActive)}>All</button>
+            {CATEGORIES.map((c) => (
+              <button key={c} type="button" onClick={() => setCategory(c)} {...stylex.props(styles.seg, category === c && styles.segActive)}>{c}</button>
+            ))}
+          </div>
+          <span {...stylex.props(styles.spacer)} />
+          {docsQ.data && (
+            <span {...stylex.props(styles.countLabel)} data-testid="doc-count">
+              {docsQ.data.filter((d) => {
+                const day = d.createdAt.slice(0, 10);
+                if (fromDate && day < fromDate) return false;
+                if (toDate && day > toDate) return false;
+                return true;
+              }).length} of {all.length} documents
+            </span>
+          )}
+        </div>
       </div>
 
       {upload.isError && <div {...stylex.props(styles.err)} role="alert">Upload failed — try again.</div>}
 
       {docsQ.isPending ? <Loading label="Loading documents…" />
         : docsQ.isError ? <ErrorState error={docsQ.error} />
-        : docsQ.data.length === 0 ? <EmptyState title="No documents">Drag a PDF or scan here, or hit Upload, to start the evidence store.</EmptyState>
         : (() => {
-            const docs = docsQ.data;
+            const docs = docsQ.data.filter((d) => {
+              const day = d.createdAt.slice(0, 10);
+              if (fromDate && day < fromDate) return false;
+              if (toDate && day > toDate) return false;
+              return true;
+            });
+            if (docs.length === 0) return <EmptyState title="No documents">Drag a PDF or scan here, or hit Upload, to start the evidence store.</EmptyState>;
             const SIZE = view === "grid" ? 12 : 15;
             const pages = Math.max(1, Math.ceil(docs.length / SIZE));
             const cur = Math.min(page, pages - 1);

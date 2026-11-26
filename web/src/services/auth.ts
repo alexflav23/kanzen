@@ -22,7 +22,12 @@ export function devToken(email: string, role: string): Promise<string> {
 }
 
 /** F02 — one permission rule (resource/field → level), as the backend Authorizer holds it. */
-export const PermSchema = z.object({ resource: z.string(), field: z.string().nullable(), level: z.string() });
+export const PermSchema = z.object({
+  resource: z.string(),
+  field: z.string().nullable(),
+  level: z.string(),
+  propertyIds: z.array(z.string()).nullable().optional(),
+});
 export type Perm = z.infer<typeof PermSchema>;
 
 /** F01/F02 — the authenticated principal + its effective permission set + impersonation state. */
@@ -35,10 +40,15 @@ export const MeSchema = z.object({
   colour: z.string().default(""),
   permissions: z.array(PermSchema),
   impersonatedBy: z.string().nullable(),
+  photoUrl: z.string().nullable().optional(),
 });
 export type Me = z.infer<typeof MeSchema>;
 
 export const getMe = (token: string | null) => api("/api/me", MeSchema, { token });
+
+/** F01/F10 — set or clear your own profile photo document. */
+export const setMyPhoto = (token: string | null, documentId: string | null) =>
+  api("/api/me/photo", z.unknown(), { method: "PATCH", token, body: { documentId } });
 
 /** F02 — start impersonating a user (admin only); returns an act-as token. */
 const ImpersonateSchema = z.object({ token: z.string(), email: z.string(), role: z.string() });

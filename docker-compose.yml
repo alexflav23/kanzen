@@ -41,8 +41,9 @@ services:
       PERSISTENCE: "1"            # persist S3 to the volume so blobs survive LocalStack restarts too
     volumes:
       - localstack-data:/var/lib/localstack
-    # Network-internal only (the backend reaches it at localstack:4566). Browsers never hit S3 directly —
-    # blob bytes are streamed through the backend's signed /api/blobs URL.
+    # Published on +20000 host port (24566) for host-side `sbt run`; Docker backend reaches `localstack:4566`.
+    ports:
+      - "24566:4566"
     expose:
       - "4566"
 

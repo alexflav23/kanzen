@@ -41,11 +41,11 @@ object Insights {
         if (!a.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[RegistryAnalytics]).pure[ConnectionIO]
         else
           for {
-            total <- InsightsRepo.assetTotal
-            spend <- InsightsRepo.lifetimeSpendMinor
-            byCat <- InsightsRepo.valueByCategory
-            top <- InsightsRepo.topAssets(6)
-            trend <- InsightsRepo.spendByMonth
+            total <- InsightsRepo.assetTotal(p.tenantId)
+            spend <- InsightsRepo.lifetimeSpendMinor(p.tenantId)
+            byCat <- InsightsRepo.valueByCategory(p.tenantId)
+            top <- InsightsRepo.topAssets(6, p.tenantId)
+            trend <- InsightsRepo.spendByMonth(p.tenantId)
           } yield Right(
             RegistryAnalytics(
               total,

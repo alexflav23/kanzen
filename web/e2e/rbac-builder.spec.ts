@@ -29,13 +29,16 @@ test("the builder composes a permission set, toggles a grant, and previews effec
   // the scope selector appears for an allowed action
   await expect(page.getByLabel("Scope for bill:approve")).toBeVisible();
 
-  await page.screenshot({ path: "e2e/.artifacts/rbac-builder-light.png", fullPage: true });
+  await page.screenshot({ path: "e2e/.artifacts/rbac-builder-kanzen.png", fullPage: true });
 
-  // ── dark theme ──
+  // ── light + dark themes ──
+  await page.keyboard.press("Meta+d");
+  await expect(page.locator("[data-theme]").first()).toHaveAttribute("data-theme", "light");
+  await page.screenshot({ path: "e2e/.artifacts/rbac-builder-light.png", fullPage: true });
   await page.keyboard.press("Meta+d");
   await expect(page.locator("[data-theme]").first()).toHaveAttribute("data-theme", "dark");
   await page.screenshot({ path: "e2e/.artifacts/rbac-builder-dark.png", fullPage: true });
-  await page.keyboard.press("Meta+d"); // back to light
+  await page.keyboard.press("Meta+d"); // back to kanzen
 
   // ── People: effective-permissions preview renders ──
   await page.getByRole("tab", { name: "People" }).click();
@@ -60,6 +63,11 @@ test("a11y: the RBAC builder is free of serious/critical violations (light + dar
     return r.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
   };
 
+  // Verify WCAG 2.1 AA across all three themes: kanzen -> light -> dark
+  await expect(page.locator("[data-theme]").first()).toHaveAttribute("data-theme", "kanzen");
+  expect(await scan()).toEqual([]);
+  await page.keyboard.press("Meta+d");
+  await expect(page.locator("[data-theme]").first()).toHaveAttribute("data-theme", "light");
   expect(await scan()).toEqual([]);
   await page.keyboard.press("Meta+d");
   await expect(page.locator("[data-theme]").first()).toHaveAttribute("data-theme", "dark");

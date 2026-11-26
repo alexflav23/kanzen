@@ -30,6 +30,60 @@ vi.mock("../services/workspace", () => ({
   getWorkspaceStatus: vi.fn().mockResolvedValue({ connected: false, domain: null, validated: false, validationError: null }),
   connectWorkspace: vi.fn(),
 }));
+vi.mock("../services/properties", () => ({
+  listProperties: vi.fn().mockResolvedValue([
+    { id: "p-wardian", name: "Wardian", jurisdiction: "uk", defaultCurrency: "GBP", status: "active" },
+    { id: "p-sg", name: "Singapore", jurisdiction: "sg", defaultCurrency: "SGD", status: "active" },
+  ]),
+}));
+vi.mock("../services/people", () => ({
+  listPeople: vi.fn().mockResolvedValue([]),
+}));
+const updateTenantPreferences = vi.fn().mockResolvedValue({
+  approvalThresholdGbpMinor: 200000,
+  approvalThresholdSgdMinor: 250000,
+  displayCurrency: "native",
+  varianceFlagPct: 15,
+  billReminderDays: 5,
+  onepasswordVaults: ["Wardian"],
+});
+vi.mock("../services/system", () => ({
+  getSystemStatus: vi.fn().mockResolvedValue({
+    integrations: [
+      { key: "gmail", name: "Google Workspace · Gmail", status: "Not connected · 5 local mailbox(es)", state: "not_configured" },
+      { key: "calendar", name: "Google Calendar", status: "Native household calendar · 4 event(s)", state: "local" },
+      { key: "s3", name: "Document Evidence Store · S3", status: "12 document(s) stored", state: "local" },
+      { key: "cognito", name: "AWS Cognito · Identity", status: "4 active user(s)", state: "local" },
+    ],
+    runtime: {
+      tenantName: "The Carter household",
+      tenantSlug: "default",
+      environment: "local",
+      postgresVersion: "PostgreSQL 16.4",
+      schemaVersion: "Flyway v4.13.0",
+      s3Bucket: "kanzen-documents",
+      s3Region: "eu-west-1 (LocalStack)",
+      authMode: "Cognito unconfigured · Local Demo Auth",
+    },
+    security: {
+      authMode: "Cognito unconfigured · Local Demo Auth",
+      mfaPolicy: "Pending AWS Cognito pool (SRP + TOTP)",
+      activeUsers: 4,
+      linkedIdentities: 0,
+      auditEntries: 28,
+      immutableDocuments: 12,
+    },
+  }),
+  getTenantPreferences: vi.fn().mockResolvedValue({
+    approvalThresholdGbpMinor: 150000,
+    approvalThresholdSgdMinor: 250000,
+    displayCurrency: "native",
+    varianceFlagPct: 15,
+    billReminderDays: 5,
+    onepasswordVaults: ["Wardian"],
+  }),
+  updateTenantPreferences: (...args: unknown[]) => updateTenantPreferences(...args),
+}));
 
 import { Settings } from "../pages/Settings";
 import { getRoles, getPermissions, setPermission, deletePermission, createRole, deleteRole } from "../services/roles";
@@ -98,15 +152,24 @@ describe("Settings — role management", () => {
     await waitFor(() => expect(deletePermission).toHaveBeenCalledWith("t", "staff", "asset", null));
   });
 
-  it("the Integrations tab lists connected systems and the Preferences tab shows the financial policy", async () => {
+  it("the Integrations tab lists connected systems and the Preferences tab shows and saves the DB-backed financial policy", async () => {
     (getMe as Mock).mockResolvedValue(me([{ resource: "*", field: null, level: "admin" }]));
     renderSettings();
     fireEvent.click(await screen.findByRole("tab", { name: "Integrations" }));
-    expect(screen.getAllByTestId("integration-row").length).toBeGreaterThan(3);
+    await waitFor(() => expect(screen.getAllByTestId("integration-row").length).toBeGreaterThan(3));
     expect(screen.getByText("Google Calendar")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Preferences" }));
-    expect(screen.getByText("Approval threshold · UK")).toBeInTheDocument();
-    expect(screen.getByText(/Cognito/)).toBeInTheDocument(); // security policy
+    expect(await screen.findByText("Approval threshold · UK")).toBeInTheDocument();
+    expect(screen.getAllByText(/Cognito/).length).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getByLabelText("Approval threshold UK in GBP"), { target: { value: "2000" } });
+    fireEvent.click(screen.getByTestId("save-tenant-prefs"));
+    await waitFor(() =>
+      expect(updateTenantPreferences).toHaveBeenCalledWith(
+        "t",
+        expect.objectContaining({ approvalThresholdGbpMinor: 200000 }),
+      ),
+    );
   });
 
   it("a non-admin sees an administrators-only state, not the matrix", async () => {
@@ -135,5 +198,36 @@ describe("Settings — role management", () => {
     expect(screen.queryByLabelText("Delete role principal")).not.toBeInTheDocument();
     fireEvent.click(await screen.findByLabelText("Delete role Gardener"));
     await waitFor(() => expect(deleteRole).toHaveBeenCalledWith("t", "Gardener"));
+  });
+
+  it("Access & property scope cycles access level + per-grant property scope and saves staged changes", async () => {
+    (getMe as Mock).mockResolvedValue(me([{ resource: "*", field: null, level: "admin" }]));
+    renderSettings();
+    fireEvent.click(await screen.findByRole("tab", { name: "Access & property scope" }));
+    expect(await screen.findByTestId("access-scope-matrix")).toBeInTheDocument();
+
+    // Cycle staff on Lists · grocery: none → read
+    const accessBtn = await screen.findByLabelText("Access for staff on Lists · grocery");
+    fireEvent.click(accessBtn);
+    expect(accessBtn).toHaveTextContent("Read");
+
+    // Scope chip now appears as "All"; clicking cycles to "Wardian"
+    const scopeBtn = await screen.findByLabelText("Scope for staff on Lists · grocery");
+    expect(scopeBtn).toHaveTextContent("All");
+    fireEvent.click(scopeBtn);
+    expect(scopeBtn).toHaveTextContent("Wardian");
+    expect(screen.getByTestId("unsaved-perms")).toHaveTextContent("1 unsaved change");
+
+    // Save persists both the level and the property scope on the grant
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(setPermission).toHaveBeenCalledWith("t", {
+        role: "staff",
+        resource: "list",
+        field: null,
+        level: "read",
+        propertyIds: ["p-wardian"],
+      }),
+    );
   });
 });

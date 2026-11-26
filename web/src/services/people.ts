@@ -13,6 +13,7 @@ export const PersonSchema = z.object({
   reviewDue: z.string().nullable(),
   // F47 — the underlying login user's identity colour (palette key or hex). null if no user_id or no colour set.
   colour: z.string().nullable().default(null),
+  photoUrl: z.string().nullable().optional(),
 });
 export type Person = z.infer<typeof PersonSchema>;
 
@@ -41,6 +42,11 @@ export type PersonDetail = z.infer<typeof PersonDetailSchema>;
 
 export function getPerson(id: string, token: string | null): Promise<PersonDetail> {
   return api(`/api/people/${id}`, PersonDetailSchema, { token });
+}
+
+/** F10 — set or clear a person's profile avatar photo (Manager+ or self). */
+export function setPersonPhoto(id: string, token: string | null, documentId: string | null): Promise<PersonDetail> {
+  return api(`/api/people/${id}/photo`, PersonDetailSchema, { method: "POST", token, body: { documentId } });
 }
 
 export type CreatePersonReq = {

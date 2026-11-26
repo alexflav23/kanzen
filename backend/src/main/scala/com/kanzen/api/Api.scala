@@ -3,6 +3,7 @@ package com.kanzen.api
 import cats.effect.IO
 import cats.syntax.all._
 import com.kanzen.auth.{Auth, DevAuth}
+import com.kanzen.config.AppConfig
 import com.kanzen.realtime.{Realtime, RealtimeHub}
 import com.kanzen.s3.ObjectStore
 import doobie.util.transactor.Transactor
@@ -22,7 +23,8 @@ object Api {
       blobSecret: String,
       dev: Option[DevAuth],
       hub: RealtimeHub,
-      wsb: WebSocketBuilder2[IO]
+      wsb: WebSocketBuilder2[IO],
+      cfg: Option[AppConfig] = None
   ): HttpRoutes[IO] = {
     val interp = Http4sServerInterpreter[IO]()
     val mailer = new com.kanzen.mail.StubMailer(xa) // SES swaps in here (operator-gated)
@@ -32,12 +34,16 @@ object Api {
         ++ Calendar.publicServerEndpoints(xa, blobSecret)
     )
     val secured = interp.toRoutes(
-      List(Me.serverEndpoint(auth, xa), Me.colourServerEndpoint(auth, xa)) ++ Properties.serverEndpoints(auth, xa)
+      List(
+        Me.serverEndpoint(auth, xa, Some(store)),
+        Me.colourServerEndpoint(auth, xa),
+        Me.photoServerEndpoint(auth, xa)
+      ) ++ Properties.serverEndpoints(auth, xa)
         ++ Locations.serverEndpoints(auth, xa) ++ Defects.serverEndpoints(auth, xa)
         ++ Assets.serverEndpoints(auth, xa, store) ++ Valuations.serverEndpoints(auth, xa)
         ++ AssetEvents.serverEndpoints(auth, xa) ++ Provenance.serverEndpoints(auth, xa)
         ++ Templates.serverEndpoints(auth, xa) ++ Documents.serverEndpoints(auth, xa, store)
-        ++ People.serverEndpoints(auth, xa) ++ Vendors.serverEndpoints(auth, xa)
+        ++ People.serverEndpoints(auth, xa, Some(store)) ++ Vendors.serverEndpoints(auth, xa)
         ++ Bank.serverEndpoints(auth, xa) ++ Receipts.serverEndpoints(auth, xa)
         ++ Reconciliation.serverEndpoints(auth, xa) ++ Ledger.serverEndpoints(auth, xa)
         ++ Expenses.serverEndpoints(auth, xa) ++ Tax.serverEndpoints(auth, xa)
@@ -59,13 +65,15 @@ object Api {
         ++ Collections.serverEndpoints(auth, xa)
         ++ Groups.serverEndpoints(auth, xa) ++ Brands.serverEndpoints(auth, xa)
         ++ Tenants.securedServerEndpoints(auth, xa) ++ Chat.serverEndpoints(auth, xa)
+        ++ SystemStatus.serverEndpoints(auth, xa, cfg, dev.isDefined)
         ++ Workspace.serverEndpoints(auth, xa, new com.kanzen.workspace.StubWorkspaceAuth(xa)) ++ devEps
     )
     val swagger = List(
       Health.endpoint,
       Me.endpoint,
-      Me.colourEndpoint
-    ) ++ Tenants.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
+      Me.colourEndpoint,
+      Me.photoEndpoint
+    ) ++ Tenants.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
       Locations.endpoints ++ Defects.endpoints ++ Assets.endpoints ++ Valuations.endpoints ++
       AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++
       People.endpoints ++ Vendors.endpoints ++ Bank.endpoints ++ Receipts.endpoints ++ Reconciliation.endpoints ++

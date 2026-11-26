@@ -17,6 +17,8 @@ import sttp.tapir.generic.auto._
 import sttp.tapir.json.circe._
 import sttp.tapir.server.ServerEndpoint
 
+import java.util.UUID
+
 /** F02 — admin role-management: read the whole permission matrix and edit it (the "very granular permission set an
   * admin can control"). The same rules the [[Authz]] enforces everywhere are stored here; editing a rule recalibrates
   * every principal's UI on their next `/api/me`. Admin only (`*`=admin), default-deny, every change audited. The
@@ -26,8 +28,20 @@ object Roles {
   private type Out[A] = Either[(StatusCode, ApiError), A]
 
   final case class RoleDto(name: String, description: Option[String], isSystem: Boolean)
-  final case class RuleDto(role: String, resource: String, field: Option[String], level: String)
-  final case class SetRuleReq(role: String, resource: String, field: Option[String], level: String)
+  final case class RuleDto(
+      role: String,
+      resource: String,
+      field: Option[String],
+      level: String,
+      propertyIds: Option[List[UUID]] = None
+  )
+  final case class SetRuleReq(
+      role: String,
+      resource: String,
+      field: Option[String],
+      level: String,
+      propertyIds: Option[List[UUID]] = None
+  )
   final case class CreateRoleReq(name: String, description: Option[String])
   final case class ActionDto(resource: String, verb: String, minLevel: String, sensitive: Boolean)
   final case class Ok(ok: Boolean)
@@ -78,21 +92,22 @@ object Roles {
   def listRules(xa: Transactor[IO], p: Principal): IO[Out[List[RuleDto]]] =
     adminOnly(p)(
       PermissionRepo.allRules.map(rs =>
-        Right(rs.map(r => RuleDto(r.role, r.resource, r.field, r.level))): Out[List[RuleDto]]
+        Right(rs.map(r => RuleDto(r.role, r.resource, r.field, r.level, r.propertyIds))): Out[List[RuleDto]]
       )
     ).transact(xa)
 
   def setRule(xa: Transactor[IO], p: Principal, req: SetRuleReq): IO[Out[RuleDto]] =
     adminOnly(p) {
+      val scoped = req.propertyIds.map(_.distinct).filter(_.nonEmpty)
       if (!levels(req.level))
         (Left(badRequest(s"level must be one of ${levels.mkString(", ")}")): Out[RuleDto]).pure[ConnectionIO]
-      else if (isRootGrant(req.role, req.resource, req.field) && req.level != "admin")
+      else if (isRootGrant(req.role, req.resource, req.field) && (req.level != "admin" || scoped.nonEmpty))
         (Left(locked): Out[RuleDto]).pure[ConnectionIO]
       else
         PermissionRepo.roleExists(req.role).flatMap {
           case false => (Left(badRequest(s"no such role: ${req.role}")): Out[RuleDto]).pure[ConnectionIO]
           case true =>
-            PermissionRepo.upsert(req.role, req.resource, req.field, req.level) *>
+            PermissionRepo.upsert(req.role, req.resource, req.field, req.level, scoped) *>
               AuditRepo
                 .write(
                   "user",
@@ -104,11 +119,12 @@ object Roles {
                     "role" -> req.role.asJson,
                     "resource" -> req.resource.asJson,
                     "field" -> req.field.asJson,
-                    "level" -> req.level.asJson
+                    "level" -> req.level.asJson,
+                    "propertyIds" -> scoped.asJson
                   ),
                   Some(p.userId)
                 )
-                .as(Right(RuleDto(req.role, req.resource, req.field, req.level)): Out[RuleDto])
+                .as(Right(RuleDto(req.role, req.resource, req.field, req.level, scoped)): Out[RuleDto])
         }
     }.transact(xa)
 

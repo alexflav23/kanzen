@@ -55,6 +55,11 @@ vi.mock("../services/categories", () => ({
 vi.mock("../services/properties", () => ({ listProperties: vi.fn(async () => []) }));
 vi.mock("../services/collections", () => ({ listCollections: vi.fn(async () => []), addMember: vi.fn() }));
 vi.mock("../services/locations", () => ({ listLocations: vi.fn(async () => []) }));
+vi.mock("../services/documents", () => ({
+  documentsFor: vi.fn(async () => []),
+  uploadAndLink: vi.fn(async () => "doc-new"),
+  removePhoto: vi.fn(async () => ({})),
+}));
 vi.mock("../services/insights", () => ({
   // avg(67,100,33,50) = 62.5 → 63%
   getRegistryHealth: vi.fn(async () => ({ total: 3, photographedPct: 67, categorisedPct: 100, locatedPct: 33, proofPct: 50 })),
@@ -78,16 +83,22 @@ describe("Inventory", () => {
     expect(await screen.findAllByTestId("asset-card")).toHaveLength(3);
   });
 
-  it("renders bespoke vehicle cards with a reg plate + MOT/Tax/Insurance due pills", async () => {
+  it("renders stacked vehicle showcase cards with multi-angle gallery slots + reg plate + MOT/Road tax/Insurance key dates", async () => {
     (listAssets as Mock).mockResolvedValueOnce([
       v({ id: "veh1", title: "Range Rover", maker: "Land Rover", categoryId: VEHICLES,
         attributes: { registration: "KA21 NZN", colour: "Black", mot_due: "2020-01-01", insurance_due: "2099-01-01" } }),
     ]);
     renderInv({ vertical: "vehicle", label: "Vehicles" });
     const card = await screen.findByTestId("vehicle-card");
-    expect(within(card).getByTestId("vehicle-photo-cell")).toBeInTheDocument(); // hero photo area (placeholder until a photo is set)
+    expect(within(card).getByTestId("vehicle-photo-cell")).toBeInTheDocument(); // hero photo slot
+    expect(within(card).getByTestId("vehicle-slot-interior")).toHaveTextContent("Interior");
+    expect(within(card).getByTestId("vehicle-slot-rear_3_4")).toHaveTextContent("Rear 3/4");
+    expect(within(card).getByTestId("vehicle-slot-wheels")).toHaveTextContent("Wheels");
+    expect(within(card).getByTestId("vehicle-slot-reg_vin")).toHaveTextContent("Reg + VIN");
     expect(within(card).getByTestId("reg-plate")).toHaveTextContent("KA21 NZN");
-    expect(within(card).getByText(/overdue/)).toBeInTheDocument(); // MOT 2020 → overdue (danger pill)
+    expect(within(card).getByText("Expired")).toBeInTheDocument(); // MOT 2020 → Expired
+    expect(within(card).getByText("Not on file")).toBeInTheDocument(); // Road tax missing → Not on file
+    expect(within(card).getByText("Valid")).toBeInTheDocument(); // Insurance 2099 → Valid
   });
 
   it("a vertical narrows the same generic surface (Vehicles = 'vehicle' vertical)", async () => {
@@ -100,7 +111,7 @@ describe("Inventory", () => {
   it("launching create from Vehicles presets the category + a vehicle-keyed brand autocomplete", async () => {
     renderInv({ vertical: "vehicle", label: "Vehicles" });
     await screen.findAllByTestId("vehicle-card");
-    fireEvent.click(screen.getByRole("button", { name: "New vehicle" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add vehicle" }));
     const modal = await screen.findByTestId("new-asset");
     // category is preset to the vertical's category (not the first/Watches)
     expect((modal.querySelector("[aria-label='Category']") as HTMLSelectElement).value).toBe(VEHICLES);
@@ -155,7 +166,7 @@ describe("Inventory", () => {
   it("F22 — the New asset form renders typed spec fields from the vertical's template and captures them", async () => {
     renderInv({ vertical: "vehicle", label: "Vehicles" });
     await screen.findAllByTestId("vehicle-card");
-    fireEvent.click(screen.getByRole("button", { name: "New vehicle" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add vehicle" }));
     await screen.findByTestId("new-asset");
     // typed fields from the vehicle template appear under a Specifications heading
     await screen.findByTestId("spec-fields");

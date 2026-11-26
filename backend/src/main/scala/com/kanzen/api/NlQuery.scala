@@ -66,10 +66,10 @@ object NlQuery {
           (intent match {
             case NlQueryService.CountIntent(entity, filter) =>
               NlQueryRepo
-                .countAssets(filter)
+                .countAssets(filter, p.tenantId)
                 .map(n => ok(prompt, s"count:$entity", s"$n ${filter.getOrElse(entity)}(s) in the registry.", Some(n)))
             case NlQueryService.ListIntent(category) =>
-              NlQueryRepo.listAssets(category).map { rows =>
+              NlQueryRepo.listAssets(category, p.tenantId).map { rows =>
                 val noun = category.getOrElse("asset")
                 if (rows.isEmpty) ok(prompt, "list", s"No $noun found in the registry.", Some(0L))
                 else {
@@ -83,7 +83,7 @@ object NlQuery {
                 }
               }
             case NlQueryService.LastPurchaseIntent(category) =>
-              NlQueryRepo.lastPurchase(Some(category).filter(_ != "asset")).map {
+              NlQueryRepo.lastPurchase(Some(category).filter(_ != "asset"), p.tenantId).map {
                 case Some((title, date)) =>
                   ok(prompt, "last_purchase", s"Last: $title${date.map(d => s" on $d").getOrElse("")}.", None)
                 case None => ok(prompt, "last_purchase", "No matching purchase found.", None)
@@ -91,7 +91,7 @@ object NlQuery {
             case NlQueryService.WhereIsIntent(kw) =>
               if (kw.isEmpty) (Left(cannot): Out[QueryResult]).pure[ConnectionIO]
               else
-                NlQueryRepo.whereIs(kw).map {
+                NlQueryRepo.whereIs(kw, p.tenantId).map {
                   case Some((title, prop, loc)) =>
                     val where = List(prop, loc).flatten match {
                       case Nil => "no location on record"; case xs => xs.mkString(" · ")
@@ -100,7 +100,7 @@ object NlQuery {
                   case None => ok(prompt, "where_is", s"""No asset matching "$kw".""", None)
                 }
             case NlQueryService.CategoryValueIntent(cat) =>
-              NlQueryRepo.categoryValue(cat).map { case (sum, cnt) =>
+              NlQueryRepo.categoryValue(cat, p.tenantId).map { case (sum, cnt) =>
                 if (cnt == 0L) ok(prompt, "category_value", s"No $cat assets with a recorded value.", Some(0L))
                 else
                   ok(
@@ -111,7 +111,7 @@ object NlQuery {
                   )
               }
             case NlQueryService.ValueByCategoryIntent() =>
-              NlQueryRepo.valueByCategory.map { rows =>
+              NlQueryRepo.valueByCategory(p.tenantId).map { rows =>
                 val total = rows.map(_._2).sum
                 val txt =
                   if (rows.isEmpty) "No costed assets yet."
@@ -119,13 +119,13 @@ object NlQuery {
                 ok(prompt, "value_by_category", s"By category: $txt", Some(rows.size.toLong))
               }
             case NlQueryService.SpendIntent(category, monthsN) =>
-              NlQueryRepo.spendTotal(category, monthsN).map { case (sum, cnt) =>
+              NlQueryRepo.spendTotal(category, monthsN, p.tenantId).map { case (sum, cnt) =>
                 val onCat = category.map(c => s" on $c").getOrElse("")
                 val window = if (monthsN == 1) "the last month" else s"the last $monthsN months"
                 ok(prompt, "spend", s"${gbp(sum)}$onCat across $cnt approved expense(s) in $window.", Some(cnt))
               }
             case NlQueryService.DueSoonIntent(daysN) =>
-              NlQueryRepo.dueSoonCount(daysN).map { case (tasks, maint) =>
+              NlQueryRepo.dueSoonCount(daysN, p.tenantId).map { case (tasks, maint) =>
                 ok(
                   prompt,
                   "due_soon",
@@ -136,7 +136,7 @@ object NlQuery {
             case NlQueryService.ServiceDueIntent(kw) =>
               if (kw.isEmpty) (Left(cannot): Out[QueryResult]).pure[ConnectionIO]
               else
-                NlQueryRepo.serviceDueForAsset(kw).map {
+                NlQueryRepo.serviceDueForAsset(kw, p.tenantId).map {
                   case Some((title, Some(due), vendor)) =>
                     val by = vendor.map(v => s" with $v").getOrElse("")
                     ok(prompt, "service_due", s"$title is next due a service on $due$by.", None)
@@ -147,7 +147,7 @@ object NlQuery {
             case NlQueryService.InsuranceAmountIntent(kw) =>
               if (kw.isEmpty) (Left(cannot): Out[QueryResult]).pure[ConnectionIO]
               else
-                NlQueryRepo.insuranceForAsset(kw).map {
+                NlQueryRepo.insuranceForAsset(kw, p.tenantId).map {
                   case Some((title, insured, value, insurer, renewal)) =>
                     if (!insured) ok(prompt, "insurance", s"$title is recorded as not currently insured.", None)
                     else {
@@ -162,18 +162,14 @@ object NlQuery {
             case NlQueryService.LastActivityIntent(kw) =>
               if (kw.isEmpty) (Left(cannot): Out[QueryResult]).pure[ConnectionIO]
               else
-                NlQueryRepo.lastActivityForPerson(NlQueryService.stem(kw)).map {
+                NlQueryRepo.lastActivityForPerson(NlQueryService.stem(kw), p.tenantId).map {
                   case Some((title, date, isPast)) =>
                     val rel = if (isPast) s"last on record $date" else s"next scheduled $date"
                     ok(prompt, "last_activity", s"$title — $rel.", None)
                   case None => ok(prompt, "last_activity", s"""No calendar activity matching "$kw".""", None)
                 }
             case NlQueryService.Unknown(_) =>
-              // No structured intent — fall back to RAG retrieval over the indexed entity documents (NL-2).
-              // Sandbox returns the best-matching document as a titled item + a clean extract; prod synthesises
-              // over the top-K via Claude. The stored body repeats the title + is FTS-shaped, so strip the
-              // leading "Title." echo and surface the title as the item heading rather than inlining it.
-              EntityDocRepo.search(prompt, 3).map {
+              EntityDocRepo.search(prompt, 3, p.tenantId).map {
                 case Nil => Left(cannot)
                 case best :: _ =>
                   val body = best.body.stripPrefix(best.title).stripPrefix(".").stripPrefix(":").trim

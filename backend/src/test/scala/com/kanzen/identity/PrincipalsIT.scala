@@ -49,4 +49,24 @@ object PrincipalsIT extends IOSuite {
     } yield r
     prog.transact(xa).map(r => expect(r.isEmpty))
   }
+
+  test("an invited user authenticating with a Cognito sub automatically activates and links login_identities (#11)") {
+    xa =>
+      val sub = s"cognito-sub-${UUID.randomUUID()}"
+      val email = s"invited-${sub.take(12)}@carter.family"
+      val prog = for {
+        tid <- com.kanzen.tenant.TenantRepo.create(s"ws-${sub.take(8)}", "Carter Family")
+        uid <- sql"""insert into users (display_name, email, role, status, tenant_id)
+                   values ('Invited Member', $email, 'manager', 'invited', $tid)
+                   returning id""".query[UUID].unique
+        first <- Principals.resolve(Claims(sub, email, "staff"))
+        second <- Principals.resolve(Claims(sub, "changed-email@carter.family", "staff"))
+        statusAfter <- sql"select status from users where id = $uid".query[String].unique
+      } yield (uid, tid, first, second, statusAfter)
+      prog.transact(xa).map { case (uid, tid, first, second, statusAfter) =>
+        expect(statusAfter == "active") and
+          expect(first.exists(p => p.userId == uid && p.tenantId == tid && p.role == "manager")) and
+          expect(second.exists(p => p.userId == uid && p.tenantId == tid && p.role == "manager"))
+      }
+  }
 }

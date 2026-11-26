@@ -14,13 +14,22 @@ import java.util.UUID
   */
 object PermissionRepo {
   final case class RoleRow(name: String, description: Option[String], isSystem: Boolean)
-  final case class RuleRow(role: String, resource: String, field: Option[String], level: String)
+  final case class RuleRow(
+      role: String,
+      resource: String,
+      field: Option[String],
+      level: String,
+      propertyIds: Option[List[UUID]] = None
+  )
+
+  private def normPids(pids: Option[List[UUID]]): Option[List[UUID]] =
+    pids.map(_.distinct).filter(_.nonEmpty)
 
   def rulesFor(roleName: String): ConnectionIO[List[Rule]] =
-    sql"select resource, field, level from permission_rules where role_name = $roleName"
-      .query[(String, Option[String], String)]
+    sql"select resource, field, level, property_ids from permission_rules where role_name = $roleName"
+      .query[(String, Option[String], String, Option[List[UUID]])]
       .to[List]
-      .map(_.map { case (r, f, l) => Rule(r, f, Level.parse(l)) })
+      .map(_.map { case (r, f, l, pids) => Rule(r, f, Level.parse(l), normPids(pids).map(_.toSet)) })
 
   // ── F02 v2 composition (specs/F02v2-enterprise-rbac.md) ──────────────────────────────────────────
   /** The full effective role set for a user: primary `users.role` + `user_roles` + roles from every team they're in
@@ -54,10 +63,17 @@ object PermissionRepo {
     NonEmptyList.fromList(roles) match {
       case None => List.empty[List[Rule]].pure[ConnectionIO]
       case Some(nel) =>
-        (fr"select role_name, resource, field, level from permission_rules where" ++ Fragments.in(fr"role_name", nel))
-          .query[(String, String, Option[String], String)]
+        (fr"select role_name, resource, field, level, property_ids from permission_rules where" ++ Fragments.in(
+          fr"role_name",
+          nel
+        ))
+          .query[(String, String, Option[String], String, Option[List[UUID]])]
           .to[List]
-          .map(_.groupBy(_._1).values.toList.map(_.map { case (_, res, f, l) => Rule(res, f, Level.parse(l)) }))
+          .map(
+            _.groupBy(_._1).values.toList.map(
+              _.map { case (_, res, f, l, pids) => Rule(res, f, Level.parse(l), normPids(pids).map(_.toSet)) }
+            )
+          )
     }
 
   /** Action grants from the permission sets attached to any of these roles. */
@@ -82,22 +98,30 @@ object PermissionRepo {
       .map(_.map { case (n, d, s) => RoleRow(n, d, s) })
 
   def allRules: ConnectionIO[List[RuleRow]] =
-    sql"select role_name, resource, field, level from permission_rules order by role_name, resource, field nulls first"
-      .query[(String, String, Option[String], String)]
+    sql"select role_name, resource, field, level, property_ids from permission_rules order by role_name, resource, field nulls first"
+      .query[(String, String, Option[String], String, Option[List[UUID]])]
       .to[List]
-      .map(_.map { case (r, res, f, l) => RuleRow(r, res, f, l) })
+      .map(_.map { case (r, res, f, l, pids) => RuleRow(r, res, f, l, normPids(pids)) })
 
   def roleExists(role: String): ConnectionIO[Boolean] =
     sql"select exists (select 1 from roles where name = $role)".query[Boolean].unique
 
   /** Idempotent upsert of a single rule (delete-then-insert handles the NULL-distinct `field`). */
-  def upsert(role: String, resource: String, field: Option[String], level: String): ConnectionIO[Int] =
+  def upsert(
+      role: String,
+      resource: String,
+      field: Option[String],
+      level: String,
+      propertyIds: Option[List[UUID]] = None
+  ): ConnectionIO[Int] = {
+    val scoped = normPids(propertyIds)
     for {
       _ <-
         sql"delete from permission_rules where role_name = $role and resource = $resource and field is not distinct from $field".update.run
       n <-
-        sql"insert into permission_rules (role_name, resource, field, level) values ($role, $resource, $field, $level)".update.run
+        sql"insert into permission_rules (role_name, resource, field, level, property_ids) values ($role, $resource, $field, $level, $scoped)".update.run
     } yield n
+  }
 
   def delete(role: String, resource: String, field: Option[String]): ConnectionIO[Int] =
     sql"delete from permission_rules where role_name = $role and resource = $resource and field is not distinct from $field".update.run

@@ -164,7 +164,13 @@ export function getInsurance(id: string, token: string | null): Promise<Insuranc
   return api(`/api/assets/${id}/insurance`, InsuranceSchema, { token });
 }
 
-export type EditAssetReq = { title: string; maker: string | null; categoryId: string; ownershipStatus: string };
+export type EditAssetReq = {
+  title: string;
+  maker: string | null;
+  categoryId: string;
+  ownershipStatus: string;
+  attributes?: Record<string, unknown> | null;
+};
 
 /** Edit an asset's key facts (Manager+). */
 export function editAsset(id: string, token: string | null, req: EditAssetReq): Promise<AssetDetail> {

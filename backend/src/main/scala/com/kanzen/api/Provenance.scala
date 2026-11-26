@@ -63,10 +63,14 @@ object Provenance {
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
 
   def warranties(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[List[WarrantyView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[WarrantyView]]).pure[ConnectionIO]
-      else InsuranceRepo.warranties(assetId).map(ws => Right(ws.map(wview)): Out[List[WarrantyView]])
-    }
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role)
+      exists <- AssetRepo.exists(assetId, p.tenantId)
+      res <-
+        if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[WarrantyView]]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[List[WarrantyView]]).pure[ConnectionIO]
+        else InsuranceRepo.warranties(assetId).map(ws => Right(ws.map(wview)): Out[List[WarrantyView]])
+    } yield res
     tx.transact(xa)
   }
 
@@ -87,18 +91,22 @@ object Provenance {
 
   /** Insurance is Principal-only (carries `insured_value`). */
   def getInsurance(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[InsuranceView]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Level.Read, "asset", Some("insured_value")))
-        (Left(forbidden): Out[InsuranceView]).pure[ConnectionIO]
-      else
-        InsuranceRepo.get(assetId).map {
-          case Some(i) =>
-            Right(InsuranceView(i.insured, i.policyRef, i.insurer, i.insuredValueMinor, i.renewalOn)): Out[
-              InsuranceView
-            ]
-          case None => Right(InsuranceView(insured = false, None, None, None, None)): Out[InsuranceView]
-        }
-    }
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role)
+      exists <- AssetRepo.exists(assetId, p.tenantId)
+      res <-
+        if (!authz.can(Level.Read, "asset", Some("insured_value")))
+          (Left(forbidden): Out[InsuranceView]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[InsuranceView]).pure[ConnectionIO]
+        else
+          InsuranceRepo.get(assetId).map {
+            case Some(i) =>
+              Right(InsuranceView(i.insured, i.policyRef, i.insurer, i.insuredValueMinor, i.renewalOn)): Out[
+                InsuranceView
+              ]
+            case None => Right(InsuranceView(insured = false, None, None, None, None)): Out[InsuranceView]
+          }
+    } yield res
     tx.transact(xa)
   }
 
@@ -119,10 +127,14 @@ object Provenance {
 
   // ── provenance party-roles (F21) ──
   def parties(xa: Transactor[IO], p: Principal, assetId: UUID): IO[Out[List[PartyView]]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[PartyView]]).pure[ConnectionIO]
-      else AssetPartyRepo.list(assetId).map(ps => Right(ps.map(pview)): Out[List[PartyView]])
-    }
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role)
+      exists <- AssetRepo.exists(assetId, p.tenantId)
+      res <-
+        if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[PartyView]]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[List[PartyView]]).pure[ConnectionIO]
+        else AssetPartyRepo.list(assetId).map(ps => Right(ps.map(pview)): Out[List[PartyView]])
+    } yield res
     tx.transact(xa)
   }
 
@@ -155,22 +167,26 @@ object Provenance {
   }
 
   def deleteParty(xa: Transactor[IO], p: Principal, assetId: UUID, partyId: UUID): IO[Out[OkResult]] = {
-    val tx = Authz.forUser(p.userId, p.role).flatMap { authz =>
-      if (!authz.can(Actions.byKey("asset:edit"))) (Left(forbidden): Out[OkResult]).pure[ConnectionIO]
-      else
-        AssetPartyRepo.delete(partyId, assetId) *>
-          AuditRepo
-            .write(
-              "user",
-              Some(p.userId),
-              "asset.remove_party",
-              Some("asset"),
-              Some(assetId),
-              Json.obj("partyId" -> partyId.asJson),
-              Some(p.userId)
-            )
-            .as(Right(OkResult(true)): Out[OkResult])
-    }
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role)
+      exists <- AssetRepo.exists(assetId, p.tenantId)
+      res <-
+        if (!authz.can(Actions.byKey("asset:edit"))) (Left(forbidden): Out[OkResult]).pure[ConnectionIO]
+        else if (!exists) (Left(notFound): Out[OkResult]).pure[ConnectionIO]
+        else
+          AssetPartyRepo.delete(partyId, assetId) *>
+            AuditRepo
+              .write(
+                "user",
+                Some(p.userId),
+                "asset.remove_party",
+                Some("asset"),
+                Some(assetId),
+                Json.obj("partyId" -> partyId.asJson),
+                Some(p.userId)
+              )
+              .as(Right(OkResult(true)): Out[OkResult])
+    } yield res
     tx.transact(xa)
   }
 

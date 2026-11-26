@@ -16,10 +16,17 @@ export const RuleSchema = z.object({
   resource: z.string(),
   field: z.string().nullable(),
   level: z.string(),
+  propertyIds: z.array(z.string()).nullable().optional(),
 });
 export type Rule = z.infer<typeof RuleSchema>;
 
-export type RuleInput = { role: string; resource: string; field: string | null; level: string };
+export type RuleInput = {
+  role: string;
+  resource: string;
+  field: string | null;
+  level: string;
+  propertyIds?: string[] | null;
+};
 
 export const getRoles = (token: string | null) => api("/api/admin/roles", z.array(RoleSchema), { token });
 

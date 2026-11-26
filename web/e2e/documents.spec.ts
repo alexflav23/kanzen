@@ -34,3 +34,13 @@ test("uploading a PDF stores it and previews it inline (in-browser PDF viewer)",
   await page.getByRole("button", { name: "Close preview" }).click();
   await expect(page.getByTestId("doc-preview")).toBeHidden();
 });
+
+test("uploaded date range filter narrows documents and clears cleanly", async ({ page }) => {
+  await page.goto("/documents");
+  await expect(page.getByTestId("doc-card").first()).toBeVisible();
+  await expect(page.getByTestId("doc-count")).toBeVisible();
+  await page.getByLabel("Uploaded from").fill("2099-01-01");
+  await expect(page.getByTestId("doc-count")).toContainText("0 of ");
+  await page.getByRole("button", { name: "Clear date range" }).click();
+  await expect(page.getByTestId("doc-card").first()).toBeVisible();
+});

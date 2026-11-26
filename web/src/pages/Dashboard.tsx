@@ -14,6 +14,7 @@ import { Card, CardHeader, CardTitle, CardRow } from "../components/Card";
 import { AgentRibbon } from "../components/AgentRibbon";
 import { SetupBanner } from "../components/SetupBanner";
 import { Pill } from "../components/Pill";
+import { Loading } from "../components/states";
 import { Plus, ChevronRight, ArrowRight, Box } from "../components/icons";
 
 const styles = stylex.create({
@@ -129,6 +130,16 @@ export function Dashboard() {
   const properties = (props.data ?? []).slice(0, 4);
   const weekLists = (lists.data ?? []).slice(0, 4);
   const topExpenseSummary = pend.slice(0, 2).map((e) => `${fmtMoney(e.amountMinor, e.currency)} · ${e.payee ?? "—"}`).join(" · ");
+
+  const initialLoading =
+    props.isPending ||
+    events.isPending ||
+    lists.isPending ||
+    (canReview && (proposed.isPending || pendingExp.isPending || people.isPending));
+
+  if (initialLoading) {
+    return <Loading label="Preparing your household…" fullPage />;
+  }
 
   return (
     <div>

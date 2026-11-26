@@ -60,13 +60,18 @@ function VendorsView() {
 function DocumentsView() {
   const [filter, setFilter] = React.useState("all");
   const [search, setSearch] = React.useState("");
+  const [fromDate, setFromDate] = React.useState("");
+  const [toDate, setToDate] = React.useState("");
   const all = [...window.DATA.documents, ...window.INVENTORY.documents];
   const cats = ["Receipt", "Invoice", "Warranty", "Appraisal", "Statement", "Insurance", "Service", "Legal", "HR"];
   const filtered = all.filter(d => {
     if (filter !== "all" && d.category !== filter) return false;
     if (search && !d.name.toLowerCase().includes(search.toLowerCase())) return false;
+    if (fromDate && (!d.uploaded || d.uploaded < fromDate)) return false;
+    if (toDate && (!d.uploaded || d.uploaded > toDate)) return false;
     return true;
   });
+  const dateActive = fromDate || toDate;
   return (
     <div className="page fade-in" style={{ maxWidth: 1280, padding: "32px 32px 80px" }}>
       <header style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", marginBottom: 24 }}>
@@ -108,17 +113,33 @@ function DocumentsView() {
           <window.I.Search size={14} style={{ color: "var(--ink-3)" }}/>
           <input
             className="input"
-            style={{ border: 0, background: "transparent", padding: 0, height: 26 }}
+            style={{ border: 0, background: "transparent", padding: 0, height: 26, flex: 1 }}
             placeholder="Search documents…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
+          <div className="row" style={{ gap: 8 }}>
+            <window.I.Calendar size={14} style={{ color: dateActive ? "var(--accent)" : "var(--ink-3)" }}/>
+            <span className="t-small">Uploaded</span>
+            <input type="date" className="date-input" aria-label="Uploaded from" value={fromDate} max={toDate || undefined} onChange={(e) => setFromDate(e.target.value)}/>
+            <span className="t-small" style={{ color: "var(--ink-4)" }}>–</span>
+            <input type="date" className="date-input" aria-label="Uploaded to" value={toDate} min={fromDate || undefined} onChange={(e) => setToDate(e.target.value)}/>
+            {dateActive && (
+              <button className="icon-btn" style={{ width: 28, height: 28 }} title="Clear date range" onClick={() => { setFromDate(""); setToDate(""); }}>
+                <window.I.X size={13}/>
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="row" style={{ gap: 12, marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--line)", flexWrap: "wrap" }}>
           <div className="segmented">
             <button className={filter === "all" ? "active" : ""} onClick={() => setFilter("all")}>All</button>
             {cats.map(c => (
               <button key={c} className={filter === c ? "active" : ""} onClick={() => setFilter(c)}>{c}</button>
             ))}
           </div>
+          <span className="spacer"></span>
+          <span className="t-small">{filtered.length} of {all.length} documents</span>
         </div>
       </div>
 
@@ -195,28 +216,101 @@ function TasksView() {
 }
 
 function VehiclesView() {
+  const vehicles = [
+    { name: "Range Rover Velar D300", reg: "LV21 XYZ", colour: "Carpathian Grey", garage: "Wardian", mot: "2026-09-12", tax: "2026-11-01", ins: "2026-07-04" },
+    { name: "BMW iX xDrive50", reg: "SBQ 4421", colour: "Mineral White", garage: "Singapore", mot: "—", tax: "2027-02-04", ins: "2026-10-22" },
+  ];
+  const angles = ["Interior", "Rear 3/4", "Wheels", "Reg + VIN"];
+  const TODAY = new Date("2026-05-22");
+
+  function keyDate(iso) {
+    if (!iso || iso === "—") return { label: "Not on file", muted: true };
+    const days = Math.round((new Date(iso) - TODAY) / 86400000);
+    const when = window.fmtDate(iso);
+    if (days < 0) return { label: when, tag: "Expired", cls: "pill-warn" };
+    if (days <= 60) return { label: when, tag: "Due in " + days + "d", cls: "pill-warn" };
+    return { label: when, tag: "Valid", cls: "pill-positive" };
+  }
+
   return (
-    <div className="page fade-in">
-      <header style={{ marginBottom: 28 }}>
-        <div className="t-eyebrow" style={{ marginBottom: 8 }}>Registry</div>
-        <div className="t-title">Vehicles</div>
-      </header>
-      <div className="grid-2">
-        {[
-          { name: "Range Rover Velar D300", reg: "LV21 XYZ", colour: "Carpathian Grey", garage: "Wardian", mot: "2026-09-12", tax: "2026-11-01", ins: "2026-07-04" },
-          { name: "BMW iX xDrive50", reg: "SBQ 4421", colour: "Mineral White", garage: "Singapore", mot: "—", tax: "2027-02-04", ins: "2026-10-22" },
-        ].map(v => (
-          <div className="card card-pad-lg" key={v.reg}>
-            <div className="t-eyebrow" style={{ marginBottom: 14 }}>{v.garage}</div>
-            <div className="t-h2">{v.name}</div>
-            <div className="muted t-small" style={{ marginBottom: 18 }}>{v.colour}<span className="dot-sep"></span>{v.reg}</div>
-            <dl className="meta-grid" style={{ gridTemplateColumns: "100px 1fr", fontSize: 13 }}>
-              <dt>MOT</dt><dd>{v.mot}</dd>
-              <dt>Tax</dt><dd>{v.tax}</dd>
-              <dt>Insurance</dt><dd>{v.ins}</dd>
-            </dl>
+    <div className="page fade-in" style={{ maxWidth: 1280, padding: "32px 32px 80px" }}>
+      <header style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", marginBottom: 28 }}>
+        <div>
+          <div className="t-eyebrow" style={{ marginBottom: 8 }}>Registry</div>
+          <div className="t-title">Vehicles</div>
+          <div className="muted t-body" style={{ marginTop: 6 }}>
+            {vehicles.length} vehicles across both properties. Drag a photo onto any slot to build the gallery.
           </div>
-        ))}
+        </div>
+        <button className="btn btn-accent"><window.I.Plus size={14}/>Add vehicle</button>
+      </header>
+
+      <div className="col" style={{ gap: 20 }}>
+        {vehicles.map(v => {
+          const slug = v.reg.replace(/\s+/g, "-").toLowerCase();
+          const dates = [
+            { k: "MOT", ...keyDate(v.mot) },
+            { k: "Road tax", ...keyDate(v.tax) },
+            { k: "Insurance", ...keyDate(v.ins) },
+          ];
+          return (
+            <div className="card" style={{ padding: 0, overflow: "hidden" }} key={v.reg}>
+              <div className="veh-grid">
+                {/* Gallery */}
+                <div className="veh-gallery" style={{ padding: 20, background: "var(--bg-sunken)" }}>
+                  <div style={{ height: 288, marginBottom: 8 }}>
+                    <image-slot
+                      id={"veh-" + slug + "-hero"}
+                      shape="rounded"
+                      radius="12"
+                      placeholder={v.name + " — main photo"}
+                      style={{ width: "100%", height: "100%" }}
+                    ></image-slot>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
+                    {angles.map((a, i) => (
+                      <div key={i} style={{ height: 72 }}>
+                        <image-slot
+                          id={"veh-" + slug + "-" + i}
+                          shape="rounded"
+                          radius="9"
+                          placeholder={a}
+                          style={{ width: "100%", height: "100%" }}
+                        ></image-slot>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Details */}
+                <div style={{ padding: "26px 32px" }}>
+                  <div className="row" style={{ marginBottom: 14 }}>
+                    <span className="pill pill-outline"><window.I.Pin size={11}/>{v.garage}</span>
+                    <span className="pill"><window.I.Vehicle size={11}/>Vehicle</span>
+                    <span className="spacer"></span>
+                    <button className="icon-btn"><window.I.Edit size={15}/></button>
+                    <button className="icon-btn"><window.I.External size={15}/></button>
+                  </div>
+                  <div className="t-title" style={{ fontSize: 27, letterSpacing: "-0.02em", lineHeight: 1.15 }}>{v.name}</div>
+                  <div className="muted t-body" style={{ marginTop: 5, marginBottom: 24 }}>
+                    {v.colour}<span className="dot-sep"></span><span className="t-mono">{v.reg}</span>
+                  </div>
+
+                  <div className="t-eyebrow" style={{ marginBottom: 12 }}>Key dates</div>
+                  <div className="col" style={{ gap: 8 }}>
+                    {dates.map(d => (
+                      <div key={d.k} className="row" style={{ padding: "11px 14px", background: "var(--bg-sunken)", borderRadius: "var(--r-md)" }}>
+                        <span style={{ width: 96, fontSize: 12.5, color: "var(--ink-3)" }}>{d.k}</span>
+                        <span style={{ flex: 1, fontSize: 13.5, fontWeight: 500, color: d.muted ? "var(--ink-4)" : "var(--ink)" }}>{d.label}</span>
+                        {d.tag && <span className={"pill " + d.cls}><span className="pill-dot"></span>{d.tag}</span>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -373,19 +467,43 @@ function SettingsView() {
 
 function PermissionsMatrix() {
   const { roles, modules, permissions } = window.DATA;
-  const [edits, setEdits] = React.useState({});
+  const properties = window.DATA.properties.map(p => ({ id: p.id, name: p.name }));
+  const [levelEdits, setLevelEdits] = React.useState({});
+  const [scopeEdits, setScopeEdits] = React.useState({});
   const cycle = ["none", "read", "write", "admin"];
+  const key = (modId, ri) => modId + ":" + ri;
+
   function getLevel(modId, ri) {
-    return edits[modId + ":" + ri] ?? permissions[modId][ri];
-  }
-  function setLevel(modId, ri, lvl) {
-    setEdits({ ...edits, [modId + ":" + ri]: lvl });
+    return levelEdits[key(modId, ri)] ?? permissions[modId][ri];
   }
   function cycleLevel(modId, ri) {
     const cur = getLevel(modId, ri);
     const next = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
-    setLevel(modId, ri, next);
+    setLevelEdits({ ...levelEdits, [key(modId, ri)]: next });
   }
+
+  // Property scope is set on every grant, not once per role.
+  const allIds = properties.map(p => p.id);
+  const scopeCycle = [allIds, ...properties.map(p => [p.id])];
+  const sameSet = (a, b) => a.length === b.length && a.every(x => b.includes(x));
+  function defaultScope(role) {
+    if (!role.scope) return allIds;
+    const hit = properties.find(p => role.scope.toLowerCase().includes(p.name.toLowerCase()));
+    return hit ? [hit.id] : allIds;
+  }
+  function getScope(modId, ri) {
+    return scopeEdits[key(modId, ri)] ?? defaultScope(roles[ri]);
+  }
+  function cycleScope(modId, ri) {
+    const cur = getScope(modId, ri);
+    const idx = scopeCycle.findIndex(s => sameSet(s, cur));
+    const next = scopeCycle[(idx + 1) % scopeCycle.length];
+    setScopeEdits({ ...scopeEdits, [key(modId, ri)]: next });
+  }
+  const scopeLabel = (scope) => scope.length === properties.length
+    ? "All properties"
+    : scope.map(id => properties.find(p => p.id === id).name).join(" + ");
+  const changeCount = Object.keys(levelEdits).length + Object.keys(scopeEdits).length;
 
   const groups = {};
   modules.forEach(m => {
@@ -405,10 +523,10 @@ function PermissionsMatrix() {
       <div className="card card-pad-lg">
         <div className="row" style={{ marginBottom: 8 }}>
           <window.I.Lock size={16} style={{ color: "var(--accent)" }}/>
-          <div className="t-h2">Role + property scope</div>
+          <div className="t-h2">Access &amp; property scope</div>
         </div>
         <div className="muted t-body" style={{ maxWidth: 720, marginBottom: 18 }}>
-          Permissions are enforced server-side on every request. Each role has a property scope · staff are limited to their assigned property, the future Singapore lead sees only Singapore, the Manager sees everything except the Principal's private records.
+          Permissions are enforced server-side on every request. Access and property scope are set together on every grant — a role can hold full access in one property and none in another, instead of carrying one blanket scope. Click a level to cycle access; click the chip beneath it to choose which properties that grant covers.
         </div>
         <div className="row" style={{ gap: 14, flexWrap: "wrap" }}>
           {Object.entries(levelStyle).map(([k, v]) => (
@@ -428,7 +546,23 @@ function PermissionsMatrix() {
             </div>
           ))}
           <span className="spacer"></span>
-          <span className="t-small">Click any cell to cycle</span>
+          <span className="t-small">Click a level to cycle access</span>
+        </div>
+        <div className="row" style={{ gap: 16, flexWrap: "wrap", marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+          <div className="row" style={{ gap: 7 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, border: "1px solid var(--line)", color: "var(--ink-3)", padding: "2px 7px", borderRadius: 5, fontSize: 10.5, fontWeight: 500 }}>
+              <window.I.Globe size={10}/>All
+            </span>
+            <span className="t-small">Grant applies to every property</span>
+          </div>
+          <div className="row" style={{ gap: 7 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, border: "1px solid var(--line-strong)", color: "var(--ink-2)", padding: "2px 7px", borderRadius: 5, fontSize: 10.5, fontWeight: 600 }}>
+              <window.I.Pin size={10}/>Wardian
+            </span>
+            <span className="t-small">Scoped to a single property</span>
+          </div>
+          <span className="spacer"></span>
+          <span className="t-small">Click a scope chip to cycle</span>
         </div>
       </div>
 
@@ -461,7 +595,6 @@ function PermissionsMatrix() {
                       <div>
                         <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--ink)" }}>{r.name}</div>
                         <div className="t-small" style={{ fontSize: 10.5, color: "var(--ink-4)" }}>{r.person}</div>
-                        {r.scope && <div className="t-small" style={{ fontSize: 10, color: "var(--accent)" }}>{r.scope}</div>}
                       </div>
                     </div>
                   </th>
@@ -496,19 +629,42 @@ function PermissionsMatrix() {
                       {roles.map((r, ri) => {
                         const lvl = getLevel(m.id, ri);
                         const s = levelStyle[lvl];
+                        const scope = getScope(m.id, ri);
+                        const scopeAll = scope.length === properties.length;
+                        const ScopeIco = scopeAll ? window.I.Globe : window.I.Pin;
                         return (
-                          <td key={ri} style={{ padding: "10px 12px", borderBottom: "1px solid var(--line)" }}>
-                            <button
-                              onClick={() => cycleLevel(m.id, ri)}
-                              style={{
-                                background: s.bg, color: s.fg,
-                                padding: "4px 12px",
-                                borderRadius: 6,
-                                fontSize: 11.5, fontWeight: 600,
-                                border: "1px solid " + s.border,
-                                minWidth: 60, cursor: "pointer",
-                                transition: "all .15s var(--ease-out)",
-                              }}>{s.label}</button>
+                          <td key={ri} style={{ padding: "9px 12px", borderBottom: "1px solid var(--line)", verticalAlign: "top" }}>
+                            <div style={{ display: "flex", flexDirection: "column", gap: 5, alignItems: "flex-start" }}>
+                              <button
+                                onClick={() => cycleLevel(m.id, ri)}
+                                title="Click to cycle access level"
+                                style={{
+                                  background: s.bg, color: s.fg,
+                                  padding: "4px 12px",
+                                  borderRadius: 6,
+                                  fontSize: 11.5, fontWeight: 600,
+                                  border: "1px solid " + s.border,
+                                  minWidth: 62, cursor: "pointer",
+                                  transition: "all .15s var(--ease-out)",
+                                }}>{s.label}</button>
+                              {lvl !== "none" && (
+                                <button
+                                  onClick={() => cycleScope(m.id, ri)}
+                                  title={"Scope: " + scopeLabel(scope) + " · click to cycle"}
+                                  style={{
+                                    display: "inline-flex", alignItems: "center", gap: 4,
+                                    background: "transparent",
+                                    color: scopeAll ? "var(--ink-3)" : "var(--ink-2)",
+                                    padding: "2px 7px", borderRadius: 5,
+                                    fontSize: 10.5, fontWeight: scopeAll ? 500 : 600,
+                                    border: "1px solid " + (scopeAll ? "var(--line)" : "var(--line-strong)"),
+                                    cursor: "pointer", whiteSpace: "nowrap",
+                                    transition: "all .15s var(--ease-out)",
+                                  }}>
+                                  <ScopeIco size={10}/>{scopeAll ? "All" : scopeLabel(scope)}
+                                </button>
+                              )}
+                            </div>
                           </td>
                         );
                       })}
@@ -525,13 +681,13 @@ function PermissionsMatrix() {
         <div className="row">
           <window.I.Sparkle size={16} style={{ color: "var(--ink-3)" }}/>
           <div style={{ fontSize: 13, color: "var(--ink-2)" }}>
-            Property scope is independent of role. A staff member with <strong>write</strong> on Lists sees only their assigned property's lists.
+            Scope lives on the grant, not the role. A staff member can hold <strong>write</strong> on one property's Lists and no access to another's — set independently on every row.
           </div>
           <span className="spacer"></span>
-          {Object.keys(edits).length > 0 && (
+          {changeCount > 0 && (
             <>
-              <span className="t-small">{Object.keys(edits).length} unsaved change{Object.keys(edits).length === 1 ? "" : "s"}</span>
-              <button className="btn btn-ghost btn-sm" onClick={() => setEdits({})}>Reset</button>
+              <span className="t-small">{changeCount} unsaved change{changeCount === 1 ? "" : "s"}</span>
+              <button className="btn btn-ghost btn-sm" onClick={() => { setLevelEdits({}); setScopeEdits({}); }}>Reset</button>
               <button className="btn btn-accent btn-sm"><window.I.Check size={13}/>Save</button>
             </>
           )}

@@ -1,13 +1,14 @@
 import * as stylex from "@stylexjs/stylex";
 import type { ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { colors } from "../styles/tokens.stylex";
 import { Card, CardHeader, CardTitle, CardRow } from "../components/Card";
 import { Pill, type PillTone } from "../components/Pill";
 import { Alert, Check } from "../components/icons";
 import { MediaGallery } from "../components/MediaGallery";
-import { daysUntil, getPerson } from "../services/people";
+import { AvatarSlot } from "../components/AvatarSlot";
+import { daysUntil, getPerson, setPersonPhoto } from "../services/people";
 import { listProperties } from "../services/properties";
 import { useAuth } from "../state/AuthContext";
 import { ColourPicker } from "../components/ColourPicker";
@@ -33,7 +34,6 @@ const styles = stylex.create({
   empty: { padding: "18px 20px", fontSize: "13px", color: colors.ink3 },
 });
 
-const initials = (name: string) => name.split(" ").map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 const dayTone = (d: number): PillTone => (d < 0 ? "danger" : d < 30 ? "warn" : "default");
 const fmtDate = (iso: string | null) => (iso ? new Date(`${iso}T00:00:00`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "—");
 
@@ -46,7 +46,8 @@ function Row({ k, children }: { k: string; children: ReactNode }) {
 export function PersonDetail() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
-  const { token, can, userId } = useAuth();
+  const qc = useQueryClient();
+  const { token, can, userId, refreshMe } = useAuth();
   const personQ = useQuery({ queryKey: ["person", id, token], queryFn: () => getPerson(id, token) });
   const propsQ = useQuery({ queryKey: ["properties", token], queryFn: () => listProperties(token) });
   const canWrite = can("person", "write");
@@ -64,7 +65,24 @@ export function PersonDetail() {
     <div {...stylex.props(styles.page)}>
       {back}
       <div {...stylex.props(styles.head)}>
-        <span {...stylex.props(styles.avatar)}>{initials(p.name)}</span>
+        <AvatarSlot
+          name={p.name}
+          photoUrl={p.photoUrl}
+          colour={p.colour}
+          size={56}
+          label={`Update photo for ${p.name}`}
+          testId="person-avatar-slot"
+          onUploaded={
+            canWrite || (p.userId != null && p.userId === userId)
+              ? async (docId) => {
+                  await setPersonPhoto(id, token, docId);
+                  qc.invalidateQueries({ queryKey: ["person", id] });
+                  qc.invalidateQueries({ queryKey: ["people"] });
+                  if (p.userId != null && p.userId === userId) await refreshMe();
+                }
+              : undefined
+          }
+        />
         <div>
           <h1 {...stylex.props(styles.name)} data-testid="person-name">{p.name}</h1>
           <div {...stylex.props(styles.sub)}>{[p.role, p.jurisdiction?.toUpperCase(), propName].filter(Boolean).join(" · ") || "—"}</div>

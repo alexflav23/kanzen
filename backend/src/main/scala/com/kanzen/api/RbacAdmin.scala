@@ -403,9 +403,9 @@ object RbacAdmin {
 
   def listUsers(xa: Transactor[IO], p: Principal): IO[Out[List[UserDto]]] =
     adminOnly(p)(
-      RbacAdminRepo.listUsers.map(us =>
-        Right(us.map(u => UserDto(u.id, u.displayName, u.email, u.role))): Out[List[UserDto]]
-      )
+      RbacAdminRepo
+        .listUsers(p.tenantId)
+        .map(us => Right(us.map(u => UserDto(u.id, u.displayName, u.email, u.role))): Out[List[UserDto]])
     ).transact(xa)
 
   def userRoles(xa: Transactor[IO], p: Principal, userId: UUID): IO[Out[List[String]]] =
@@ -436,7 +436,7 @@ object RbacAdmin {
   def effective(xa: Transactor[IO], p: Principal, userId: UUID): IO[Out[EffectiveDto]] =
     adminOnly(p) {
       for {
-        primary <- RbacAdminRepo.primaryRoleOf(userId)
+        primary <- RbacAdminRepo.primaryRoleOf(userId, p.tenantId)
         prim = primary.getOrElse("")
         authz <- Authz.forUser(userId, prim)
         roles <- PermissionRepo.effectiveRoleNames(userId, prim)

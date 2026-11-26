@@ -47,6 +47,11 @@ export const Image = ({ size }: P) => <Base size={size}><rect x="3" y="5" width=
 export const Move = ({ size }: P) => <Base size={size}><path d="M12 4v16M4 12h16M9 7l3-3 3 3M9 17l3 3 3-3M7 9l-3 3 3 3M17 9l3 3-3 3" /></Base>;
 export const Moon = ({ size }: P) => <Base size={size}><path d="M21 13A9 9 0 1111 3a7 7 0 0010 10z" /></Base>;
 export const Sun = ({ size }: P) => <Base size={size}><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M2 12h2M20 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4" /></Base>;
+export const Edit = ({ size }: P) => <Base size={size}><path d="M4 20h4l11-11-4-4L4 16v4z" /><path d="M14 5l4 4" /></Base>;
+export const Lock = ({ size }: P) => <Base size={size}><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 018 0v4" /></Base>;
+export const Globe = ({ size }: P) => <Base size={size}><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18" /></Base>;
+export const Sparkle = ({ size }: P) => <Base size={size}><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6" /></Base>;
+export const Phone = ({ size }: P) => <Base size={size}><rect x="6" y="2" width="12" height="20" rx="3" /></Base>;
 // no design equivalent — kept as clean stroke icons in the same 1.6px style
 export const Trash = ({ size }: P) => <Base size={size}><path d="M4 7h16M9 7V5a1 1 0 011-1h4a1 1 0 011 1v2M6 7l1 13a1 1 0 001 1h8a1 1 0 001-1l1-13" /></Base>;
 export const Star = ({ size }: P) => <Base size={size}><path d="M12 3l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 18.3 6.2 21l1.1-6.5L2.6 9.8l6.5-.9z" /></Base>;

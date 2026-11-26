@@ -84,4 +84,15 @@ describe("App shell", () => {
     expect(screen.getByTestId("stop-impersonating")).toBeInTheDocument();
     expect(screen.queryByTestId("impersonate")).not.toBeInTheDocument(); // can't chain-impersonate
   });
+
+  it("renders the sidebar avatar photo slot with photoUrl when set on /api/me", async () => {
+    (getMe as Mock).mockResolvedValue({
+      ...me([{ resource: "*", field: null, level: "admin" }]),
+      name: "Lorna",
+      photoUrl: "blob://lorna-avatar",
+    });
+    renderApp();
+    const slot = await screen.findByTestId("sidebar-avatar");
+    await waitFor(() => expect(within(slot).getByRole("img", { name: "Lorna" })).toHaveAttribute("src", "blob://lorna-avatar"));
+  });
 });

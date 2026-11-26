@@ -9,22 +9,49 @@ const styles = stylex.create({
     border: `1px solid ${colors.line}`,
     borderRadius: radius.lg,
     backgroundColor: colors.bgElev,
-    padding: "40px 28px",
+    padding: "44px 28px",
     textAlign: "center",
     color: colors.ink3,
-    fontSize: "14px",
+    fontSize: "13.5px",
+  },
+  fullPage: {
+    minHeight: "58vh",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: "56px 28px",
+    textAlign: "center",
+    borderRadius: radius.lg,
+    border: `1px solid ${colors.line}`,
+    backgroundColor: colors.bgElev,
   },
   title: { fontSize: "16px", fontWeight: 600, color: colors.ink2, marginBottom: "6px" },
   detail: { fontSize: "13px", color: colors.ink3 },
-  loaderWrap: { marginBottom: "10px" },
+  loaderWrap: { marginBottom: "14px", display: "inline-grid", placeItems: "center" },
+  eyebrow: {
+    fontSize: "10.5px",
+    letterSpacing: "0.14em",
+    textTransform: "uppercase",
+    fontWeight: 600,
+    color: colors.accent,
+    marginBottom: "4px",
+  },
+  loadingLabel: {
+    fontSize: "13px",
+    color: colors.ink3,
+  },
 });
 
 /** The four data states every wired list/detail renders (DoD: loading/empty/error/forbidden). */
-export function Loading({ label = "Loading…" }: { label?: string }) {
+export function Loading({ label = "Loading…", fullPage = false }: { label?: string; fullPage?: boolean }) {
   return (
-    <div {...stylex.props(styles.panel)} role="status" aria-live="polite" data-testid="state-loading">
-      <div {...stylex.props(styles.loaderWrap)}><KanzenLoader size={52} /></div>
-      {label}
+    <div {...stylex.props(fullPage ? styles.fullPage : styles.panel)} role="status" aria-live="polite" data-testid="state-loading">
+      <div {...stylex.props(styles.loaderWrap)}>
+        <KanzenLoader size={fullPage ? 76 : 56} />
+      </div>
+      {fullPage && <div {...stylex.props(styles.eyebrow)}>Kanzen</div>}
+      <div {...stylex.props(styles.loadingLabel)}>{label}</div>
     </div>
   );
 }

@@ -24,4 +24,7 @@ build/
 
 # Playwright artifacts
 test-results/
+web/playwright-report/
+web/e2e/.auth/
+web/e2e/.artifacts/
 .claude/scheduled_tasks.lock

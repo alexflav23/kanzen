@@ -6,6 +6,7 @@ import { colors, radius } from "../styles/tokens.stylex";
 import { Card, CardHeader, CardTitle, CardRow } from "../components/Card";
 import { Pill, type PillTone } from "../components/Pill";
 import { Alert, Plus, Check, ChevronRight } from "../components/icons";
+import { Avatar } from "../components/Avatar";
 import { createPerson, daysUntil, listPeople, type Person } from "../services/people";
 import { listProperties } from "../services/properties";
 import { useAuth } from "../state/AuthContext";
@@ -40,7 +41,6 @@ const styles = stylex.create({
   ghost: { padding: "8px 14px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", fontSize: "13px" },
 });
 
-const initials = (name: string) => name.split(" ").map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 const dayTone = (d: number): PillTone => (d < 0 ? "danger" : d < 30 ? "warn" : "default");
 
 /** Compliance chips: work-permit + review countdowns (within 90 days, or always when `always`). */
@@ -140,7 +140,7 @@ export function People() {
                   </div>
                   {attention.map(({ p }) => (
                     <CardRow key={p.id} testId="attention-row">
-                      <span {...stylex.props(styles.avatar)}>{initials(p.name)}</span>
+                      <Avatar name={p.name} photoUrl={p.photoUrl} colour={p.colour} size={40} />
                       <div {...stylex.props(styles.grow)}>
                         <div {...stylex.props(styles.name)}>{p.name}</div>
                         <div {...stylex.props(styles.meta)}>{[p.role, propName(p.propertyId)].filter(Boolean).join(" · ")}</div>
@@ -158,7 +158,7 @@ export function People() {
                 const chips = complianceChips(p, true);
                 return (
                   <Link key={p.id} to={`/people/${p.id}`} {...stylex.props(styles.rowLink)} aria-label={`Open ${p.name}'s record`}>
-                    <span {...stylex.props(styles.avatar)} data-testid="person-row">{initials(p.name)}</span>
+                    <span data-testid="person-row"><Avatar name={p.name} photoUrl={p.photoUrl} colour={p.colour} size={40} /></span>
                     <div {...stylex.props(styles.grow)}>
                       <div {...stylex.props(styles.name)}>{p.name}</div>
                       <div {...stylex.props(styles.meta)}>

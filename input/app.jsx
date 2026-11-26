@@ -197,7 +197,10 @@ function App() {
             border: "1px solid var(--line)",
           }}>
             <div className="row">
-              <div className="avatar">{window.DATA.user.initials}</div>
+              <div className="avatar" style={{ padding: 0, overflow: "hidden", position: "relative" }}>
+                <span style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center" }}>{window.DATA.user.initials}</span>
+                <image-slot id="user-avatar-lorna" shape="circle" fit="cover" placeholder="" style={{ position: "relative", width: "100%", height: "100%" }}></image-slot>
+              </div>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 13, fontWeight: 500 }}>{window.DATA.user.name}</div>
                 <div className="t-small" style={{ fontSize: 11 }}>{window.DATA.user.role}</div>

@@ -38,10 +38,11 @@ object Main extends IOApp.Simple {
       blobSecret: String,
       dev: Option[DevAuth],
       hub: RealtimeHub,
-      wsb: WebSocketBuilder2[IO]
+      wsb: WebSocketBuilder2[IO],
+      cfg: AppConfig
   ): HttpApp[IO] =
     Logger.httpApp[IO](logHeaders = true, logBody = false)(
-      CORS.policy.withAllowOriginAll(Api.routes(auth, xa, store, blobSecret, dev, hub, wsb).orNotFound)
+      CORS.policy.withAllowOriginAll(Api.routes(auth, xa, store, blobSecret, dev, hub, wsb, Some(cfg)).orNotFound)
     )
 
   private def server(h: Host, p: Port, app: HttpApp[IO]) =
@@ -60,22 +61,22 @@ object Main extends IOApp.Simple {
           _ <- log.info(s"Kanzen booting (env=${cfg.env})")
           n <- Database.runMigrations(cfg.db.url, cfg.db.user, cfg.db.password)
           _ <- log.info(s"Flyway: $n migration(s) applied")
-          // Local + no real pool → ephemeral dev auth (mints + verifies its own JWTs).
-          // Otherwise JWKS empty until the HTTP-fetching Cognito JWKS lands with a pool.
+          // Demo auth stays available when env=local (or KANZEN_DEMO_MODE=true) even alongside a configured Cognito pool,
+          // so real Cognito accounts and the isolated Demo Household can coexist cleanly.
+          demoEnabled = cfg.env == "local" || sys.env.get("KANZEN_DEMO_MODE").contains("true")
           dev <-
-            if (cfg.env == "local" && cfg.cognito.issuer.isEmpty)
+            if (demoEnabled)
               DevAuth.generate(cfg.cognito.issuer, cfg.cognito.audience).map(Some(_))
             else IO.pure(None)
-          _ <- dev.traverse_(_ =>
-            log.warn("DEV AUTH ENABLED — POST /api/dev/token mints local JWTs (env=local, no Cognito pool)")
-          )
-          // Dev → in-memory keyset; a configured Cognito pool → the HTTP-fetching, caching JWKS; otherwise empty.
-          jwks <- dev match {
-            case Some(d) => IO.pure(d.jwks: Jwks)
-            case None if cfg.cognito.jwksUri.nonEmpty =>
+          _ <- dev.traverse_(_ => log.warn("DEMO AUTH ENABLED — POST /api/dev/token mints demo JWTs"))
+          // Compose Cognito HTTP JWKS (when configured) with optional Demo keyset.
+          cognitoJwks <-
+            if (cfg.cognito.jwksUri.nonEmpty)
               log.info(s"Cognito JWKS: ${cfg.cognito.jwksUri}") *> HttpJwks.http(cfg.cognito.jwksUri).widen[Jwks]
-            case None => IO.pure(Jwks.empty)
-          }
+            else IO.pure(Jwks.empty)
+          jwks = dev.fold(cognitoJwks)(d =>
+            if (cfg.cognito.jwksUri.nonEmpty) Jwks.orElse(cognitoJwks, d.jwks) else d.jwks
+          )
           p <- Port.fromInt(cfg.port).liftTo[IO](new RuntimeException(s"bad port ${cfg.port}"))
           a <- Port.fromInt(cfg.adminPort).liftTo[IO](new RuntimeException(s"bad admin port ${cfg.adminPort}"))
           // stable secret signing short-lived /api/blobs capability URLs (config so restarts don't break URLs).
@@ -100,7 +101,7 @@ object Main extends IOApp.Simple {
                 RealtimeHub.create.flatMap { hub =>
                   val auth = Auth(jwks, cfg.cognito.issuer, cfg.cognito.audience, Principals.resolver(xa))
                   val servers = (
-                    wsServer(host"0.0.0.0", p, wsb => primaryApp(auth, xa, store, blobSecret, dev, hub, wsb)),
+                    wsServer(host"0.0.0.0", p, wsb => primaryApp(auth, xa, store, blobSecret, dev, hub, wsb, cfg)),
                     server(host"0.0.0.0", a, Admin.routes.orNotFound)
                   ).tupled.useForever
                   // F34: the transactional-outbox relay runs alongside the servers (in-process consumers in sandbox;

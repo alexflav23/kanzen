@@ -17,11 +17,13 @@ vi.mock("../services/documents", () => ({
 }));
 
 import { Documents } from "../pages/Documents";
+import { ThemeProvider } from "../theme/ThemeContext";
+import { listDocuments } from "../services/documents";
 
 const renderDocs = () =>
   render(
     <QueryClientProvider client={new QueryClient()}>
-      <AuthProvider><Documents /></AuthProvider>
+      <AuthProvider><ThemeProvider><Documents /></ThemeProvider></AuthProvider>
     </QueryClientProvider>,
   );
 
@@ -59,5 +61,21 @@ describe("Documents", () => {
     fireEvent.click(cards[0]);
     expect(await screen.findByTestId("doc-preview")).toBeInTheDocument();
     expect(await screen.findByTestId("pdf-frame")).toBeInTheDocument();
+  });
+
+  it("filters by uploaded date range, updates the count label, and clears the range", async () => {
+    renderDocs();
+    await screen.findAllByTestId("doc-card");
+    expect(screen.getByTestId("doc-count")).toHaveTextContent("2 of 2 documents");
+
+    fireEvent.change(screen.getByLabelText("Uploaded from"), { target: { value: "2026-05-19" } });
+    expect(await screen.findByText("Royal Oak receipt.pdf")).toBeInTheDocument();
+    expect(screen.queryByText("Buildings insurance.pdf")).not.toBeInTheDocument();
+    expect(screen.getByTestId("doc-count")).toHaveTextContent("1 of 2 documents");
+    expect(listDocuments).toHaveBeenCalledWith("t", null, "", "2026-05-19", null);
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear date range" }));
+    expect(await screen.findAllByTestId("doc-card")).toHaveLength(2);
+    expect(screen.getByTestId("doc-count")).toHaveTextContent("2 of 2 documents");
   });
 });

@@ -34,11 +34,15 @@ object EntityDocRepo {
     * (the endpoint gate is the scope boundary); the stored owner/property/visibility columns drive scoped retrieval
     * when multi-role NL lands.
     */
-  def search(query: String, limit: Int): ConnectionIO[List[DocHit]] =
+  def search(
+      query: String,
+      limit: Int,
+      tenantId: UUID = com.kanzen.tenant.Tenant.DefaultId
+  ): ConnectionIO[List[DocHit]] =
     sql"""with q as (select replace(plainto_tsquery('english', $query)::text, ' & ', ' | ')::tsquery as tq)
           select d.entity_type, d.entity_id, d.title, d.body, ts_rank(d.fts, q.tq)
           from entity_documents d, q
-          where q.tq <> ''::tsquery and d.fts @@ q.tq
+          where d.tenant_id = $tenantId and q.tq <> ''::tsquery and d.fts @@ q.tq
           order by ts_rank(d.fts, q.tq) desc
           limit $limit""".query[DocHit].to[List]
 

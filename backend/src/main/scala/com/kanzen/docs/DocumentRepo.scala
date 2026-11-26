@@ -4,7 +4,7 @@ import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
 
-import java.time.Instant
+import java.time.{Instant, LocalDate}
 import java.util.UUID
 
 final case class Document(
@@ -57,12 +57,20 @@ object DocumentRepo {
       .query[Document]
       .option
 
-  def list(tenantId: UUID, category: Option[String], q: Option[String]): ConnectionIO[List[Document]] = {
+  def list(
+      tenantId: UUID,
+      category: Option[String],
+      q: Option[String],
+      from: Option[LocalDate] = None,
+      to: Option[LocalDate] = None
+  ): ConnectionIO[List[Document]] = {
     val conds = List(
       Some(fr"deleted_at is null"),
       Some(fr"tenant_id = $tenantId"),
       category.map(c => fr"category = $c"),
-      q.map(s => fr"name ilike ${"%" + s + "%"}")
+      q.map(s => fr"name ilike ${"%" + s + "%"}"),
+      from.map(d => fr"created_at >= ($d::date)"),
+      to.map(d => fr"created_at < ($d::date + interval '1 day')")
     ).flatten
     val where = conds.reduce((a, b) => a ++ fr"and" ++ b)
     (fr"select" ++ cols ++ fr"from documents where" ++ where ++ fr"order by created_at desc").query[Document].to[List]
@@ -73,7 +81,8 @@ object DocumentRepo {
 
   def link(documentId: UUID, targetType: String, targetId: UUID, role: Option[String]): ConnectionIO[Int] =
     sql"""insert into document_links (document_id, target_type, target_id, role)
-          values ($documentId, $targetType, $targetId, $role) on conflict do nothing""".update.run
+          values ($documentId, $targetType, $targetId, $role)
+          on conflict (document_id, target_type, target_id) do update set role = excluded.role""".update.run
 
   def unlink(documentId: UUID, targetType: String, targetId: UUID): ConnectionIO[Int] =
     sql"delete from document_links where document_id = $documentId and target_type = $targetType and target_id = $targetId".update.run
@@ -85,10 +94,25 @@ object DocumentRepo {
 
   /** The live documents attached to a target, newest first. */
   def documentsFor(targetType: String, targetId: UUID, tenantId: UUID): ConnectionIO[List[Document]] =
-    (fr"select" ++ cols ++ fr"""from documents
-          where id in (select document_id from document_links where target_type = $targetType and target_id = $targetId)
-            and tenant_id = $tenantId and deleted_at is null
-          order by created_at desc""").query[Document].to[List]
+    documentsForWithRole(targetType, targetId, tenantId).map(_.map(_._1))
+
+  /** The live documents attached to a target paired with their link role (e.g. vehicle gallery angle slots), newest
+    * first.
+    */
+  def documentsForWithRole(
+      targetType: String,
+      targetId: UUID,
+      tenantId: UUID
+  ): ConnectionIO[List[(Document, Option[String])]] =
+    sql"""select d.id, d.name, d.category, d.content_type, d.size_bytes, d.s3_key, d.sha256,
+                 d.visibility, d.source, d.property_id, d.immutable, d.created_at, dl.role
+          from documents d
+          join document_links dl on dl.document_id = d.id
+          where dl.target_type = $targetType and dl.target_id = $targetId
+            and d.tenant_id = $tenantId and d.deleted_at is null
+          order by d.created_at desc"""
+      .query[(Document, Option[String])]
+      .to[List]
 
   def targetsOf(documentId: UUID): ConnectionIO[List[(String, UUID)]] =
     sql"select target_type, target_id from document_links where document_id = $documentId"

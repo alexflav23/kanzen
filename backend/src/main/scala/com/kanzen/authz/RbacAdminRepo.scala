@@ -169,15 +169,21 @@ object RbacAdminRepo {
     sql"delete from user_roles where user_id = $userId and role_name = $role".update.run
 
   /** The primary `users.role` for a user (for the effective-permissions preview), if they have a users row. */
+  def primaryRoleOf(userId: UUID, tenantId: UUID): ConnectionIO[Option[String]] =
+    sql"select role from users where id = $userId and tenant_id = $tenantId and deleted_at is null".query[String].option
+
   def primaryRoleOf(userId: UUID): ConnectionIO[Option[String]] =
     sql"select role from users where id = $userId and deleted_at is null".query[String].option
 
   // ── users (assignment + preview targets) ──────────────────────────────────────────────────────
   final case class UserRow(id: UUID, displayName: String, email: String, role: String)
 
-  def listUsers: ConnectionIO[List[UserRow]] =
-    sql"select id, display_name, email, role from users where deleted_at is null order by display_name"
+  def listUsers(tenantId: UUID): ConnectionIO[List[UserRow]] =
+    sql"select id, display_name, email, role from users where tenant_id = $tenantId and status = 'active' and deleted_at is null order by display_name"
       .query[(UUID, String, String, String)]
       .to[List]
       .map(_.map { case (i, n, e, r) => UserRow(i, n, e, r) })
+
+  def listUsers: ConnectionIO[List[UserRow]] =
+    listUsers(com.kanzen.tenant.Tenant.DefaultId)
 }

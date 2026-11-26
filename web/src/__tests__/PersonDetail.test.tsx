@@ -47,5 +47,6 @@ describe("PersonDetail", () => {
     expect(screen.getByText(/Permit · \d+d/)).toBeInTheDocument();
     expect(screen.getByText(/renewal tracked/)).toBeInTheDocument(); // notes
     expect(screen.getByTestId("media-gallery")).toBeInTheDocument(); // HR documents
+    expect(screen.getByTestId("person-avatar-slot")).toHaveTextContent("SR"); // initials fallback when photoUrl is unset
   });
 });
