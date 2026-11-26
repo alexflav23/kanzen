@@ -1,4 +1,4 @@
-# The live URLs (DNS + certs are auto-created in the Route 53 zone — nothing manual to point).
+# Intended URLs after DNS/cert creation and a successful deployment; outputs do not prove reachability.
 output "web_url" {
   description = "The web app URL."
   value       = "https://${var.domain_name}"
@@ -10,12 +10,12 @@ output "api_url" {
 }
 
 output "api_alb_dns" {
-  description = "ALB DNS (the api record already aliases to this)."
+  description = "ALB DNS; after a successful apply the API alias is intended to target it."
   value       = aws_lb.main.dns_name
 }
 
 output "web_cloudfront_domain" {
-  description = "CloudFront domain — point the apex/web record here."
+  description = "CloudFront domain targeted by the Terraform-managed web alias."
   value       = aws_cloudfront_distribution.web.domain_name
 }
 

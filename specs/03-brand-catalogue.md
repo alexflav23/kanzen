@@ -1,5 +1,11 @@
 # Kanzen — Brand catalogue (design note)
 
+> **Implementation status (2026-08-12): implemented sandbox with unresolved
+> cross-tenant policy.** Search/record APIs, seeded brands, usage ranking, and the
+> maker picker exist. The deliberate global catalogue versus tenant-isolated usage
+> boundary must be included in the #1/#2 isolation proof and formally dispositioned
+> with the remaining taxonomy/product choices in #22/#38.
+
 Maker/brand reference data for the registry (and beyond) is a **global, server-side catalogue** — a
 shared master library that everyone contributes to and benefits from, with per-account **hot caches**
 for speed and personalised ranking. The model is MyFitnessPal's food database: a curated seed, plus
@@ -13,12 +19,13 @@ finite, well-known brand set. Curated autocomplete makes asset capture fast and 
 hardcoding it in the web bundle means it can't grow, can't be shared with the agent (F27 proposals) or
 mobile, and can't be enriched by use. A catalogue solves all of that.
 
-## Multi-tenancy direction (eventual)
-Kanzen will become multi-tenant — different family offices with **fully isolated** accounts. The brand
+## Multi-tenancy direction
+Kanzen now has a tenant model, but complete isolation is still under audit. The brand
 catalogue is the deliberate exception: it stays **global**. Every account's contributions enrich the
 one shared library; each account gets a **hot cache** of the brands it actually uses for fast,
 personalised suggestions. So: *global reference data + per-account usage*, never per-tenant copies.
-Today `owner_id` stands in for the future `account_id`/`tenant_id`.
+Legacy usage rows may still use `owner_id`; the live migration/repository and the
+tenant-isolation issues are authoritative over this design sketch.
 
 ## Data model
 - **`brands`** (global; not `owner_id`-scoped):

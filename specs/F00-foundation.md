@@ -9,7 +9,9 @@
 | **Depends on** | — |
 | **Spec references** | SPEC §14, §16, §17 (M0), Appendix E; mirrors `~/projects/hypervolt/{ghost-busters,athena,hyperstore}` |
 
-> **Stack is locked here and inherited by every later feature.** Backend **Scala 2.13 + cats-effect 3 + http4s (ember) + Tapir + Circe + Doobie + Flyway**; **PostgreSQL 16** (double-entry general ledger — ADR-001); **S3**; **AWS Cognito** (deliberate divergence from Hypervolt's Keycloak); web **React 19 + Vite + StyleX**; mobile **Flutter**; **GitLab CI on Nix**; **Terraform** (EC2 autoscaling + NixOS) in **eu-west-1**; secrets in **Secrets Manager** + config in **SSM Parameter Store**; money via **dinero.js**. All choices mirror the existing Hypervolt repos except Cognito.
+> **Stack is locked here and inherited by every later feature.** Backend **Scala 2.13 + cats-effect 3 + http4s (ember) + Tapir + Circe + Doobie + Flyway**; **PostgreSQL 16** (double-entry general ledger — ADR-001); **S3**; **AWS Cognito** (deliberate divergence from Hypervolt's Keycloak); web **React 19 + Vite + StyleX**; mobile **Flutter**; **GitHub Actions** as the target CI/CD system; **Terraform** (EC2 autoscaling + NixOS) in **eu-west-1**; secrets in **Secrets Manager** + config in **SSM Parameter Store**; money via **dinero.js**.
+
+> **Implementation checkpoint (2026-08-12): partial.** The primary API, separate admin health server, database migration, auth, design system, clients, and Terraform/Nix substrate exist. The configured metrics server is not started, the repository still carries a legacy `.gitlab-ci.yml`, real-stack E2E is not orchestrated, and production storage/deployment have known mismatches. Track [#7](https://github.com/alexflav23/kanzen/issues/7), [#8](https://github.com/alexflav23/kanzen/issues/8), [#9](https://github.com/alexflav23/kanzen/issues/9), and [#10](https://github.com/alexflav23/kanzen/issues/10).
 
 ---
 
@@ -71,10 +73,10 @@ F00 delivers the **design system** and the **shells**, not features. The prototy
 - **Secrets/config** — Secrets Manager (DB creds, app secrets) + SSM Parameter Store (`/{env}/kanzen/*`), surfaced as env on the NixOS host.
 
 ### Repo, dev env, CI/CD, IaC
-- **Monorepo** `/backend` (sbt: start single module, ready to split into `domain`/`api`/`consumer`), `/web`, `/mobile`, `/docs`, `/specs`, `/terraform`, plus `docker-compose.yml`, `Dockerfile` (local), `.gitlab-ci.yml`, `shell.nix` + `npins/`, `.envrc`.
+- **Monorepo** `/backend` (sbt: start single module, ready to split into `domain`/`api`/`consumer`), `/web`, `/mobile`, `/docs`, `/specs`, `/terraform`, plus `docker-compose.yml`, `Dockerfile` (local), GitHub Actions workflow(s), `shell.nix` + `npins/`, `.envrc`. The current `.gitlab-ci.yml` is legacy until #8/#9 replace it.
 - **Dev env**: **Nix + npins + direnv** pinning Temurin JDK 17, sbt, Node 20, Terraform, awscli, Flutter. `docker-compose up` → Postgres 16 + LocalStack.
 - **Build/package**: sbt with `sbt-assembly`, `sbt-native-packager` (`Universal/packageXzTarball` → `.txz`), `sbt-scalafmt`, `flyway-sbt`, `sbt-git`. `scalafmt` enforced.
-- **CI** (`.gitlab-ci.yml` on `nixos/nix` images): `terraform-lint` (fmt) · `compile-backend` (`sbt compile`) · `test-backend` (`sbt test`) · `package-backend` (`Universal/packageXzTarball`, main only) · `publish` (`./scripts/publish $CI_COMMIT_SHORT_SHA` → `pkgs` S3) · `web-build`/`web-test` (Vitest) · `deploy-frontend` (S3 sync + CloudFront invalidate; staging auto, prod manual gate).
+- **CI target** (GitHub Actions): Terraform format/validate · backend formatting/compile/test · web build/unit/real-stack Playwright · Flutter analyze/test · versioned packaging · protected-environment deployment. The checked-in `.gitlab-ci.yml` is historical and does not currently satisfy the real-stack E2E or release requirements.
 - **IaC** (`/terraform/kanzen/`): S3 state (`eu-west-1.tf.hypervolt`, key `kanzen/terraform.tfstate`), workspaces `staging`/`prod`, AWS provider **eu-west-1** (+ us-east-1 alias for ACM). Resources: `ec2-autoscaling-group` + `nixos-bootstrap` modules (target group `:8080`, health `:9990`), shared `infrastructure-lb`, **RDS Postgres 16** (`terraform-aws-modules/rds`, multi-AZ prod), **S3** buckets, **Cognito user pool** (MFA required), Secrets Manager + SSM, IAM roles, Route53 private zone + ACM + **CloudFront/S3** for the web app, Prometheus `:9464`.
 
 ## 8. Edge cases
@@ -123,9 +125,9 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - **When** the app launches
 - **Then** the 5-tab bar (Home · Triage · Bibles · Money · Search) renders in both light and dark themes; each tab shows a placeholder screen; the Cognito auth flow screen is reachable.
 
-**AC7 — CI pipeline is green**  ‹maps: `.gitlab-ci.yml` pipeline jobs›
+**AC7 — CI pipeline is green**  ‹maps: GitHub Actions; tracked in #8/#9›
 - **Given** a commit to the main branch
-- **When** the GitLab CI pipeline runs
+- **When** the GitHub Actions workflow runs
 - **Then** `terraform-lint`, `compile-backend`, `test-backend`, `web-build`, and `web-test` all pass; `Universal/packageXzTarball` produces an artifact; `terraform plan` for the `staging` workspace exits 0.
 
 ## 10. Test plan
@@ -145,4 +147,4 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 2. ~~TigerBeetle provisioning~~ — **resolved (ADR-001): dropped; the general ledger is Postgres double-entry.**
 3. **Backend module split timing** — single sbt module to start vs split `domain`/`api`/`consumer` at M0. *(Lean: single now, split when the agent/consumer arrives at M6.)*
 4. **i18n** — Hyperstore uses i18next/28 locales; Kanzen is a single private household. Skip i18n (English-only) for v1? *(Lean: yes, skip.)*
-5. **Flutter CI** — same GitLab pipeline vs a separate mobile pipeline; codemagic vs GitLab runners for iOS builds.
+5. **Flutter CI** — same GitHub Actions workflow vs a separate mobile pipeline; Codemagic vs macOS GitHub runners for signed iOS builds.

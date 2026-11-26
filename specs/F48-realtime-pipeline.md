@@ -1,6 +1,6 @@
 # F48 — Realtime pipeline (websocket + chat substrate)
 
-**Status**: 🟡 Spec — 2026-05-30. Plumbing for live conversation, mentions-as-they-happen, presence, and any future chat surface. Rides the F34 event backbone — every emit is one realtime push away.
+**Status**: 🟡 Implemented (sandbox) — updated 2026-08-12. Authenticated WebSockets, replay, authorization filtering, presence, client reconnection, and several live consumers exist. Fan-out is in-process and is not reliable across multiple backend instances; durable production transport is tracked in [#15](https://github.com/alexflav23/kanzen/issues/15).
 
 **Reads as**: a single websocket carrying typed, authz-filtered domain events; consumers on the client invalidate TanStack Query caches and re-render. No new sync model — the events flowing through F34 *are* the realtime stream.
 
@@ -8,7 +8,7 @@
 
 ## 1. Why now
 
-Today the CollabPanel polls / invalidates on mutation. That's fine for the author's own write (optimistic), but it's **wrong** for "Lorna mentioned you in a comment on the Range Rover thread two seconds ago" — that needs to land on Marcia's UI within ~100ms, not on next page load.
+Original design problem: the CollabPanel only invalidated after the current user's mutation, so another person's mention could not arrive promptly. The sandbox WebSocket path now delivers those events within one process; [#15](https://github.com/alexflav23/kanzen/issues/15) tracks durable cross-instance delivery.
 
 The F34 sweep we're executing right now is laying down exactly the right substrate: `comment.created`, `comment_mentioned`, `email_thread.assigned`, `task.assigned`, `calendar_event.created` are already (or are about to be) on the outbox. A realtime consumer that pushes filtered envelopes to the relevant browser is the natural fan-out.
 

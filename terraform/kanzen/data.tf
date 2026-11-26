@@ -1,5 +1,5 @@
 # RDS Postgres 16 (the double-entry ledger + all domain data, ADR-001) and the S3 buckets:
-# documents (immutable source originals, F05) + pkgs (Universal tarball the NixOS hosts pull).
+# documents (versioned/encrypted originals; hard immutability is not configured) + release packages.
 
 resource "aws_db_subnet_group" "main" {
   name       = "${local.name}-db"
@@ -26,8 +26,8 @@ resource "aws_db_instance" "main" {
   apply_immediately         = !local.is_prod
 }
 
-# Immutable source documents (F05). Versioned + encrypted; the agent files originals here,
-# never to Drive (house rule). Object Lock backs F30 annual immutable snapshots.
+# Source documents (F05). The bucket is versioned + encrypted; application policy treats originals
+# as immutable, but S3 Object Lock and annual locked snapshots are not configured yet (#7/#6).
 resource "aws_s3_bucket" "documents" {
   bucket = "${local.name}-documents"
 }

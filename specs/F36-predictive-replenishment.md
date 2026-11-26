@@ -11,6 +11,8 @@
 
 > **Decisions (revisitable):** learn each consumable's **purchase cadence** from history (transactions/receipts/line-items + product stock events + list orders), **predict the next run-out**, and **proactively suggest a reorder** before you run dry. v1 = explainable **interval statistics** (median/EWMA between purchases), not heavy ML; ML/seasonality later. Suggestions are **proposed** (human-approves), never auto-ordered (unless a staple is opted in).
 
+> **Implementation checkpoint (2026-08-12): partial façade.** The current endpoint averages purchase dates supplied by its caller; persisted purchase-to-product matching, materialized cadence, scheduled due scans, and reviewable list proposals are not implemented. Tracked in [#18](https://github.com/alexflav23/kanzen/issues/18).
+
 ## 1. Purpose & user value
 "You buy eggs about every 6 days — you'll be out in 2." The household stops running out of routine things: Kanzen watches what's actually purchased, learns the rhythm, and nudges a reorder (pre-filled with the preferred spec + buy link, F35) at the right moment — turning reactive shopping into quiet, predictive supply.
 

@@ -1,13 +1,25 @@
 # Kanzen — Consolidated data model & migration order
 
-A cross-feature view of every table, the key relationships, and the **Flyway migration order**, to catch FK/ordering issues before migrations are written. Source of truth per table = the owning feature spec. Conventions: `uuid` PKs (`gen_random_uuid()`), `timestamptz`, **money = integer minor units + currency**, `owner_id` on every domain row, soft delete `deleted_at`, audit via `audit_log_entries`.
+> **Status: target/consolidation design, not a live-schema inventory.** The Flyway
+> migrations and repositories are authoritative for what exists. This file predates
+> later F44–F48 and tenant migrations and is retained to explain intended
+> relationships/order; full schema/status reconciliation is tracked by
+> [#5](https://github.com/alexflav23/kanzen/issues/5), tenant enforcement by
+> [#1](https://github.com/alexflav23/kanzen/issues/1)/[#2](https://github.com/alexflav23/kanzen/issues/2),
+> and audit coverage by [#4](https://github.com/alexflav23/kanzen/issues/4).
+
+A cross-feature target view of tables, relationships, and dependency-safe migration
+order. Intended conventions include `uuid` PKs, `timestamptz`, money in integer minor
+units plus currency, explicit `tenant_id` on tenant-owned rows, appropriate soft
+deletion, and transactional audit/event records. The audit found incomplete
+application of the tenant and audit conventions.
 
 ## Migration order (Flyway, dependency-safe)
 1. **Baseline** (F00) — extensions `pgcrypto`/`citext`/**`vector` (pgvector)**; `audit_log_entries`.
 2. **Identity** (F01) — `users`, `login_identities`, `user_preferences`, `sessions`.
 3. **AuthZ** (F02) — `roles`, `permission_rules`, `property_scopes`; alter `users.role_id`.
 3b. **Extensibility** (F33, cross-cutting) — `taxonomies`, `taxonomy_nodes`, `entity_taxonomy_links`, `tags`, `entity_tags`, `entity_templates`, `custom_field_definitions`. Each extensible entity also gets an **`attributes jsonb`** column (added by its own migration: assets F04, vendors F09, list_items F08, people F10, properties F03, documents F05).
-3c. **Event backbone** (F34, foundational) — `event_outbox` (transactional outbox → Pulsar), `notification_subscriptions`, `device_tokens`; extends `notifications` (F06) with per-channel delivery. Consumers: notifications/push, search index (F28), ledger (F18), audit (F00), learned memory (F13).
+3c. **Event backbone** (F34, foundational) — `event_outbox` (transactional outbox; in-process relay today, durable cross-instance transport deferred), `notification_subscriptions`, `device_tokens`; extends `notifications` (F06) with per-channel delivery.
 4. **Properties** (F03) — `properties`, `locations` (nested tree), `asset_location_history`*, `asset_custody_history`* (*asset FK added in F04), `defects`.
 5. **Assets** (F04) — `categories`, `assets` (+ `jsonb attributes`), `asset_groups(+members)` (`V2_67_0`, W1.5: peer groupings, `kind` order/set/rig/other), `collections(+members)`, `tags`/`asset_tags`; add asset FKs to F03 history tables.
 6. **Documents** (F05) — `documents`, `document_versions`, `document_links` (polymorphic).
@@ -53,6 +65,6 @@ A cross-feature view of every table, the key relationships, and the **Flyway mig
 - `asset.market_value`/`insured_value`/`valuation_snapshots` are the **Principal-only** fields enforced by F02 field-filtering everywhere (search, insights, API).
 
 ## Notes
-- the general ledger stores accounts/transfers **outside Postgres**; the Postgres ledger tables are the mapping/metadata only.
+- The general ledger lives in PostgreSQL under ADR-001; any older external-ledger wording is superseded.
 - Materialised views (F29) refresh incrementally; treat as derived.
 - This file is updated whenever a feature spec changes a table; the owning `F__` spec remains the detailed source of truth.

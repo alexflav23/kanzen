@@ -11,6 +11,8 @@
 
 > **Decisions (revisitable):** a **first-class, self-descriptive, portable export** of the whole system (relational + S3 originals + ledger history + audit + schema/version + manifest), restorable into a fresh install **without the original codebase**; **optional `age` encryption**; **annual immutable snapshots**; **restore with dry-run** in safe dependency order; daily RDS snapshots in addition.
 
+> **Implementation checkpoint (2026-08-12): critical partial.** Manifest validation, dry-run, and replay mechanics exist, but `BackupRepo.tables` includes only five tables, excludes blobs and most domains, and is not safely tenant-scoped. Immediate isolation is tracked in [#3](https://github.com/alexflav23/kanzen/issues/3); full encrypted relational-and-blob coverage is [#6](https://github.com/alexflav23/kanzen/issues/6).
+
 ## 1. Purpose & user value
 Catastrophic-loss insurance and true data ownership — the household can take its entire estate (assets, finance, documents, ledger, audit) as one verifiable archive and rebuild from it anywhere. Backup/restore is a product feature, not a DB afterthought.
 

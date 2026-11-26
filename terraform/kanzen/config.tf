@@ -1,11 +1,9 @@
-# SSM Parameter Store — the non-secret backend config under `/kanzen/${env}/…`, wired directly from the provisioned
-# resources (the app IAM role grants `ssm:GetParameter`/`GetParametersByPath` on this prefix in compute.tf). The NixOS
-# unit maps each parameter onto the backend's typesafe-config key at boot, so the application that is sandbox-complete
-# runs unchanged against the real estate.
+# SSM Parameter Store — declared non-secret backend config under `/kanzen/${env}/…`, derived from Terraform resources.
+# The app IAM role grants reads and the NixOS unit is intended to map values into typesafe-config. End-to-end runtime
+# compatibility is not yet staging-proven (#7/#26).
 #
-# This closes the F01 Cognito wiring end-to-end: the pool created in cognito.tf publishes its issuer + JWKS URI here →
-# the backend reads `kanzen.cognito.jwks-uri` → the HttpJwks seam (already built + tested) fetches the live JWKS and
-# validates real RS256 tokens. No application change is required — only these values.
+# Intended Cognito chain: pool outputs → SSM → NixOS environment → HttpJwks. Live login/principal bootstrap proof is
+# still required under #11/#26.
 resource "aws_ssm_parameter" "config" {
   for_each = {
     "cognito/issuer"   = "https://cognito-idp.${var.region}.amazonaws.com/${aws_cognito_user_pool.main.id}"

@@ -5,7 +5,7 @@
 | **Feature ID** | F25/F26 v2 (supersedes the F25 *email agent* + F26 *unified inbox/triage* sandbox slices; F27 trust unchanged) |
 | **Wave** | **W9 — Collaborative Inbox** (the keystone after the W1–W8 core) |
 | **Domain** | Agent + Operations (the inbox *is* the operating surface) |
-| **Status** | ✍️ **spec FINAL — implementation-ready**. Build deferred until infra is provisioned (Google Workspace + Bedrock + `kanzen.family` DNS); operator-gated. |
+| **Status** | **Implemented (sandbox), live integration partial.** Inbox/thread UI, collaboration, local queues, deterministic agent proposals, and supporting APIs exist. Real Workspace/Gmail sync+send is #12, raw live-message/attachment/Bedrock ingest is #39, and durable delivery/cross-instance behavior is #15. |
 | **Depends on** | F02 (agent principal + authz/scope), F05 (docs/S3 + `ObjectStore`), F06 (tasks + `task_links`), F07 (calendar), F08 (lists), F11 (maintenance), F13 (receipts/OCR), F14/F15 (reconcile/bills), F17 (expenses), F04/F19 (assets), F10 (people + `AssigneeScope` + `PersonAvatar`), F27 (trust), F34 (events/notifications) |
 | **Spec references** | SPEC §3.6, §7.2, §10.1–10.2; `input/views/inbox.jsx`, `triage.jsx`; the existing `F25-email-agent.md` + `F26-inbox-triage.md` (the engine this builds on) |
 
@@ -19,7 +19,7 @@
 2. **Read *and* send/reply from Kanzen** (Gmail send scope; threaded replies; signatures; **shared drafts**).
 3. **Front-grade collaboration**: assign a thread to a person; **internal comments + @mentions**; **shared draft** replies; read/seen indicators; statuses (open · snoozed · done · archived); thread → **task** (F06); done/archive makes it "go away".
 4. **AI ingest agent** (the F25 engine, elevated): every inbound message → classify + extract → **typed proposals** (F27 trust — financial/asset **never auto-commit**), surfaced inline in the thread and in the Triage stream.
-5. **Spec now, build later** (operator-gated). Build sequenced as **Wave W9** once `SETUP.md` inputs land (§17). The W9 build deliberately lands a **sandbox spine behind the integration seam** first (§18) so every layer is testable before live Gmail/Bedrock.
+5. **Original sequencing decision:** land a sandbox spine behind integration seams before live Gmail/Bedrock. That sandbox now exists; the operator-gated adapters and production hardening remain open in #12/#15/#39.
 6. **Hand-roll the UI** (house style, `input/inbox.jsx`/`triage.jsx`), composing the four headless OSS libs in §3 for the hard parts. No third-party webmail shell / UI kit.
 7. **A generic collaboration & linking abstraction** (the "abstraction layer we generate") — `entity_links` (polymorphic link any source↔any target) + `entity_comments` (internal comments/@mentions on any entity), so the inbox links a **thread → a task / asset / property / expense / list / vehicle / anything**, those records show their **linked emails** back, and comments/collaboration work the same on every entity. Built once, reused everywhere (it subsumes the `task_links`/`document_links` pattern). See §11a.
 8. **A "showcase" test suite proving the auto-suggested intelligence** — golden, fixture-driven tests where a real-shaped `.eml` → asserted intent + confidence + extracted fields + proposed actions, and on confirm the exact created+linked records, with the financial-lock proven. This is both regression-grade and a living demo of the agent's discernment. See §15a.

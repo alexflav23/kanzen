@@ -1,6 +1,6 @@
 # F44 — Workspace domain-wide auth (the integration substrate)
 
-**Status**: 🟡 Spec — 2026-05-30. Foundation for W9.5 (Gmail send / read), Calendar Path B (two-way GCal sync), and future Drive read. **Per-tenant** — every tenant brings their own Workspace domain.
+**Status**: 🟠 Adapter seam only — updated 2026-08-12. Connection API/UI, database records, queues, and deterministic `WorkspaceAuth`/Gmail/Calendar adapters exist. The submitted service-account JSON is structurally checked but not persisted to a real secret store, and no live Google token exchange occurs. Production work is tracked in [#12](https://github.com/alexflav23/kanzen/issues/12).
 
 **Reads as**: the auth substrate the four downstream integrations share, so we don't re-invent OAuth + impersonation per producer.
 
@@ -8,7 +8,7 @@
 
 ## 1. The "why"
 
-Today: nothing. The W9 collaborative inbox spec mentions Workspace + Gmail + Pub/Sub + Bedrock as operator-gated; the W9.4a `EmailSender` and Calendar Path B `CalendarSink` seams both compile against in-process sandbox impls. The live impls all need the same thing: **a backend that can act as any user inside the tenant's Workspace** (send mail as `wardian@kanzen.family`, write to Lorna's calendar, etc).
+Original design context: Workspace, Gmail, and Calendar were operator-gated. The repository now contains their local seams, queues, and controls, but the live implementations still need the same thing: **a backend that can act as an authorized user inside the tenant's Workspace** (send mail from a configured mailbox, write to a staff calendar, and so on).
 
 Google's answer for this is **Service Account + Domain-Wide Delegation**:
 - The tenant's Workspace **super-admin** authorises a service account's `client_id` against the scopes the integration needs (`gmail.send`, `gmail.readonly`, `gmail.modify`, `calendar`, optionally `drive.readonly`).

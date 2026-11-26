@@ -1,5 +1,13 @@
 # F02 v2 — Enterprise RBAC (cohesive)
 
+> **Implementation status (2026-08-12): implemented sandbox, not a production
+> guarantee.** The catalogue, composable grants, roles/teams, builder APIs/UI, and
+> compatibility path exist. Complete endpoint/row/tenant enforcement and the
+> no-leak matrix remain [#1](https://github.com/alexflav23/kanzen/issues/1) and
+> [#2](https://github.com/alexflav23/kanzen/issues/2); unresolved policy choices are
+> [#38](https://github.com/alexflav23/kanzen/issues/38). “Complete” headings below
+> describe the historical sandbox slices.
+
 Revises F02 from object-level RBAC into a HubSpot-grade authorization system, built **cohesively** (one
 feature, landed as coherent non-breaking increments — never a half-migrated state). Confirmed scope:
 **every action gated**, **permission sets → roles (composable + inheritable) → users + teams (nested)**,

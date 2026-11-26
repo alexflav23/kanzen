@@ -1,6 +1,6 @@
 # F46 — Onboarding & setup flow
 
-**Status**: 🟡 Spec — 2026-05-30. The first-run experience for a new tenant — sign-up to "you have a working Kanzen". Depends on F45 (tenancy) + F44 (Workspace auth) being in.
+**Status**: 🟡 Implemented (sandbox), production-blocked — updated 2026-08-12. Tenant signup, the `tenant_setup` state machine, wizard, verification capability, and dashboard banner exist. Production use depends on completing multi-tenant isolation ([#1](https://github.com/alexflav23/kanzen/issues/1)–[#3](https://github.com/alexflav23/kanzen/issues/3)), live Workspace integration [#12](https://github.com/alexflav23/kanzen/issues/12), and principal provisioning [#11](https://github.com/alexflav23/kanzen/issues/11).
 
 **Reads as**: a wizard backed by a `tenant_setup` state machine; designed so a tenant can break off mid-flow and resume, and so the Dashboard banner tells them exactly what's next.
 

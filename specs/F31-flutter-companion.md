@@ -5,7 +5,7 @@
 | **Feature ID** | F31 |
 | **Milestone** | M9 |
 | **Domain** | Mobile |
-| **Status** | ✔️ Done (sandbox) — real backend client: dev/Cognito auth + persona login, all 6 screens wired to the live `/api` (mock deleted) with all states, role-trimmed tabs (AC1/AC7), Money approve/reject + Triage confirm/reject writes (F27-safe); 17 widget/unit tests (MockClient) + `flutter analyze` clean in CI. Operator/device-gated remainder: real Cognito hosted-UI, camera/OCR capture (behind the `CaptureSource` seam), offline queue, APNs/FCM push deep-links |
+| **Status** | **Partial / implemented sandbox client.** Six API-backed screens, dev/persona session flow, role-trimmed tabs, and approve/reject/confirm writes exist; 17 tests and clean analysis were verified locally on 2026-08-12. Hosted Cognito, camera/OCR capture, offline queue, APNs/FCM, deep links, device testing, and authoritative CI remain #11/#14/#15/#23/#8. |
 | **Depends on** | F00 (shell/design), F01 (auth), and the read/confirm APIs of the domains it surfaces |
 | **Spec references** | SPEC §14 (one API, two clients), §16.8; `input/views/mobile.jsx`, App. E.18 |
 
@@ -91,10 +91,10 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - **And** direct API calls for Wardian resources return 403/404 with no data leakage.
 
 ## 10. Test plan
-Flutter widget/integration tests (capture, Triage confirm, approvals, offline queue); device matrix (iOS/Android); API contract tests shared with backend; push delivery test. (CI: GitLab + mobile runners — open Q.)
+Flutter widget/integration tests (capture, Triage confirm, approvals, offline queue); device matrix (iOS/Android); API contract tests shared with backend; push delivery test. GitHub Actions is the intended CI authority; real device/signing coverage remains #23 and the required-check matrix remains #8.
 
 ## 11. Observability & audit
 Backend audit covers actions (same path); mobile: crash/analytics (Sentry), push delivery/open, capture success, offline-sync metrics.
 
 ## 12. Open questions
-1. **Mobile CI** (GitLab runners vs Codemagic; iOS signing). 2. Offline scope (capture-only vs broader). 3. Android in v1 or iOS-first. 4. Generated-vs-handwritten Dart client (lean: handwritten, per web decision).
+1. **Mobile CI/device signing** within the GitHub workflow. 2. Offline scope (capture-only vs broader). 3. Android in v1 or iOS-first. 4. Generated-vs-handwritten Dart client (the current implementation is handwritten). Decisions are owned by #23/#38.

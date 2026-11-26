@@ -11,6 +11,8 @@
 
 > **Decisions (v6.3, made):** OCR + line-item **extraction via Claude on Bedrock (multimodal)** → **versioned, correctable parse runs** (originals immutable, F05). **Auto-categorisation/auto-tagging is a hybrid that learns from confirmations**: deterministic vendor rules → **pgvector** nearest-neighbour over confirmed history → **Claude** for novel items, each with a **confidence**, human-in-the-loop, online-learning (no retraining). Adds **Bedrock model access (Claude + an embeddings model)** to `SETUP.md` (B4).
 
+> **Implementation checkpoint (2026-08-12): partial.** Receipt and line-item records can be read and confirmed, but there is no complete upload → OCR/extraction → confidence review workflow and no Bedrock/embedding implementation. Delivery is tracked in [#14](https://github.com/alexflav23/kanzen/issues/14); categorization learning and richer reconciliation are [#19](https://github.com/alexflav23/kanzen/issues/19).
+
 ---
 
 ## 1. Purpose & user value

@@ -1,6 +1,16 @@
 # Kanzen — Staging Deploy Runbook
 
-Copy-paste, ordered. Everything is wired (Terraform · Universal tarball · NixOS · CI); this is **gather credentials → apply**. Region is **eu-west-1** throughout. Replace `kanzen.family` with your domain.
+> **Status: unverified engineering draft — do not treat as a copy-paste launch
+> runbook.** Terraform, packaging, and NixOS declarations exist and validate
+> syntactically, but no successful staging apply/rehearsal is recorded. Known
+> storage, artifact rollout/rollback, CI/E2E, observability, and production-readiness
+> gaps are tracked in [#7](https://github.com/alexflav23/kanzen/issues/7)–[#10](https://github.com/alexflav23/kanzen/issues/10)
+> and the staging rehearsal in [#26](https://github.com/alexflav23/kanzen/issues/26).
+> Resolve those issues and revalidate every command before using this document.
+
+This file records the intended staging sequence. Region is **eu-west-1**
+throughout. Replace example domains, bucket names, profiles, users, and state
+configuration with reviewed environment-specific values.
 
 > Secrets never go in git. `db_password` rides `TF_VAR_db_password`; integration creds go straight to Secrets Manager / the in-app Settings cards.
 
@@ -22,11 +32,12 @@ aws s3api put-bucket-versioning --bucket kanzen-tfstate \
   --versioning-configuration Status=Enabled
 ```
 
-## 2. DNS + TLS certificates — automatic ✅
-Nothing to do here. The Route 53 zone `kanzen.family` is already created (delegated from GoDaddy), and Terraform now
-**requests + DNS-validates both ACM certs and creates all the app records** (web → CloudFront, `api.` → ALB, plus the
-cert-validation CNAMEs) inside that zone on `apply`. Just make sure GoDaddy's nameservers point at the Route 53 ones
-(so validation can resolve) — see step 0.
+## 2. DNS + TLS certificates — declared in Terraform, not apply-verified
+The module expects an **existing** Route 53 zone and declares ACM certificates,
+validation records, and application aliases inside it. Confirm domain
+ownership/delegation and inspect the plan; the
+repository audit did not verify that the zone is already delegated or that
+certificate validation succeeds in a real account.
 
 ## 3. Build the NixOS EC2 AMI
 On a Nix builder (Linux, flakes enabled):
@@ -49,21 +60,23 @@ export AWS_PROFILE=outworkers
 export TF_VAR_db_password="$(openssl rand -base64 24)"   # strong; lands in Secrets Manager, not git
 ```
 
-## 5. Apply
+## 5. Plan; apply only as part of the tracked staging rehearsal
 ```sh
 terraform init                                   # configures the S3 backend
 terraform workspace new staging                  # (or: terraform workspace select staging)
 terraform plan  -var-file=staging.tfvars         # review
-terraform apply -var-file=staging.tfvars         # creates VPC/ALB/ASG/RDS/Cognito/CloudFront/Secrets/SSM
+terraform apply -var-file=staging.tfvars         # only after #7–#10 blockers are dispositioned
 terraform output                                 # grab api_alb_dns, web_cloudfront_domain, cognito_*, etc.
 ```
-Terraform auto-writes the SSM config (cognito issuer/jwks-uri from the new pool, db/url, s3/bucket, public-base-url) + the Secrets Manager entries (generated blob-secret, your db-password). **No app config to touch.**
+Terraform declares SSM configuration and Secrets Manager entries. Their runtime
+compatibility has not been proven end to end; #7 and #26 own that validation.
 
-## 6. DNS records — automatic ✅
-Terraform already created the `web`/`www`/`api` A-ALIAS records in the zone during `apply`. Run `terraform output web_url`
-+ `api_url` to see the live hostnames.
+## 6. DNS records — created only after a successful apply
+The module is intended to create the `web`/`www`/`api` aliases. Verify the actual
+resources and outputs during #26; they do not exist merely because the declarations
+are checked in.
 
-## 7. Ship the app (the CI `deploy` job, or manually — run *after* `apply`, the build needs the outputs)
+## 7. Ship the app (provisional manual sequence)
 ```sh
 TF="terraform -chdir=terraform/kanzen"
 # backend release → S3 pkgs (NixOS pulls it on the next ASG instance refresh)
@@ -79,7 +92,9 @@ aws cloudfront create-invalidation --distribution-id "$($TF output -raw cloudfro
 ```
 > Set the same three `VITE_COGNITO_*` (+ `VITE_API_URL`) for the local web if you want to test the real Cognito login
 > on `localhost` against the live pool — otherwise localhost keeps the dev persona switcher.
-> For the GitLab `deploy` job instead: set protected CI vars `ENV=staging`, `VITE_API_URL=https://api.kanzen.family`, `CLOUDFRONT_DISTRIBUTION_ID=<output>`, and the AWS creds — then click ▶ on `deploy` (it's `when: manual`, main only).
+> The checked-in GitLab job is legacy and is not an authoritative production gate.
+> GitHub Actions, deterministic E2E startup, versioned artifacts, rollout, and
+> rollback are tracked in #8/#9.
 
 ## 8. First sign-in (Cognito is invite-only — no self-signup)
 Create the Cognito user with `custom:role=principal` (the UI role hint; the DB role is authoritative):
@@ -96,20 +111,20 @@ for a single household is to point the seeded principal at your real email (one 
 UPDATE users SET email = 'flv@kanzen.family'
 WHERE role = 'principal' AND tenant_id = '7e000000-0000-0000-0000-000000000001';
 ```
-> **Two prod decisions worth making first — see the chat:** (a) do you want the demo-seed household data in prod, or a
-> clean slate? (b) keep the seeded principal (point it at your email, above) or start an empty household. I can wire
-> either cleanly (e.g. a prod-only "no demo seed + create your principal" path) — ask before you apply.
+> **Do not run the seed mutation in production.** A clean, tenant-safe principal
+> bootstrap and production seed policy must be implemented and rehearsed under
+> #11/#26. The SQL above is only a legacy single-household staging aid.
 
-## 9. Smoke test
+## 9. Intended smoke test
 - `https://api.kanzen.family/api/health` → `{"status":"ok"}` (via the ALB → backend; `HttpJwks` is now validating real Cognito tokens).
 - `https://kanzen.family` → the SPA loads; sign in with the Cognito user.
 
-## 10. Turn on integrations (any time, per `SETUP.md`)
-Each is a value into Secrets Manager (`kanzen/staging/<name>`) or the in-app **Settings → Integrations** card — then the matching `Stub*` is swapped for the real client behind its trait:
-- **Google Workspace** — paste the service-account key in Settings → Integrations → Workspace (then map a calendar for Path-B sync).
-- **SES** (`ses-config`) — verify the sending domain → `StubMailer`→`SesMailer`.
-- **GoCardless** (`gocardless-token`) — AIS consent → `StubBankFeed`→ the real feed.
-- **Bedrock / market-data / FCM+APNs** — credentials → the respective seam.
+## 10. Integrations are engineering work, not credential switches
+Credentials alone do **not** replace the currently hard-wired Workspace, Calendar,
+Gmail, SES, bank, Bedrock, market-data, or push stubs. The target accounts and
+secret inputs are listed in `SETUP.md`; implementation and production wiring are
+tracked in #12–#17 and #39. Verify each adapter end to end before enabling it in a
+deployed environment.
 
 ---
 

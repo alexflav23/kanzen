@@ -1,7 +1,7 @@
-# DNS + TLS — fully automated via the Route 53 zone (kanzen.family, delegated from GoDaddy). Terraform requests the
-# ACM certs, writes their DNS-validation records into the zone, waits for issuance, and creates the app A-ALIAS records.
-# So `apply` yields working HTTPS on the web host (→ CloudFront) + the api subdomain (→ ALB) with zero manual cert/DNS
-# steps. `domain_name` is the web host (apex for prod, e.g. a `staging.` host for staging); the zone is always the apex.
+# DNS + TLS declarations. Terraform requests the
+# ACM certs, DNS-validation records, and app A-ALIAS records. A successful apply is intended to yield HTTPS on the web
+# host and API subdomain, but account permissions, delegation, validation, and runtime reachability remain #26 proof.
+# `domain_name` is the web host (apex for prod, e.g. a `staging.` host for staging); the zone is the configured apex.
 
 data "aws_route53_zone" "main" {
   name = var.route53_zone_name

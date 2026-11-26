@@ -3,7 +3,7 @@
 #   api  → http://localhost:28080  (/api + /docs)
 #   db   → localhost:25432         (Postgres 16, seeded via Flyway on backend boot)
 # Only web + api + db are published to the host; everything else is network-internal:
-#   health :29990 · metrics :29464 (ops-only — the container healthcheck hits them internally)
+#   health :29990 (ops-only; the configured :29464 metrics endpoint is not implemented yet)
 #   s3 → localstack:4566 (LocalStack; the blob store is in-memory until S3 lands)
 #
 # Non-standard host ports (Hypervolt convention: a +20000 offset so Kanzen never clashes with the
@@ -75,8 +75,8 @@ services:
       DB_PASSWORD: kanzen
     ports:
       - "28080:28080"
-    # Admin/health (29990) + metrics (29464) are ops-only: the container healthcheck hits them
-    # internally and nothing on the host needs them — so they're network-internal, not published.
+    # Admin/health is network-internal. METRICS_PORT is retained as configuration, but the
+    # application does not start a metrics server yet (GitHub #10).
     expose:
       - "29990"
       - "29464"

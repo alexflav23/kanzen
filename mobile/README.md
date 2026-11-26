@@ -1,16 +1,26 @@
-# kanzen_mobile
+# Kanzen mobile
 
-A new Flutter project.
+The Flutter companion is a **partial, API-backed sandbox client**, not a generated
+starter shell and not a production mobile release. It contains six screens, a
+hand-written API/session layer, role-trimmed navigation, and working sandbox
+approve/reject/confirm actions.
 
-## Getting Started
+Verified locally on 2026-08-12:
 
-This project is a starting point for a Flutter application.
+```sh
+flutter analyze
+flutter test
+```
 
-A few resources to get you started if this is your first Flutter project:
+Analysis was clean and 17 tests passed. These are dated local results; the required
+GitHub CI matrix is tracked in
+[#8](https://github.com/alexflav23/kanzen/issues/8).
 
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
+Major missing work includes hosted Cognito sign-in, native camera/OCR upload,
+offline queueing, APNs/FCM delivery, deep links, device/signing validation, and
+store release. See [#23](https://github.com/alexflav23/kanzen/issues/23) and the
+cross-cutting integration issues linked from
+[`../specs/00-implementation-checkpoint.md`](../specs/00-implementation-checkpoint.md).
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+For the target contract, see
+[`../specs/F31-flutter-companion.md`](../specs/F31-flutter-companion.md).

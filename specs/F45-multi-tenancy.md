@@ -1,6 +1,6 @@
 # F45 — Multi-tenancy (the foundation pass)
 
-**Status**: 🟡 Spec — 2026-05-30. **Largest architectural pass since F00.** Touches every domain table, every repo query, every endpoint, every authz check. Plan + sequence carefully.
+**Status**: 🔴 Critical partial — updated 2026-08-12. Tenant schema, principal context, authz filtering, signup, and isolation tests exist for major domains. The repo sweep is not complete: long-tail repositories and backup still contain unscoped/default-tenant paths. Do not onboard multiple untrusted tenants until [#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), and [#3](https://github.com/alexflav23/kanzen/issues/3) close.
 
 **Reads as**: a foundation pass, not a feature. The user-visible win is "Kanzen is now a platform that can host other households / orgs"; the internal win is row-level tenant isolation enforced server-side, with no leak path.
 
@@ -8,9 +8,9 @@
 
 ## 1. Why now
 
-Today: single-tenant by assumption. The Flavian household is the only "owner"; every domain row carries `owner_id = <flavian's user id>`. This is fine until the moment we want to onboard a second household — at which point retrofitting `tenant_id` becomes painful across ~50 tables.
+Original design context: the application began single-tenant by assumption. The foundation pass added `tenant_id` broadly, but the 2026-08-12 audit found that repository enforcement still needs a complete table-by-table sweep.
 
-The user has now asked for multi-tenancy as a prerequisite for **comprehensive onboarding** (F46). Doing it now means every future write is tenancy-aware from line one. Doing it later means a much riskier and slower retrofit on top of more code.
+Multi-tenancy was introduced as a prerequisite for **comprehensive onboarding** (F46). The remaining repository sweep must be completed before that onboarding flow is safe for mutually untrusted tenants.
 
 ## 2. Architectural choice — row-level, not schema-per-tenant
 

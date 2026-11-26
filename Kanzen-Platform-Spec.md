@@ -1,9 +1,17 @@
 # Kanzen — Household Operations & Asset Registry Platform
 ### Combined end-to-end specification (v6)
 
+> **Document role:** product requirements and design history, not an implementation
+> report. The authoritative current-state assessment is
+> [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md),
+> and the executable roadmap is in
+> [GitHub issues](https://github.com/alexflav23/kanzen/issues). Where historical
+> stack or completion language below conflicts with the accepted PostgreSQL ledger
+> ADR, the checkpoint, or live code, those newer sources win.
+
 A private, in-house platform that does two things as one system: **runs the household** as a small family office, and keeps a **rigorous registry of the household's assets and finances**. It is an operating system for the household and everything in it.
 
-This version (**v6**) refines the v5 combined spec against the **Kanzen design prototype** — a high-fidelity React build of the product (16 screens in `input/views/`, with rendered previews in `input/previews/`). The prototype is the **canonical visual reference**; this document is the **canonical written reference**, and the two are now reconciled. Where the prototype showed features or detail the written spec lacked, they have been folded in; where the two conflicted, the conflicts were resolved (see §3 and the change log at the end of §0). Stack: Scala 2.13, cats-effect + http4s + Tapir, React + StyleX web, Flutter mobile, PostgreSQL, TigerBeetle, AWS (**eu-west-1, Ireland**). This document is the build input for Claude Code.
+This version (**v6**) refined the v5 combined spec against the **Kanzen design prototype** — a high-fidelity React design reference (16 screens in `input/views/`, with rendered previews in `input/previews/`). It remains the written product target. The live stack uses Scala 2.13, cats-effect + http4s + Tapir, React + StyleX, Flutter, PostgreSQL (including the double-entry ledger), and an intended AWS deployment in **eu-west-1**. It must not be read as proof that every described screen, integration, or invariant is implemented.
 
 ---
 
@@ -18,7 +26,7 @@ Reconciliation outcomes against the prototype, recorded so nothing is silently l
 - **"Inventory" is the UI label** for the Assets module; `Asset` remains the entity name.
 - **Folded in from the prototype:** the grouped navigation (§5); a **Pay queue** and **Payment methods** in Finance, with a `PaymentMethod` entity and a bill-payment lifecycle (§9.7); a concrete **4-level permission model** (none/read/write/admin) over an editable role×module matrix (§4); per-jurisdiction **approval thresholds** (£1,500 / S$2,500), the **±15% variance** rule, 4-hour sessions, 7-year audit retention, 5-day bill lead (§4, §9, §13); an **Art** vertical (App. C); a **⌘K command palette** (§13); and a full **design language** plus **per-screen specifications** (§16, App. E).
 - **Open decisions closed:** §19 #1 (EC2 autoscaling + NixOS; region Ireland), #3 (ledger hidden), #5 (first verticals), #6 (five mailboxes), #7 (financial categories locked to review), #9 (`kanzen.family`), #10 (parent/child category tree). Still open: open-banking provider, backup-binary packaging, wear/use counts, inference aggressiveness, payment-execution boundary.
-- **Stack aligned to Hypervolt (v6.1).** After reading `ghost-busters` / `athena` / `hyperstore`: the backend is **Scala 2.13 + cats-effect + http4s (ember) + Tapir + Doobie + Flyway** (not Scala 3); compute is **EC2 autoscaling + NixOS** (not ECS Fargate); CI is **GitLab CI on Nix**; secrets split **Secrets Manager + SSM Parameter Store**; the web data layer is **hand-written services + Zod** (not OpenAPI-generated). **Auth stays AWS Cognito** by deliberate choice (Hypervolt uses Keycloak). Full detail in `specs/F00-foundation.md`.
+- **Stack alignment (v6.1, subsequently amended).** The backend is **Scala 2.13 + cats-effect + http4s (ember) + Tapir + Doobie + Flyway**; the declared compute target is **EC2 autoscaling + NixOS**; secrets are intended to split across **Secrets Manager + SSM Parameter Store**; the web data layer is **hand-written services + Zod**; auth remains AWS Cognito. Because this is a GitHub repository, GitHub Actions is now the intended CI authority; `.gitlab-ci.yml` is legacy. The ledger was subsequently moved to PostgreSQL by ADR-001.
 - **OCR & learned categorisation (v6.3).** Receipt/invoice **OCR + line-item extraction** uses **Claude on Bedrock (multimodal)** → versioned, correctable parse runs (originals immutable). **Auto-categorisation/auto-tagging** is a layered engine that learns from confirmations: deterministic vendor rules → **pgvector** nearest-neighbour over the household's confirmed history → **Claude** for genuinely novel items, each with a confidence and human-in-the-loop feedback (online learning, no retraining). Adds **pgvector** + Bedrock embeddings to the stack. Detail in `specs/F13` (receipts/OCR) + `F27` (rules/learning).
 - **System-wide extensibility (v6.4).** The asset "trunk + freehand" model (typed core + JSONB `attributes` + templates) is **generalised to every object** — vendors, list items/products, people, properties, documents: ad-hoc **custom fields**, **polymorphic tags**, and **user-definable infinite taxonomies** (many category trees, not just the asset one). Mechanism stays **JSONB + Postgres trees** (not EAV/Avro). List items gain a product/vendor **URL** for "we're out of X, here's the link, buy it" requests. Detail in `specs/F33`.
 - **Event backbone + Products (v6.5).** A unified **domain-event queue** — transactional outbox → **Apache Pulsar** (mirroring Hypervolt's stack) — underpins notifications/**APNs+FCM push**, search indexing, ledger posting and audit; "notify on task completion/comment, push to a staff member" becomes a subscription (**F34**). A **Products/stock** domain (consumables: preferred spec + preferred vendors + buy links + in/low/out stock) feeds Lists for "we're out of eggs, the Burford Browns, buy from Harrods" (**F35**). Tasks confirmed **native** (event-driven comments/notifications via F34; Vikunja-headless evaluated and declined).
@@ -79,7 +87,7 @@ The judgement calls that turn two specs and a prototype into one system. Each is
 
 **3.2 Documents are owned in-house (S3), not delegated to Google Drive.** The registry needs immutable originals, versioned parse runs, line-item extraction and full export/restore — none possible if files live in someone else's Drive. The platform owns its documents in S3-compatible object storage; **the email agent files to S3**. Google Drive integration is **optional, export-only reach** — never a system-of-record. (This overrules the prototype's Drive-filing flows.)
 
-**3.3 Finance is two layers, not two systems.** Below: bank transactions, commercial evidence, reconciliation, immutable TigerBeetle postings. Above: the recurring **bill schedule**, the **pay queue**, **payment methods**, budgets and spend approvals. One Finance domain, two altitudes.
+**3.3 Finance is two layers, not two systems.** Below: bank transactions, commercial evidence, reconciliation, and immutable PostgreSQL double-entry postings. Above: the recurring **bill schedule**, the **pay queue**, **payment methods**, budgets and spend approvals. One Finance domain, two altitudes.
 
 **3.4 Multi-user platform; Principal-private registry.** The platform is multi-user (Kanzen's RBAC stands); the asset registry, transactions, ledger and valuations are a **Principal-private domain** within it. Access is **role + property scope + per-module level (none/read/write/admin)**, editable in Settings (§4). The registry spec's `user_id` becomes `owner_id`, satisfied by the Principal.
 
@@ -91,7 +99,7 @@ The judgement calls that turn two specs and a prototype into one system. Each is
 
 **3.8 Backup & restore is a first-class platform feature**, applied to the whole combined system.
 
-**3.9 The combined stack is the union** — adds TigerBeetle and Docker Compose; keeps StyleX, AWS (`eu-west-1`), Cognito, Bedrock and the Google integrations (Gmail, Calendar). **Tasks are native** (no Todoist system-of-record).
+**3.9 The combined stack is the union** — uses Docker Compose and PostgreSQL for local state and the ledger; keeps StyleX, the AWS `eu-west-1` target, Cognito, Bedrock and the intended Google integrations (Gmail, Calendar). **Tasks are native** (no Todoist system-of-record).
 
 **3.10 Household Lists are in-scope.** Recurring shopping/supply lists with a staff-propose → Principal-approve workflow, recurring items, budget-trigger approvals, vendor delivery and roll-forward on order day (§7.15). New domain (§6, App. A).
 
@@ -154,7 +162,7 @@ graph TD
     AST --> DOC["Documents & Evidence"]
     DOC --> FIN["Finance: Transactions & Receipts"]
     FIN --> REC["Reconciliation"]
-    REC --> LED["Ledger — TigerBeetle"]
+    REC --> LED["Ledger — PostgreSQL double entry"]
     OPS["Household Ops: Bills, Pay queue, Budgets, Approvals, Lists"] --> FIN
     AGENT["Email Agent"] --> DOC
     AGENT --> FIN
@@ -277,7 +285,7 @@ Each asset has a **completeness score** (0–100%) shown on the detail hero with
 ## 9. Finance & ledger
 
 ### 9.1 The two layers
-- **Ledger layer (truth).** Bank transactions and raw payloads, commercial evidence, reconciliation, and immutable **TigerBeetle** postings. Postgres holds domain data; TigerBeetle holds postings only. **The ledger is fully hidden in the UI** (resolved, §19 #3) — it is first-class internal truth surfaced only through derived balances, Insights and the backup manifest, never as a postings screen.
+- **Ledger layer (truth).** Bank transactions and raw payloads, commercial evidence, reconciliation, and immutable **PostgreSQL double-entry** postings. **The ledger is hidden as bookkeeping machinery** while statements and approved registers remain user-facing. See ADR-001 in `specs/02-accounting-ledger-architecture.md`.
 - **Management layer (operations).** The recurring **bill schedule**, the **pay queue**, **payment methods**, **budgets** and **spend approvals**.
 
 ### 9.2 Transactions & evidence
@@ -287,7 +295,7 @@ Bank transactions are imported via **read-only open banking (AIS)** — **GoCard
 Supports one-to-one, one-to-many and many-to-many transaction/receipt matches, partial payments, split transactions, refunds and reversals, transfer detection, an unmatched-transaction inbox and manual overrides. Reconciliation is surfaced in the **Inbox → Reconciliation** stream (suggested matches carry a confidence %; resolved items show their final state). Corrections are events; history is never mutated. **Reconciliation states:** unmatched, suggested, matched, partially matched, split, ignored, transfer, refund, superseded.
 
 ### 9.4 Ledger
-Immutable postings via TigerBeetle, grouped into posting groups for acquisition, refunds, maintenance/service costs, transfers and adjustments, with derived balances. Reconciliation state is tracked; unreconciled transactions are allowed but surfaced in the Inbox.
+Immutable PostgreSQL double-entry postings grouped for acquisition, refunds, maintenance/service costs, transfers and adjustments, with derived balances. Reconciliation state is tracked; unreconciled transactions are allowed but surfaced in the Inbox.
 
 ### 9.5 Bills, budgets, approvals
 Each **Bill** is a recurring cost (payee, property, amount, currency, frequency, payment method, next due, lead time); the platform rolls the schedule forward and raises reminders (**5-day lead**, configurable). The **agent reconciles** incoming invoice emails against the schedule, updating amount and next-due and raising a **variance flag on a change of ±15% or more** (configurable). **Budgets** are per property and category. **Approvals** route above-threshold spend to the Principal — **£1,500 (UK) / S$2,500 (SG)** by default — with Approve/Reject and an above-threshold note.
@@ -409,15 +417,15 @@ The stack matches existing Hypervolt projects.
 | **Web frontend** | **React + StyleX** |
 | **Mobile** | **Flutter**, consuming the same API |
 | **Domain database** | **PostgreSQL 16** on AWS RDS, with **pgvector** for learned-categorisation embeddings |
-| **Ledger** | **TigerBeetle** — immutable double-entry postings only |
+| **Ledger** | **PostgreSQL** — balanced double-entry transactions/splits; corrections by reversal (ADR-001) |
 | **Object storage** | **S3** — original documents, photos, attachments, previews, backup artefacts |
 | **Auth** | **AWS Cognito** |
 | **LLM & embeddings** | **Claude on Amazon Bedrock** — email agent, **multimodal receipt OCR/extraction**, novel-item categorisation; **Bedrock embeddings** (Titan/Cohere) for history retrieval |
 | **Email out** | **AWS SES** |
 | **Scheduled jobs** | **AWS EventBridge Scheduler** — mailbox poll, reminders, schedule roll-forward, list roll-forward |
 | **Secrets** | **AWS Secrets Manager** |
-| **Local development** | **Docker Compose** — deterministic full stack incl. Postgres and TigerBeetle |
-| **Hosting & region** | **AWS, region `eu-west-1` (Ireland)** — settled; a dedicated AWS profile exists. Compute on **EC2 autoscaling + NixOS** (reusing Hypervolt's `nixos-bootstrap` + `ec2-autoscaling-group` Terraform modules + shared ALB); the backend ships as a `Universal` `.txz` pulled from the `pkgs` S3 bucket. Web app on **S3 + CloudFront**. CI: **GitLab CI** on Nix |
+| **Local development** | **Docker Compose** — Postgres, LocalStack/S3, backend, and web; events/realtime are in-process in the sandbox |
+| **Hosting & region** | **Target:** AWS `eu-west-1` (Ireland), EC2 autoscaling + NixOS, ALB, RDS, S3, Cognito, and CloudFront. The backend packaging/deploy path is declared but not staging-proven; GitHub Actions is the intended CI authority. |
 
 ### One API, two clients
 The React web app and Flutter mobile app are separate codebases sharing one backend API. Define the API once with Tapir and publish the OpenAPI contract as documentation; the **web client is a hand-written service layer with Zod validation at boundaries** (matching Hyperstore) and the Flutter client likewise — clients are not auto-generated. Web is the full management surface; mobile is the capture-and-on-the-go surface — receipt and asset-photo capture, quick events, lookups, Inbox confirmations, approvals. The API surface is sketched in **Appendix B**.
@@ -427,7 +435,7 @@ graph TD
     W["React + StyleX web app"] --> API
     M["Flutter mobile app"] --> API
     API["Scala 2.13 + Tapir backend"] --> DB["PostgreSQL — RDS"]
-    API --> TB["TigerBeetle — ledger"]
+    API --> PGLEDGER["PostgreSQL — ledger"]
     API --> S3["S3 — documents & media"]
     AUTH["AWS Cognito"] -.tokens.-> W
     AUTH -.tokens.-> M
@@ -492,11 +500,11 @@ Capture-first parity in the same language: an iPhone frame, a blurred **bottom t
 
 A large system; each milestone is independently shippable, and the household becomes usable well before the registry depth is complete. The prototype in `input/` is the visual target throughout; **M0/M1 stand up the StyleX design-token set and component library first.**
 
-- **M0 — Foundation.** Repo (monorepo: `/backend`, `/web`, `/mobile`, `/docs`, `/specs`), Docker Compose dev stack (Postgres 16, TigerBeetle, LocalStack), **Scala 2.13 + cats-effect + http4s + Tapir** skeleton with OpenAPI output, PostgreSQL + Flyway migrations, TigerBeetle integration skeleton, S3, **Cognito** with enforced MFA, **GitLab CI on Nix**, Terraform (EC2 + NixOS), the React + StyleX and Flutter shells, and the **design-token + component library** matching §16.
+- **M0 — Foundation target.** Repo monorepo, Docker Compose dev stack (Postgres 16 and LocalStack), **Scala 2.13 + cats-effect + http4s + Tapir** with OpenAPI, PostgreSQL + Flyway, S3-compatible storage, **Cognito**, GitHub Actions, Terraform (EC2 + NixOS), React + StyleX, Flutter, and the **design-token + component library** matching §16.
 - **M1 — Core spine.** Identity; the **permission matrix** (role + scope + level); Properties with rooms, sub-locations and custody; the unified Asset model (basic); categories (tree), tags, collections, asset groups; the in-house Document store with immutable originals. The grouped navigation shell.
 - **M2 — Household operations.** Tasks (native), Calendar (Google), **Lists** (propose/approve/roll-forward), Vendors & Contacts, People/HR, maintenance plans and the reminder engine, the Maintenance view. The household is operable from here.
 - **M3 — Finance: transactions, evidence & operations.** Bank-transaction ingestion (provider abstraction + CSV fallback), raw payloads, merchants, receipts/invoices, the OCR/parse pipeline, line items, reconciliation, bills and the recurring schedule, **payment methods**, the **pay queue**, budgets, approvals (per-jurisdiction thresholds).
-- **M4 — Ledger.** TigerBeetle posting model, posting groups, reconciliation state machine, derived financial views, unmatched-expensive-transaction detection. (Ledger remains hidden in the UI.)
+- **M4 — Ledger.** PostgreSQL double-entry posting model, posting groups, reconciliation state machine, derived financial views, and unmatched-expensive-transaction detection. (Bookkeeping machinery remains hidden in the UI.)
 - **M5 — Asset depth.** Lifecycle events, valuation snapshots, warranty/provenance/authenticity/insurance, typed verticals and category templates (incl. **Art**), line-item → asset creation, completeness scoring, legacy onboarding, merge/split/regroup.
 - **M6 — Email agent & rules.** Gmail ingestion (five mailboxes), Bedrock classification/extraction, the full action mapping incl. receipt → asset and list-item proposals, the unified Inbox (four streams), Trust settings (financial locked), the **rules engine** editor.
 - **M7 — Insights, search & data quality.** Faceted search, the ⌘K command palette, aggregate spend and lifetime-cost reporting, completeness scoring, registry-health, duplicate and anomaly detection, saved views.
@@ -555,7 +563,7 @@ The build is successful when the system can:
 - Stand up the **StyleX design-token set and component library (§16) first** — palette, type, pills, cards, tabs, filter rail, timeline, meta-grid, agent ribbon — so every module composes from it.
 - Build **milestone by milestone**. Get M0 deployed and authenticating on both clients before any feature work; build the M1 spine before going wide.
 - Define the database schema and the OpenAPI contract early — the domain model in §6 and Appendix A are the spine.
-- Keep PostgreSQL for domain data and TigerBeetle strictly for ledger postings. Never conflate bank transactions, receipts and ledger postings. The ledger stays hidden in the UI.
+- Keep PostgreSQL for domain data and the double-entry ledger (ADR-001). Never conflate bank transactions, receipts, and ledger postings. Bookkeeping machinery stays hidden in the UI.
 - Keep original uploaded documents immutable in S3; the agent files to S3, never Drive; separate raw imported data from normalised domain data; OCR output is always derived, correctable, versioned.
 - Write permission checks once, as shared server-side middleware reading the role×module matrix + property scope; agent actions take the same path.
 - Treat each integration (Gmail, Calendar, open-banking, Bedrock, Cognito, SES) as an isolated, individually testable adapter behind an internal interface; tasks are native, not an integration.

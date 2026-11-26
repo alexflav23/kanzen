@@ -1,6 +1,6 @@
 # F47 — Identity colour (a person *is* their colour)
 
-**Status**: 🟡 Spec — 2026-05-30. Small, visible, and immediate. Independent of multi-tenancy (works under both single and multi-tenant; the colour column lives on the user row regardless).
+**Status**: ✔️ Implemented (sandbox) — updated 2026-08-12. Persistence, self-service update API, web picker, shared palette, avatar rendering, and component tests exist. This status does not imply the application as a whole is production-ready.
 
 **Reads as**: each person picks a colour on their profile; that colour becomes a **rounded glow ring** around their avatar everywhere they appear; by looking at the glow you know who it is.
 
@@ -8,7 +8,7 @@
 
 ## 1. The "why"
 
-Today every `<Avatar>` is a soft accent-on-paper circle with initials — Lorna and Marcia look identical at a glance in a busy inbox row. The user wants identity to be visually instantaneous: *a person is their colour*. The same colour shows up on a comment, an assignee chip, a calendar event chip, a mention chip — so the eye tracks "who" without reading text.
+Original design problem: every `<Avatar>` used the same soft accent-on-paper treatment, making people hard to distinguish at a glance. The implemented identity colour now appears across avatars and collaborative surfaces so the eye can track “who” without reading text.
 
 ## 2. Design
 

@@ -1,6 +1,10 @@
 # Kanzen — Operator Setup & External Inputs
 
-**The single place that tracks everything *you* must provide** for Kanzen to build, deploy and run — AWS resources, third-party accounts, API credentials, DNS, and manual configuration. This is a **living document**: every feature spec that needs an external input adds its requirement here, so at any moment you can see exactly what's missing to "fully start the app and get it running."
+**The single place that tracks operator-provided inputs** — AWS resources,
+third-party accounts, API credentials, DNS, and manual configuration. It does not
+claim those inputs alone make Kanzen deployable or production-ready; engineering
+gaps live in the checkpoint/GitHub roadmap. This is a **living document**: every
+feature spec that needs an external input adds its requirement here.
 
 > Nothing here is a secret *value* — this lists **what to obtain and where it goes**. Actual secret values live in **AWS Secrets Manager** / **SSM Parameter Store** / **1Password**, never in git.
 
@@ -15,14 +19,14 @@
 |---|---|---|
 | App **secrets** (DB creds, API keys, OAuth client secrets) | **AWS Secrets Manager** | `{env}/kanzen/...` (mirrors Hypervolt) |
 | App **config** (non-secret: IDs, hosts, flags) | **AWS SSM Parameter Store** | `/{env}/kanzen/*` |
-| **CI/CD** values (deploy role, CloudFront IDs) | **GitLab CI/CD variables** | per the monorepo project |
+| **CI/CD** values (deploy role, CloudFront IDs) | **GitHub Actions environments/secrets** | target home for this GitHub repository; the legacy `.gitlab-ci.yml` is not a production gate |
 | Household **credentials** (bank logins, vault contents) | **1Password** | referenced by name only; Kanzen never stores them |
 | **Local dev** | `.env` via **direnv** + `docker-compose` | `.env.example` generated in F00 |
 
-> **The Terraform module (`terraform/kanzen`) now provisions the wiring for you** — so the operator fills *values*, not plumbing:
-> - **`config.tf`** writes the SSM parameters under `/kanzen/${env}/…` **auto-derived from the created resources** — `cognito/issuer` + `cognito/jwks-uri` (from the pool), `cognito/audience` (the web client id), `db/url` (the RDS endpoint), `s3/bucket`, `public-base-url`. This closes the F01 chain end-to-end: the pool's JWKS URL flows to the app config → the built-in `HttpJwks` validator fetches the live JWKS — **no application change**.
+> **The Terraform module (`terraform/kanzen`) declares much of the intended wiring, but it has not been apply-proven:**
+> - **`config.tf`** declares SSM parameters under `/kanzen/${env}/…` derived from Terraform resources — Cognito values, DB URL, S3 bucket, and public base URL. The code contains an `HttpJwks` path, but the full provision → boot → authenticate chain remains to be proven in #11/#26.
 > - **`secrets.tf`** creates the Secrets-Manager entries: a generated `blob-secret`, the `db-password` (from a sensitive var), and **empty containers** for the operator-supplied integration creds (`ses-config`, `gocardless-token`) to fill out-of-band.
-> - The IAM role already grants the app read access to exactly these prefixes; `terraform fmt`/`validate` run in CI (`infra-validate`); the backend `Universal/packageXzTarball` + the web build are produced by the `package` stage; `deploy` is `when: manual` (operator AWS creds via protected CI vars). So the remaining operator work is **credential values + `terraform apply`**, not engineering.
+> - The IAM role grants the app read access to these prefixes and the Terraform tree validates locally. The current pipeline/deploy files are **not yet a trustworthy production path**: real-stack E2E is [#8](https://github.com/alexflav23/kanzen/issues/8), versioned rollout/rollback is [#9](https://github.com/alexflav23/kanzen/issues/9), and storage wiring is [#7](https://github.com/alexflav23/kanzen/issues/7). Production launch still requires engineering as well as operator-provided values.
 
 ---
 
@@ -31,17 +35,17 @@ The must-haves to boot locally and stand up the first deployed environment. (Loc
 
 | # | What | Why | Your action | 🔴/🟡 |
 |---|---|---|---|---|
-| A1 | **AWS account + dedicated profile**, region **eu-west-1** | All infra | Confirm the Kanzen AWS account ID + profile name (spec says a dedicated Hypervolt eu-west-1 profile exists) | 🔴 |
-| A2 | **Terraform remote state** — S3 state bucket + assume-role ARNs | IaC | Confirm Kanzen gets a state bucket (`eu-west-1.tf.hypervolt`) + `global-kanzen-state-operator` / `kanzen-operator` roles (Hypervolt rbac module) | 🔴 |
-| A3 | **GitLab project** for the monorepo + CI variables + Nix runners + SSH deploy keys for private `gitlab.com/hypervolt/terraform`+modules | CI/CD, IaC modules | Create the project; grant deploy keys; set CI vars (deploy role, CloudFront dist IDs) | 🔴 |
-| A4 | **Shared VPC + ALB** (`aws-vpc-remote`, `infrastructure-lb`) | Networking | Confirm Kanzen may use the shared VPC/ALB or needs its own | 🔴 |
-| A5 | **RDS PostgreSQL 16** + **pgvector** enabled | Domain DB + learned categorisation | Provisioned by Terraform; confirm instance sizing; enable `pgvector` | 🔴 |
-| A6 | **S3 buckets** — `kanzen.{env}.eu-west-1.hypervolt`, `kanzen-docs.{env}…`, shared `pkgs` | App + documents + deploy artifacts | Created by Terraform | 🔴 |
+| A1 | **AWS account + dedicated deployment identity/profile**, region **eu-west-1** | All infra | Choose and record the Kanzen account ID and least-privilege deployment identity; no usable profile is proven by this repo | 🔴 |
+| A2 | **Terraform remote state** — S3 state bucket + deployment identity | IaC | Choose and create the reviewed state bucket/locking convention; current docs/config examples disagree and must be reconciled in #26 | 🔴 |
+| A3 | **GitHub Actions** environments, CI variables, suitable runners, and credentials for private Terraform modules | CI/CD, IaC modules | Configure protected environments, AWS OIDC/deploy role, module access, and the pipeline tracked in #8/#9 | 🔴 |
+| A4 | **VPC + ALB topology** | Networking | Current Terraform declares a dedicated VPC/ALB while older plans assumed shared Hypervolt infrastructure; decide and reconcile under #26 | 🔴 |
+| A5 | **RDS PostgreSQL 16** + **pgvector** enabled | Domain DB + learned categorisation | Declared by Terraform; confirm sizing/extensions and prove migration/runtime compatibility in #26 | 🔴 |
+| A6 | **S3 buckets** — environment-specific documents and release packages | App + documents + deploy artifacts | Declared by Terraform; prove credentials, URL wiring, versioning/immutability, and lifecycle in #7/#26 | 🔴 |
 | A7 | **Domain `kanzen.family`** + `app.kanzen.family`, **Route53** zone, **ACM** certs (incl. us-east-1 for CloudFront) | Web app, auth, email | Confirm domain ownership + DNS control | 🔴 |
-| A8 | **AWS Cognito user pool** (TOTP MFA enforced) | Sign-in (F01) | Provisioned by Terraform; for local dev a dev-mode issuer is fine (F00 open Q) | 🔴 |
+| A8 | **AWS Cognito user pool** (target: TOTP MFA enforced) | Sign-in (F01) | Declared by Terraform; prove pool policy, principal bootstrap, token claims, and live login under #11/#26 | 🔴 |
 | A9 | **AWS SES** — verify `kanzen.family` (DKIM/SPF/DMARC), request **production access**, verified from-address (`no-reply@kanzen.family`) | Invites, reminders | Add DNS records; request SES prod access | 🔴 (for invites) |
 | A10 | ~~TigerBeetle instance~~ — **dropped (ADR-001)**; the general ledger is Postgres double-entry on RDS (A5) | Ledger (F18) | **None** — no separate ledger infra to provision | 🟢 |
-| A11 | **Apache Pulsar** (event backbone) — local via Docker Compose; deployed mirrors Hypervolt (Consul `pulsar.service`) | Event queue / notifications (F34) | Confirm Kanzen gets a Pulsar cluster (Terraform/Consul) | 🟡 (F34; local now) |
+| A11 | **Durable cross-instance event transport** — Apache Pulsar is the current target, but no local Compose service or deployed cluster is wired | Event queue / notifications / realtime (F34/F48) | Decide/provision the transport and replace the in-process relay under #15; no input is needed for the current single-instance sandbox | 🟡 |
 | B6+ | **APNs + FCM** keys now needed for **push notifications** (F34), earlier than just mobile | Notifications (F34) + mobile (F31) | Create Firebase (FCM) + Apple APNs auth key | 🟡 F34 |
 
 ---
@@ -72,7 +76,7 @@ The must-haves to boot locally and stand up the first deployed environment. (Loc
 - **Singapore** open-banking provider — **still to decide** (SGFinDex / Finverse / Brankas), separate connector. 🟡 later
 
 ### B6. Push notifications — FCM + APNs (F06 reminders, F31 mobile)
-- **Firebase project** (FCM service account/key) + **Apple APNs auth key** (`.p8`, Key ID, Team ID). *(Your action.)* ⚪/🟡 F31 (reminders work via email until mobile lands)
+- **Firebase project** (FCM service account/key) + **Apple APNs auth key** (`.p8`, Key ID, Team ID). *(Your action.)* ⚪/🟡 F31; the alternative email-delivery path is also a stub until #15.
 
 ### B7. 1Password (reference only)
 - Vault **names** for Wardian / Singapore (and payment-method display metadata). Kanzen stores names only — never credentials. *(Your action.)* ⚪
@@ -86,15 +90,16 @@ The must-haves to boot locally and stand up the first deployed environment. (Loc
 | ID | Item | For | Where it goes | Status |
 |---|---|---|---|---|
 | A1 | AWS account + eu-west-1 profile | all | — | 🔴 ☐ |
-| A2 | Terraform state bucket + roles | IaC | — | 🔴 ☐ |
-| A3 | GitLab project + CI vars + module deploy keys | CI/CD | GitLab | 🔴 ☐ |
-| A4 | Shared VPC + ALB access | network | Terraform | 🔴 ☐ |
+| A2 | Terraform state bucket + deployment identity | IaC | — | 🔴 ☐ |
+| A3 | GitHub Actions environments + CI vars + module credentials | CI/CD | GitHub | 🔴 ☐ |
+| A4 | VPC + ALB topology decision | network | Terraform | 🔴 ☐ |
 | A5 | RDS PG16 + pgvector | DB | Terraform | 🔴 ☐ |
-| A6 | S3 buckets (app/docs/pkgs) | storage | Terraform | 🔴 ☐ |
+| A6 | S3 documents + release buckets | storage | Terraform | 🔴 ☐ |
 | A7 | Domain + Route53 + ACM | web/auth/email | DNS | 🔴 ☐ |
 | A8 | Cognito user pool (MFA) | F01 | Terraform/SSM | 🔴 ☐ |
 | A9 | SES domain verify + prod access | F01/F11 | DNS/SES | 🔴 ☐ |
 | A10 | ~~TigerBeetle host~~ — dropped (ADR-001); GL on RDS Postgres | F18 | — | 🟢 n/a |
+| A11 | Durable cross-instance event transport (Pulsar target) | F34/F48 | Infrastructure + app config | 🟡 ☐ |
 | B1a | Google OAuth client (sign-in) | F01 | Secrets Manager | 🟡 ☐ |
 | B1b | Apple Sign in (Services ID + key) | F01 | Secrets Manager | 🟡 ☐ |
 | B3a | Google service account + DWD + APIs | F07/F25 | Secrets Manager | 🟡 ☐ |
@@ -111,7 +116,9 @@ The must-haves to boot locally and stand up the first deployed environment. (Loc
 ---
 
 ## D. Decisions still pending from you (from the specs)
-These don't block the build but I'll need them before the named feature ships:
+These do not block the local sandbox, but they must be dispositioned before the
+named feature ships. The complete decision register is
+[#38](https://github.com/alexflav23/kanzen/issues/38):
 - **Singapore open-banking provider** (F12) — SGFinDex vs Finverse vs Brankas.
 - **Apple Sign in scope** (F01) — web + mobile, or iOS-only initially.
 - **Cognito local-dev strategy** (F00) — dev pool vs dev-mode issuer.
@@ -121,4 +128,4 @@ These don't block the build but I'll need them before the named feature ships:
 
 ---
 
-*Maintained by Claude Code alongside the feature specs. When a spec's §7 (integrations) introduces a new external input, it is added here. **Last updated: all 44 features (F00–F43) built in sandbox; integrations captured. Nothing operator-provided has been wired yet — the whole platform currently runs locally (Docker stack, dev-auth JWTs, in-memory blob store, seeded data, in-process event relay).** No net-new external inputs from the Wealth module (F39–F43): it sits on the existing RDS Postgres + FX (B5c). The remaining operator work is the §C checklist — flipping sandbox → real AWS for the Final "Hardening & launch" milestone.*
+*Last reconciled with the implementation checkpoint on 2026-08-12. Local development uses PostgreSQL, dev JWTs, LocalStack through the AWS SDK object-store implementation, seeded data, and in-process event transport. External-service adapters remain sandboxed as listed above. Operator inputs alone do not make the system production-ready: complete the correctness and production milestones in [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md).*

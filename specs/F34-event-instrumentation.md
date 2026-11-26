@@ -1,6 +1,6 @@
 # F34 — Unified event pipeline (instrumentation pass)
 
-**Status**: 🟡 Spec — 2026-05-30 (not yet executed). The F34 backbone is built; this spec finishes the producer side so *every* meaningful domain write publishes a typed event, and lays out the subscriber roadmap.
+**Status**: **Critical partial — re-audited 2026-08-12.** The F34 backbone is built and producer coverage has grown, but the invariant that *every* meaningful domain write publishes a transactional typed event is not satisfied. Completion is owned by [#4](https://github.com/alexflav23/kanzen/issues/4); cross-instance transport/delivery is [#15](https://github.com/alexflav23/kanzen/issues/15).
 
 **Reads as**: an extension to the existing F34 backbone, not a new feature. The architecture isn't changing — the *instrumentation reach* is.
 
@@ -8,7 +8,12 @@
 
 ## 1. Why now
 
-Today the F34 backbone is real but massively under-used. Concrete audit (2026-05-30):
+The F34 backbone is real but under-used. The original 2026-05-30 audit below is
+historical. A 2026-08-12 recount found 11 producer invocations across eight API
+modules plus the shared `DomainWriter`; this is progress, not comprehensive write
+coverage.
+
+Original audit (2026-05-30):
 - `Envelope` + `EventRepo.emit` + `event_outbox` (JSONB payload) + `Relay` + `Consumer` trait + `NotificationFanout` + `IndexConsumer` all present (`backend/src/main/scala/com/kanzen/events/*`).
 - **Total `EventRepo.emit` call sites**: 4 — `Collab.scala:174` and `:228` (`comment_mentioned` on add + edit), `Tasks.scala:183` (one task event), `AssetEventRepo.add`. Everything else (asset moves, expense submits, calendar create/update/delete, document upload, list item approve, role grants, …) audits but **does not emit**.
 - The consumers that exist (notifications, RAG indexing) are effectively starved.

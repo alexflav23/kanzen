@@ -1,5 +1,5 @@
-# Kanzen infrastructure (Terraform). Per CLAUDE.md: AWS eu-west-1, EC2 autoscaling + NixOS,
-# shared ALB, RDS Postgres 16, S3, Cognito, CloudFront. State in S3; workspaces = env.
+# Kanzen infrastructure target: AWS eu-west-1, EC2 autoscaling + NixOS,
+# a module-owned ALB/VPC, RDS Postgres 16, S3, Cognito, and CloudFront.
 #
 # Usage (operator, at the launch wave — needs real AWS credentials + the SETUP.md inputs):
 #   cd terraform/kanzen
@@ -8,8 +8,7 @@
 #   terraform plan -var-file=staging.tfvars
 #   terraform apply -var-file=staging.tfvars
 #
-# This module is the launch substrate for the "Hardening & launch" milestone; the application
-# (backend + web) is sandbox-complete and deploys onto it once the operator provisions the estate.
+# This module is declared and locally validated but not apply/rehearsal-proven (#26).
 
 terraform {
   required_version = ">= 1.6"
@@ -25,7 +24,7 @@ terraform {
     }
   }
 
-  # Remote state in S3 (bucket + lock table created out-of-band, once per org). Per-env state
+  # Remote state in S3 (bucket created out-of-band, once per org). Per-env state
   # is keyed by the Terraform workspace, so staging/prod never collide.
   backend "s3" {
     bucket       = "kanzen-tfstate"

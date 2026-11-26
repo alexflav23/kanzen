@@ -1,18 +1,21 @@
-# Kanzen — Implementation Plan (single source of truth)
+# Kanzen — implementation plan and build history
 
-The one plan we build against. Bridges the spec (`../Kanzen-Platform-Spec.md`, the *what/why*) and the per-feature specs (`F__-*.md`, the *exactly how*). Supersedes the former `00-product-completion-plan.md` (merged here).
+This plan bridges the platform spec (`../Kanzen-Platform-Spec.md`, the *what/why*) and the per-feature specs (`F__-*.md`, the *exactly how*). It also preserves the historical wave tracker. The current factual implementation assessment lives in [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md); that checkpoint overrides historical `Done (sandbox)` claims when they conflict.
 
 ## Vision
 Private **family-office / UHNWI** software, built by the owner for themselves: household operations + a full **asset registry**, on a core of **GnuCash-grade double-entry accounting** (translated to a modern stack on a **Postgres double-entry general ledger**), with an **AI capture pipeline** (OCR + ML categorisation; absorbs the `marvis` expense engine) and a **Private Wealth module** (consolidated net worth, investments, multi-entity). Real personas: Toby (Principal), Lorna (Manager), Marcia/Siti (Staff), + the email Agent.
 
-## Where we are (honest)
-Real: the StyleX design system + **theme engine** (light/dark, static CSS extraction). **44 feature specs (F00–F43)** written, each with UAT acceptance scenarios. **Phase 0 rails + Phase 1 walking skeleton done and verified end-to-end** (May 2026): config→Flyway→Doobie boot, Cognito JWKS auth + dev-JWKS fallback, default-deny `Authorizer` from `permission_rules`, seeded real users + 2 properties.
+## Where we are (checkpoint: 2026-08-12)
 
-**All 44 features now at ✔️ Done (sandbox)** (May 2026): every feature has a backend vertical slice — Tapir API + authz + migration/seed — proven by **425 backend tests** (weaver + Testcontainers-PG, FreeSpec for pure logic), plus the web surface for the M1/Wave-B/C-D core (Vitest 56 + live Playwright, a11y/axe clean) and the Flutter companion (6 screens + capture-first Triage, widget tests). CI gates **backend + web + flutter** on every push (F0.4); `scalafmtCheckAll` clean. House invariants are each proven by a test: Kanzen never moves money (mark-paid manual-only → 409), single-spend (reconcile-once → 409), Principal-private + Manager field-strip, registry/finance/search/NL permission- & scope-filtered (no leak via totals → 403/404), agent financial/asset actions never auto-commit (F27 → 409), backup→restore faithful round-trip (F30 AC4), double-entry balanced-or-rejected (422).
+Kanzen is a **broad local sandbox alpha**. The web, mobile, API, and PostgreSQL layers are connected, and substantial household, registry, property, finance, wealth, and collaboration workflows operate on real local data. It is not a disconnected mock shell.
 
-**Not yet done (the gap to launch, much of it operator-gated per `SETUP.md`):** deferred *enhancement* web surfaces (Inventory value-totals [valuation-method decision pending] / Property·Tag filters / Timeline view / photo-cards, AssetDetail provenance·documents·quick-actions sections, Lists ordering workflow, Calendar week/month grid [event-creation shipped], **Vehicles** [from-scratch — needs scoping] — Settings role-management + dynamic/estate roles, Collections, Calendar new-event, Wealth dashboards, Inbox/⌘K all shipped); **prod integrations** — real Cognito pool, S3/LocalStack→real S3, Gmail+Bedrock, GoCardless, Pulsar transport, ECB FX job, APNs/FCM/SES; **real AWS** via Terraform/NixOS + **prod-credential swap**; and remaining hardening rigor (a11y/axe sweep, authz fuzzing, perf, visual-diff goldens; a11y ✓). "Done (sandbox)" ≠ "Done (prod)": the sandbox stack proves every feature end-to-end against dockerised Postgres; launch needs the operator to provision the real estate. "Tested module exists" ≠ done.
+It is also **not production-ready**. The code audit found critical tenant-scoping gaps in long-tail repositories, inconsistent audit/event coverage, a backup that covers only five tables, production deployment/storage mismatches, and deterministic external-service adapters. Those are correctness and trust gaps, not merely operator credential swaps.
 
-**Web-depth pass (2026-05-26).** Closing the gap between "backend done" and "a real user can use the screen": **all mock data deleted** from the web (`src/data/` is now just the money helper — no screen can fall back to demo data); a **token-derived identity engine** (`web/src/auth/claims.ts` → `AuthContext.role`) recalibrates role-gated UI synchronously with the bearer (fixed the impersonation→403 race). Five screens rebuilt to real, deep, prototype-grade and verified live: **Lists** (master-detail + approval queue + cadence/place-order), **Dashboard** (100% live reads), **PropertyBible** (defect lifecycle + editable rooms), **People** (HR roster + compliance + add), **Wealth** (realistic balanced UHNWI book ~£6.67m). See the **End-to-end UI completeness audit** below for the per-feature web-UI status (🟢 9 complete · 🟡 17 core-done · 🔵 13 backend-only). Backend + 61 web unit + full Playwright e2e (incl. audit/a11y guardrails) green.
+The complete evidence, capability matrix, verification results, and linked remediation backlog are in [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md). GitHub milestones sequence the work from [tenant safety](https://github.com/alexflav23/kanzen/milestone/1), through [production core](https://github.com/alexflav23/kanzen/milestone/2) and [live integrations](https://github.com/alexflav23/kanzen/milestone/3), to [workflow/mobile depth](https://github.com/alexflav23/kanzen/milestone/4).
+
+Historical counts and `Done (sandbox)` annotations below describe what a wave believed it had delivered at the time. They are not current proof of the full Definition of Done. Use **implemented (sandbox)**, **partial**, **adapter seam only**, **spec only**, and **production-ready** for new status updates.
+
+Every retained `Deferred`, `Remaining`, unchecked, quality, operator, and open-decision item found in this plan during the 2026-08-12 reconciliation has a GitHub owner in the [F00–F48 roadmap coverage ledger](00-implementation-checkpoint.md#f00f48-roadmap-coverage-ledger). Any future deferral must include an issue link in the same change.
 
 ## Definition of Done (every feature)
 Full **web UI** (all states, light/dark, a11y) · **mobile** surface (or N/A) · **Tapir API** (auth + RBAC + audit) · **wired** (web/mobile consume the real API; its mock deleted) · **integration** (real or flagged sandbox) · **full test pyramid** · **design-matched** · **invariants honoured**. Done only when a real user can use it end-to-end against the real backend.
@@ -22,7 +25,7 @@ Full **web UI** (all states, light/dark, a11y) · **mobile** surface (or N/A) ·
 
 **Per-slice gates (do ALL before flipping status — the robust step-through):**
 0. **Frame** — read the feature spec's acceptance + the `input/` design; state this slice's scope + explicit out-of-scope (record deferrals in the plan so they're never lost).
-1. **Backend rigor** — Flyway migration (idempotent, registered in `specs/01-data-model.md` order) + **real seed** (not mocks); DB invariants (uuid PK · timestamptz · money = integer minor units + ISO currency · `owner_id` · soft-delete); every meaningful write → `audit_log_entries`.
+1. **Backend rigor** — Flyway migration (idempotent, registered in `specs/01-data-model.md` order) + **real seed** (not mocks); target DB invariants (uuid PK · timestamptz · money = integer minor units + ISO currency · explicit `tenant_id` on tenant-owned rows · appropriate soft-delete); every meaningful write → transactional audit/event records. The current tenant/audit enforcement gaps are #1/#2/#4.
 2. **AuthZ — test the DENY paths**, not just the happy path: 403 wrong role · 404 out-of-scope · field-level stripping (e.g. valuations for Manager) · search/aggregates filtered server-side.
 3. **House invariants checklist** (every slice): never moves money · financial/asset creation always *proposed*, never auto-commit · ledger hidden in UI (statements/registers only) · source documents immutable · everything permission+scope-filtered server-side · registry/finance Principal-private (Manager carve-out).
 4. **Tapir/OpenAPI** — every endpoint `.summary(...)`'d, live at `/docs`.
@@ -40,7 +43,7 @@ Full **web UI** (all states, light/dark, a11y) · **mobile** surface (or N/A) ·
 - **Money:** integer minor units + ISO currency everywhere; dinero.js on web; **FX (F37) before any multi-currency reporting**.
 - **Ledger:** the general ledger is **Postgres double-entry** — TigerBeetle dropped (not an exchange). See `02-accounting-ledger-architecture.md` (**ADR-001**): source-of-truth, value/amount multi-currency, commodity precision, posting cookbook.
 - **Wealth:** **multi-entity / multi-book from the start** (every account/txn entity-scoped; consolidation); **full investment accounting** (lots, capital gains, dividends, corporate actions, live prices).
-- **Tracking:** status `Backlog → In-slice → Done (sandbox) → Done (prod)`; one slice in flight; wave gate before the next.
+- **Tracking:** use the checkpoint vocabulary `spec only → adapter seam only/partial → implemented (sandbox) → production-ready`; link unfinished acceptance criteria to GitHub issues.
 
 ## Phase 0 — rails (one-time, no features yet)
 API scaffold (`/api`, error model, OpenAPI, **Cognito JWKS middleware + default-deny Authorizer**) · web data layer (TanStack Query + Zod + Cognito login + loading/empty/error/forbidden) · **CI** (backend+web+Flutter on every push) · local real-data stack (docker Postgres seeded: real users + 2 properties) · Flutter foundation (Dart client + capture-first IA) · visual-diff harness. **Gate:** rails exist, CI green, app runs on real Postgres.
@@ -257,7 +260,7 @@ Bible has only Overview/Rooms/Defects; spec wants the full record. Per F03 §5.
 - [ ] 🔒 **Hardening** perf pass · visual-diff goldens (Linux CI).
 
 ### Mobile track (F31, parallel)
-- [ ] Flutter companion is mock-data parity screens; real Dart API client + camera/OCR + offline queue + push deep-links are a separate surface.
+- [~] Flutter companion has a real Dart API/session layer and six API-backed data screens. Real hosted authentication, camera/OCR capture, offline queueing, push, and deep links remain in [#23](https://github.com/alexflav23/kanzen/issues/23).
 
 ## Cross-cutting (apply throughout)
 - **Intelligent capture pipeline:** capture (F25/F31/F05/F12) → OCR (F13) → **ML categorise + brand/product resolution** (F13/F27) → reconcile (F14) → **post to the general ledger** (F18) → **propose inventory asset** from line items, with provenance (F04/F19/F20/F21) → confirm in Triage (F26). **AI proposes; the Principal decides** — non-financial steps may auto-apply above confidence, but **financial postings + asset/inventory creation are never auto-committed** (F27).
@@ -279,7 +282,7 @@ ScalaTest **FreeSpec** (rules) · **weaver** (endpoint + authz/field-filter) · 
 **Cognito (Phase 0/1 — critical path, first)** · GoCardless (F12) · Bedrock (F13/F25) · Google Gmail/Calendar/Drive (F07/F25/F32) · S3 (F05/F30) · **market-data quotes** (F40) · Pulsar (F34) · SES (notifications) · Terraform/DNS/CloudFront (final wave). Missing input → Done (sandbox), not Done (prod).
 
 ## Stack (locked in F00, mirrors Hypervolt)
-Scala 2.13 · cats-effect 3 · http4s ember · Tapir + OpenAPI · Circe · Doobie · Flyway · **PostgreSQL 16** (+ pgvector; double-entry GL, ADR-001) · S3 · **AWS Cognito** (not Keycloak) · React 19 + Vite + **StyleX** (hand-written services + Zod, TanStack Query, dinero.js) · Flutter · GitLab CI on Nix · Terraform (EC2 autoscaling + NixOS) · eu-west-1 · Secrets Manager + SSM.
+Scala 2.13 · cats-effect 3 · http4s ember · Tapir + OpenAPI · Circe · Doobie · Flyway · **PostgreSQL 16** (+ pgvector; double-entry GL, ADR-001) · S3 · **AWS Cognito** (not Keycloak) · React 19 + Vite + **StyleX** (hand-written services + Zod, TanStack Query, dinero.js) · Flutter · Terraform (EC2 autoscaling + NixOS) · eu-west-1 · Secrets Manager + SSM. The repository is hosted on GitHub; the existing `.gitlab-ci.yml` remains historical pipeline infrastructure until [#8](https://github.com/alexflav23/kanzen/issues/8) establishes the real end-to-end CI stack.
 
 ## Status legend
-✅ spec complete · ⬜ Backlog · 🚧 In-slice · ✔️ Done (sandbox) · ✅✅ Done (prod). Update this table as the single live tracker.
+✅ spec complete (requirements only) · ⬜ spec only · 🟠 adapter seam only · 🟡 partial · ✔️ implemented (sandbox) · ✅✅ production-ready. The authoritative live tracker is [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md) plus linked GitHub issues.

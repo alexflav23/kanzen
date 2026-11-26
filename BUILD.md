@@ -1,71 +1,123 @@
-# Kanzen — Build status
+# Kanzen — build and implementation status
 
-Implementation lives on the **`build`** branch (the plan + specs are on `spec`). Built strictly to the specs in `specs/` and the conventions in `CLAUDE.md`.
+> Current as of **2026-08-12**, audited at commit `1b591d0` on branch `build`.
+> The authoritative status assessment is
+> [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md).
 
-## Honest status — NOT implementation-complete
+## Current verdict
 
-Earlier revisions of this file said "all 38 features complete." That was wrong:
-it counted **tested code modules**, not features a user can actually use. The
-three layers (backend / web / mobile) **do not connect** — nothing flows
-UI → API → DB → integration. Realistic product completion: **~15–20%**,
-concentrated in backend domain logic and the design system.
+Kanzen is a **broad local sandbox alpha**. It is no longer a disconnected set of
+mock screens: the web and mobile clients call a substantial Tapir/Doobie/Postgres
+backend, and the deepest household, asset, property, finance, wealth, and
+collaboration workflows are usable against local seeded data.
 
-### What is actually real
-- **Design system + theme engine** ✅ — StyleX tokens + `createTheme` light/dark
-  + `ThemeContext` (⌘D, persistence) + **static CSS extraction**. Working.
-- **Backend domain logic** — 48 repo/service files (~37 feature areas) with
-  **126 passing tests** (FreeSpec + weaver + Testcontainers/Postgres 16). Real,
-  but **isolated**: the running server only serves `/api/health` + `/docs`.
-  Only ~2 files define HTTP endpoints; the rest is not wired to anything.
-- **Web** — **5 of 17** nav screens built (Dashboard, Inventory, Finance,
-  Properties, People) + 2 detail views, deepened to the `input/` design. The
-  other **12 are "Coming soon" stubs**. All screens run on **mock data — not
-  connected to the backend.**
-- **Mobile** — a 5-screen Flutter shell on mock data.
+It is **not production-ready**. Tenant isolation is incomplete in long-tail
+repositories, audit/event coverage is inconsistent, backup is partial, production
+deployment has known correctness gaps, and most external services still use
+deterministic adapters.
 
-### What is NOT done (the bulk of the work)
-- **API layer**: Tapir endpoints for the ~37 feature areas, wired into the
-  server (today only `/health` is served).
-- **Web ↔ backend**: hand-written services + Zod replacing every mock module;
-  auth (Cognito) on the client.
-- **Real integrations**: Cognito, GoCardless, Bedrock, Gmail/Calendar/Drive, S3,
-  TigerBeetle, Pulsar — currently **simulated in logic, no live clients**
-  (operator inputs tracked in `SETUP.md`).
-- **Remaining ~12 web screens** (Inbox, Triage, Calendar, Insights, Collections,
-  Lists, Backup, Vendors, Vehicles, Documents, Tasks, Settings/RBAC matrix).
-- **Mobile**: the capture-first Triage flow + real data.
+Do not use `Done (sandbox)` to mean production completion. The project now uses
+the status vocabulary in the checkpoint: **implemented (sandbox)**, **partial**,
+**adapter seam only**, **spec only**, and **production-ready**.
 
-### Test counts (real, but they only cover the above)
-backend **126** (domain logic, isolated) · web **Vitest 14** + **Playwright 21**
-(5 mock-data screens + theme) · mobile **Flutter 6** (shell). Green — but green
-≠ shipped; they test the modules that exist, not an end-to-end product.
+## What is implemented
 
-### Backend domain modules with tests (code exists, not served via API)
-F00 foundation · F01 identity · F02 RBAC · F03 properties · F04 assets (JSONB) ·
-F05 documents · F06 tasks · F07 calendar · F08 lists · F09 vendors · F10 people ·
-F11 maintenance · F12 bank ingest · F13 receipts · F14 reconciliation · F15 bills ·
-F16 pay queue · F17 expenses · F18 ledger · F19 lifecycle · F20 valuation ·
-F21 warranty · F22 templates · F23 completeness · F24 restructure · F25 agent ·
-F26 inbox · F27 trust · F28 search · F29 insights · F30 backup · F32 NL query ·
-F33 extensibility · F34 events · F35 products · F36 replenishment · F37 FX.
+- Backend boot/config, Flyway migrations, Doobie/PostgreSQL, Tapir/OpenAPI,
+  Cognito-style JWT validation, default-deny RBAC, impersonation, and S3-compatible
+  object storage.
+- Deep asset registry, Property Bible, documents, people/vendors, tasks, lists,
+  calendar, inbox/chat/comments, and notification workflows.
+- Bills, recorded payments, expenses/approvals, budgets, bank transaction records,
+  receipt records, reconciliation suggestions, tax estimates, double-entry ledger,
+  entities, investment lots/FIFO, net worth, and statements.
+- 29 routed web pages backed by service modules. Unknown paths—not named product
+  routes—use the `Coming soon` fallback.
+- A Flutter companion with API-backed screens and a real session/client layer.
+
+The detailed capability matrix and the distinction between working slices and
+semantic shells are in the [implementation checkpoint](specs/00-implementation-checkpoint.md).
+
+## Critical gaps
+
+- Complete tenant isolation and prove it across every tenant-owned domain:
+  [#1](https://github.com/alexflav23/kanzen/issues/1),
+  [#2](https://github.com/alexflav23/kanzen/issues/2), and
+  [#3](https://github.com/alexflav23/kanzen/issues/3).
+- Enforce audit records and transactional events for every meaningful write:
+  [#4](https://github.com/alexflav23/kanzen/issues/4).
+- Replace the five-table backup with a complete encrypted relational-and-blob
+  round trip: [#6](https://github.com/alexflav23/kanzen/issues/6).
+- Repair production S3, CI/E2E, deployment, and observability:
+  [#7](https://github.com/alexflav23/kanzen/issues/7)–[#10](https://github.com/alexflav23/kanzen/issues/10).
+- Replace live-service stubs and complete authentication provisioning:
+  [#11](https://github.com/alexflav23/kanzen/issues/11)–[#17](https://github.com/alexflav23/kanzen/issues/17).
+
+The long-tail feature, quality, staging, Drive, reporting, and spec-decision work
+found in the reconciliation pass is tracked in
+[#24](https://github.com/alexflav23/kanzen/issues/24)–[#39](https://github.com/alexflav23/kanzen/issues/39).
+
+## Verification snapshot
+
+The 2026-08-12 audit produced the following local evidence:
+
+| Surface | Result |
+|---|---|
+| Web production build | passed |
+| Web unit tests | 176 passed in 52 files |
+| Flutter analysis | clean |
+| Flutter tests | 17 passed |
+| Scala formatting | passed |
+| Backend compile | passed |
+| Backend tests | 294 passed; 101 Testcontainers tests could not start because Docker was unavailable |
+| Terraform format + validate | passed |
+| Playwright | 133 tests declared; not run because the live backend/database stack was unavailable |
+
+These counts are a dated observation, not a permanent project claim. The
+Docker-backed and browser suites must run in CI before a production-readiness
+claim; that work is tracked in [#8](https://github.com/alexflav23/kanzen/issues/8).
 
 ## Run it
+
 ```bash
-# Backend (needs Docker running for the integration test)
-cd backend && sbt test            # FreeSpec + weaver + Testcontainers IT
-cd backend && sbt run             # serve :28080 (/api/health, /docs) — local +20000 port
+# Local dependencies
+docker compose up -d
 
-# Web
-cd web && npm install
-cd web && npm test                # Vitest (UI + unit)
-cd web && npx playwright install chromium && npm run e2e   # Playwright browser e2e
+# Backend (:28080, OpenAPI at /docs)
+cd backend
+sbt test
+sbt run
 
-# Local stack
-docker compose up                 # Postgres 16 + LocalStack + TigerBeetle
+# Web (:23020 in the local convention)
+cd web
+npm install
+npm test -- --run
+npm run build
+
+# Browser tests require the migrated/seeded DB, backend, and web app to be running
+npx playwright install chromium
+npm run e2e
+
+# Mobile
+cd mobile
+flutter analyze
+flutter test
+
+# Infrastructure syntax/shape
+cd terraform/kanzen
+terraform fmt -check -recursive
+terraform init -backend=false
+terraform validate
 ```
-CI runs all three suites — see `.gitlab-ci.yml`.
 
-## Honest roadmap
-This is **F00 of 38 features (F00–F37)**. The foundation is complete and green; the remaining features (identity/auth, RBAC, properties, the asset registry, finance/ledger, the agent, search, etc.) are a large, ongoing build delivered milestone-by-milestone, each as a tested increment against its `specs/F__-*.md`. Several features additionally require the external inputs in `SETUP.md` (AWS, Cognito, GoCardless, Bedrock, Google Workspace) before they can run beyond mocked/local tests.
+## Project tracking
 
-**Next slices:** typed config loading (Hypervolt `ValidatedNel` pattern) · admin/health `:9990` + metrics `:9464` · F01 identity model (users/login_identities/sessions) + auth middleware · F02 RBAC enforcement — each with unit + integration + (where UI) Vitest/Playwright tests.
+Work is tracked in [GitHub issues](https://github.com/alexflav23/kanzen/issues)
+and four [milestones](https://github.com/alexflav23/kanzen/milestones):
+
+1. Trustworthy Multi-Tenant Alpha
+2. Production-Ready Core
+3. Live Integrations Beta
+4. Workflow & Mobile Depth
+
+When a change materially alters a capability or closes one of the recorded gaps,
+update the checkpoint and the relevant feature spec in the same pull request.
