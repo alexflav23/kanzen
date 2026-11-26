@@ -127,4 +127,34 @@ Every historical open question across `F00`–`F48` has been formally dispositio
 
 ---
 
+## E. Launch Readiness Checklist & Owner Disposition ([#26](https://github.com/alexflav23/kanzen/issues/26))
+
+Every `SETUP.md` item in Sections A–C has an explicit owner, rehearsal verification evidence, and launch disposition recorded below. Automated local/staging verification runs via `./scripts/rehearse-release.sh` (which exercises Terraform validation, `/health` + `/ready` + `/metrics`, tenant bootstrap, `/api/me`, S3 write-once document upload/download via signed API URLs, and encrypted backup/validate/dry-run/restore).
+
+| ID | Item | Owner | Rehearsal / Code Proof | Launch Disposition (`2026-11-26`) |
+|---|---|---|---|---|
+| **A1** | AWS account (`eu-west-1`) & deploy IAM role | **Principal / Ops** | `terraform/kanzen/versions.tf`, `.github/workflows/deploy.yml` (`AWS_DEPLOY_ROLE_ARN` OIDC) | Operator supplies `AWS_DEPLOY_ROLE_ARN` in GitHub `staging`/`prod` Environments at first live AWS apply (zero paid resources created automatically). |
+| **A2** | Terraform S3 remote state (`kanzen-tfstate`) | **Principal / Ops** | `terraform/kanzen/versions.tf` (`backend "s3"`, `use_lockfile = true`, workspace-isolated) | Validated via `terraform validate`; operator creates `s3://kanzen-tfstate` once before first `deploy.yml` run. |
+| **A3** | GitHub Actions environments & required checks | **Engineering / Ops** | `.github/workflows/ci.yml` (6 required checks), `.github/workflows/deploy.yml`, `.gitlab-ci.yml` retired (`#8`, `#9`) | **Ready** — CI & ordered rollback-safe deploy pipelines committed and verified. |
+| **A4** | Dedicated VPC + ALB topology | **Engineering** | `terraform/kanzen/network.tf`, `compute.tf` (`:8080` API, `:9990 /ready`, `:9464 /metrics`) | **Decided & Validated** — Dedicated per-workspace VPC + ALB adopted (`terraform validate` green). |
+| **A5** | RDS PostgreSQL 16 + `pgvector` | **Engineering / Ops** | `terraform/kanzen/data.tf`, Flyway migrations, Testcontainers PG16 ITs | **Ready** — Encrypted Multi-AZ (prod) RDS PG16 declared; schema & `pgvector` verified in CI/local Docker. |
+| **A6** | S3 `documents` (Object Lock) + `pkgs` buckets | **Engineering** | `terraform/kanzen/data.tf` (`GOVERNANCE` retention + versioning), `S3ObjectStore.scala` (`#7`) | **Ready** — Write-once conditional puts + Object Lock + instance-role `DefaultCredentialsProvider` aligned. |
+| **A7** | `kanzen.family` Route 53 + ACM (`eu-west-1` & `us-east-1`) | **Principal / Ops** | `terraform/kanzen/dns.tf`, `cloudfront.tf`, `config.tf` (`api.<domain_name>`) | Operator confirms GoDaddy → Route 53 NS delegation before first `terraform apply`. |
+| **A8** | Cognito user pool (TOTP MFA `ON`, Web + Mobile PKCE) | **Engineering / Ops** | `terraform/kanzen/cognito.tf`, `Principals.scala`, `cognito.ts`, `cognito_pkce_auth.dart` (`#11`, `#23`) | **Ready** — TOTP MFA enforced, auto-provisioning & revocation verified in ITs/Vitest/Flutter. |
+| **A9** | AWS SES domain verification & prod access | **Principal / Ops** | `terraform/kanzen/compute.tf` (`ses:SendEmail`), `terraform/kanzen/secrets.tf` (`ses-config`), `#15` | Operator verifies `kanzen.family` DKIM/SPF/DMARC in SES `eu-west-1` and fills `kanzen/<env>/ses-config`. |
+| **A10** | General ledger storage | **Engineering** | `ADR-001` (`DEC-001`), PostgreSQL `gl_accounts`/`gl_transactions`/`gl_splits` | **Closed (No separate infra)** — Runs on RDS PostgreSQL 16 (`A5`). |
+| **A11** | Cross-instance realtime & event transport | **Engineering** | PostgreSQL `event_outbox` + `LISTEN/NOTIFY` cross-instance bridge (`#15`, `DEC-127`) | **Decided** — Uses RDS PostgreSQL `LISTEN/NOTIFY` + durable `event_outbox` (no external Pulsar cluster required at household scale). |
+| **B1a** | Google Workspace OAuth 2.0 client (SSO) | **Principal** | `terraform/kanzen/cognito.tf` (`aws_cognito_identity_provider.google`), `DevLogin.tsx` | Optional at boot; supply `google_oauth_client_id`/`secret` tfvars when enabling Google SSO (`#11`). |
+| **B1b** | Sign in with Apple (`Services ID` + `.p8`) | **Principal** | `terraform/kanzen/cognito.tf` (`aws_cognito_identity_provider.apple`), `DEC-011` | Optional at boot; supply `apple_*` tfvars when enabling Apple SSO on Web + iOS (`#11`, `#23`). |
+| **B3a–c** | Google Workspace SA + DWD + 5 mailboxes + Calendars | **Principal** | `Settings -> Integrations` Workspace card, live Gmail/Calendar/Drive adapters (`#12`, `#27`, `#39`) | Feature-gated — connect per workspace in `Settings -> Integrations` once Workspace Admin delegates scopes. |
+| **B4** | Amazon Bedrock (`eu-west-1` Claude + Embeddings) | **Principal / Ops** | Receipt OCR (`#14`), Email classifier (`#39`), Semantic retrieval (`#17`) | Feature-gated — enable Bedrock model access in AWS Console `eu-west-1`; deterministic fallback active locally. |
+| **B5a** | GoCardless Bank Account Data (AIS) | **Principal** | `secrets.tf` (`gocardless-token`), live AIS + universal CSV import (`#13`) | Feature-gated — populate `kanzen/<env>/gocardless-token` for live UK feeds; CSV import works immediately with zero external keys. |
+| **B5b** | Singapore Open Banking | **Principal / Eng** | `DEC-003` (`specs/03-decision-register.md`), CSV import (`#13`) | **Dispositioned (`DEC-003`)** — Launch on universal CSV/statement workflow; Finverse/SGFinDex reconsidered post-UK AIS. |
+| **B5c** | Daily & historical FX rates + quotes | **Engineering** | `DEC-134`, ECB keyless reference feed + market quotes (`#16`) | **Ready (No operator key required for ECB FX)** — Keyless ECB feed + audited manual overrides. |
+| **B6** | FCM + APNs push credentials | **Principal** | `PushNotificationManager` (`#23`) + APNs/FCM transport (`#15`) | Optional until mobile store distribution (`B8`); populate Secrets Manager when distributing builds. |
+| **B7** | 1Password vault display names | **Principal** | `Settings -> Preferences` (`tenant_preferences.onepassword_vaults`) | **Ready** — Editable live in `Settings -> Preferences` (names only; never secrets). |
+| **B8** | Apple Developer & Google Play accounts | **Principal** | `mobile/` Flutter app (`29/29` tests passing, `#23`) | Post-staging distribution step when publishing native binaries to TestFlight / Play Internal Track. |
+
+---
+
 *Last reconciled on `2026-11-26` (`d7b7ad5`). Local development binds Web `:23020`, API `:28080`, Admin `:29990`, PostgreSQL `:25432`, and LocalStack S3 `:24566`, with isolated `KANZEN_DEMO_MODE` alongside optional live Cognito config. Complete the milestones in [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md) before production launch.*
