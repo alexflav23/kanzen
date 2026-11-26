@@ -7,11 +7,11 @@ export const ManifestSchema = z.object({
   schema_version: z.string(),
   object_counts: z.record(z.string(), z.number()),
   section_checksums: z.record(z.string(), z.string()),
-  blob_count: z.number().optional(),
-  blob_bytes: z.number().optional(),
-  blob_checksums: z.record(z.string(), z.string()).optional(),
-  excluded_tables: z.record(z.string(), z.string()).optional(),
-  encrypted: z.boolean().optional(),
+  blob_count: z.number().nullish(),
+  blob_bytes: z.number().nullish(),
+  blob_checksums: z.record(z.string(), z.string()).nullish(),
+  excluded_tables: z.record(z.string(), z.string()).nullish(),
+  encrypted: z.boolean().nullish(),
 });
 export type Manifest = z.infer<typeof ManifestSchema>;
 
@@ -35,9 +35,9 @@ export const BlobEntrySchema = z.object({
 
 export const ArchiveSchema = z.object({
   manifest: ManifestSchema,
-  data: z.record(z.string(), z.array(z.unknown())).optional(),
-  blobs: z.array(BlobEntrySchema).optional(),
-  encrypted: EncryptedEnvelopeSchema.optional(),
+  data: z.record(z.string(), z.array(z.unknown())).nullish(),
+  blobs: z.array(BlobEntrySchema).nullish(),
+  encrypted: EncryptedEnvelopeSchema.nullish(),
 });
 export type Archive = z.infer<typeof ArchiveSchema>;
 
@@ -58,8 +58,8 @@ export const RestoreResultSchema = z.object({
   mode: z.string(),
   applied: z.record(z.string(), z.number()),
   wouldApply: z.record(z.string(), z.number()),
-  blobsRestored: z.number().optional(),
-  wouldRestoreBlobs: z.number().optional(),
+  blobsRestored: z.number().nullish(),
+  wouldRestoreBlobs: z.number().nullish(),
 });
 export type RestoreResult = z.infer<typeof RestoreResultSchema>;
 

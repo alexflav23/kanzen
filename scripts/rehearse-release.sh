@@ -59,46 +59,48 @@ python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["role"]=="principa
 echo "    Provisioned tenant ${TENANT_ID} (${SLUG}) and verified /api/me"
 
 echo "==> [4/6] Uploading document to S3 object store & verifying signed API blob download"
-TMP_DOC="$(mktemp)"
-trap 'rm -f "$TMP_DOC"' EXIT
-printf "Kanzen Readiness Rehearsal Payload %s\n" "${STAMP}" > "${TMP_DOC}"
+PAYLOAD_TEXT="Kanzen Readiness Rehearsal Payload ${STAMP}"
+CONTENT_B64="$(printf "%s" "${PAYLOAD_TEXT}" | base64 | tr -d '\n')"
 
 UPLOAD_JSON="$(curl -fsS -X POST "${API_URL}/api/documents" \
   -H "Authorization: Bearer ${TOKEN}" \
-  -F "file=@${TMP_DOC};filename=rehearsal-${STAMP}.txt;type=text/plain")"
-DOC_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' <<<"${UPLOAD_JSON}")"
+  -H 'Content-Type: application/json' \
+  -d "{\"name\":\"rehearsal-${STAMP}.txt\",\"category\":\"legal\",\"contentType\":\"text/plain\",\"contentBase64\":\"${CONTENT_B64}\"}")"
+DOC_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["document"]["id"])' <<<"${UPLOAD_JSON}")"
 DL_JSON="$(curl -fsS "${API_URL}/api/documents/${DOC_ID}/download" -H "Authorization: Bearer ${TOKEN}")"
 DL_URL="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])' <<<"${DL_JSON}")"
 DOWNLOADED="$(curl -fsS "${DL_URL}")"
-grep -q "Kanzen Readiness Rehearsal Payload ${STAMP}" <<<"${DOWNLOADED}"
-echo "    Uploaded & verified immutable document ${DOC_ID} via signed URL"
+grep -q "${PAYLOAD_TEXT}" <<<"${DOWNLOADED}"
+echo "    Uploaded & verified immutable document ${DOC_ID} via signed URL (${DL_URL})"
 
-echo "==> [5/6] Rehearsing full tenant backup -> validate -> dry-run -> full restore"
+echo "==> [5/6] Rehearsing encrypted full tenant backup (+ S3 blobs) -> validate -> dry-run -> full restore"
+PASSPHRASE="rehearsal-vault-key-${STAMP}"
 EXPORT_JSON="$(curl -fsS -X POST "${API_URL}/api/backup/export" \
   -H "Authorization: Bearer ${TOKEN}" \
   -H 'Content-Type: application/json' \
-  -d '{}')"
-ARCHIVE_PAYLOAD="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"archive": d["archive"]}))' <<<"${EXPORT_JSON}")"
+  -d "{\"passphrase\":\"${PASSPHRASE}\",\"includeBlobs\":true}")"
+python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["manifest"]["encrypted"] is True and d["manifest"]["blob_count"] >= 1, d["manifest"]' <<<"${EXPORT_JSON}"
 
+VAL_PAYLOAD="$(python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({'archive': d['archive'], 'passphrase': '${PASSPHRASE}'}))" <<<"${EXPORT_JSON}")"
 VAL_JSON="$(curl -fsS -X POST "${API_URL}/api/backup/validate" \
   -H "Authorization: Bearer ${TOKEN}" \
   -H 'Content-Type: application/json' \
-  -d "${ARCHIVE_PAYLOAD}")"
+  -d "${VAL_PAYLOAD}")"
 python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["valid"] is True, d' <<<"${VAL_JSON}"
 
-DRY_PAYLOAD="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"archive": d["archive"], "mode": "dry_run"}))' <<<"${EXPORT_JSON}")"
+DRY_PAYLOAD="$(python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({'archive': d['archive'], 'mode': 'dry_run', 'passphrase': '${PASSPHRASE}'}))" <<<"${EXPORT_JSON}")"
 DRY_JSON="$(curl -fsS -X POST "${API_URL}/api/backup/restore" \
   -H "Authorization: Bearer ${TOKEN}" \
   -H 'Content-Type: application/json' \
   -d "${DRY_PAYLOAD}")"
-python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["mode"]=="dry_run", d' <<<"${DRY_JSON}"
+python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["mode"]=="dry_run" and d.get("wouldRestoreBlobs", 0) >= 1, d' <<<"${DRY_JSON}"
 
-FULL_PAYLOAD="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"archive": d["archive"], "mode": "full"}))' <<<"${EXPORT_JSON}")"
+FULL_PAYLOAD="$(python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps({'archive': d['archive'], 'mode': 'full', 'passphrase': '${PASSPHRASE}'}))" <<<"${EXPORT_JSON}")"
 FULL_JSON="$(curl -fsS -X POST "${API_URL}/api/backup/restore" \
   -H "Authorization: Bearer ${TOKEN}" \
   -H 'Content-Type: application/json' \
   -d "${FULL_PAYLOAD}")"
 python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["mode"]=="full", d' <<<"${FULL_JSON}"
-echo "    Backup export, checksum validation, dry-run, and idempotent restore verified"
+echo "    Encrypted 89-table + S3-blob export, SHA-256 checksum validation, dry-run, and idempotent restore verified"
 
 echo "==> [6/6] Production-readiness rehearsal PASSED."

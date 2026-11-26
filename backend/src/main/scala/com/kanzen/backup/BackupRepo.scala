@@ -10,15 +10,147 @@ import io.circe.{Json, JsonObject}
 
 import java.util.UUID
 
-/** F30 / Issue #3 — generic, dependency-ordered, bidirectionally tenant-isolated export/restore. */
+/** F30 / Issues #3 & #6 — Complete, dependency-ordered, bidirectionally tenant-isolated backup & restore covering all
+  * durable tenant-owned domain tables (89 tables) with explicit rationale for transient/derived exclusions, two-pass
+  * cycle/self-FK restoration, and cross-tenant PK/FK collision protection.
+  */
 object BackupRepo {
 
-  /** Dependency order: parents before children (restore replays in this order; export uses it too). */
-  val tables: List[String] = List("users", "properties", "locations", "assets", "bank_transactions")
-
-  /** Foreign-key columns in archive tables pointing to tenant-owned parent tables. Checked before dry-run/restore so
-    * forged payloads cannot attach rows to another tenant's users/properties/locations/categories/accounts.
+  /** Explicitly excluded tables with documented rationale (#6 AC1). Together with [[tables]] (89 tables) and the 7
+    * root/global reference tables (`tenants`, `brands`, `currencies`, `fx_rates`, `permission_set_grants`,
+    * `security_prices`, `flyway_schema_history`), 100% of PostgreSQL tables are accounted for.
     */
+  val excludedTables: Map[String, String] = Map(
+    "audit_log_entries" -> "Append-only security audit log; preserved independently and written fresh for restore operations",
+    "event_outbox" -> "Transient transactional outbox relay queue; drained asynchronously",
+    "calendar_sync_queue" -> "Transient outbound Google Calendar sync queue",
+    "gmail_send_queue" -> "Transient outbound Gmail dispatch queue",
+    "outbound_emails" -> "Transient outbound email delivery queue",
+    "export_jobs" -> "Operational backup job execution telemetry",
+    "restore_jobs" -> "Operational restore job execution telemetry",
+    "entity_documents" -> "Derived RAG/NL search projection rebuilt automatically by IndexReconcile",
+    "search_index" -> "Derived PostgreSQL FTS projection rebuilt from canonical domain rows",
+    "asset_quality_flags" -> "Derived completeness/anomaly scan cache recomputable from domain records",
+    "login_identities" -> "IdP subject bindings re-linked automatically on Cognito sign-in (#11)",
+    "device_tokens" -> "Ephemeral per-device APNs/FCM push tokens re-registered by active mobile clients",
+    "notifications" -> "Operational fanout inbox derived from event_outbox"
+  )
+
+  /** Dependency order across all 89 durable tenant-owned + tenant-custom hybrid tables: parents before children.
+    * Self-referencing and cyclic nullable FKs ([[deferredUuidCols]] / [[deferredTextCols]]) are nulled in Pass 1 and
+    * applied in Pass 2 so arbitrary hierarchies and mutual links restore cleanly without superuser trigger bypasses.
+    */
+  val tables: List[String] = List(
+    "users",
+    "tenant_setup",
+    "tenant_preferences",
+    "trust_settings",
+    "notification_subscriptions",
+    "workspace_integrations",
+    "workspace_calendar_map",
+    "roles",
+    "permission_sets",
+    "permission_rules",
+    "role_sets",
+    "user_roles",
+    "teams",
+    "team_members",
+    "team_roles",
+    "properties",
+    "user_property_scopes",
+    "team_property_scopes",
+    "locations",
+    "categories",
+    "category_templates",
+    "tags",
+    "taxonomies",
+    "taxonomy_nodes",
+    "custom_field_definitions",
+    "vendors",
+    "vendor_property_link",
+    "brand_usage",
+    "documents",
+    "document_links",
+    "assets",
+    "asset_events",
+    "asset_valuation_snapshots",
+    "asset_parties",
+    "asset_insurance",
+    "asset_warranties",
+    "asset_custody_history",
+    "asset_location_history",
+    "asset_groups",
+    "asset_group_members",
+    "asset_tags",
+    "collections",
+    "collection_members",
+    "restructure_operations",
+    "entity_tags",
+    "entity_taxonomy_links",
+    "task_projects",
+    "tasks",
+    "task_links",
+    "defects",
+    "shopping_lists",
+    "list_items",
+    "products",
+    "product_vendors",
+    "maintenance_plans",
+    "maintenance_logs",
+    "employment_records",
+    "calendar_event_refs",
+    "mail_inboxes",
+    "incoming_emails",
+    "email_threads",
+    "email_messages",
+    "email_attachments",
+    "email_drafts",
+    "agent_actions",
+    "entity_comments",
+    "entity_links",
+    "financial_accounts",
+    "bank_transactions",
+    "payment_methods",
+    "bills",
+    "bill_payments",
+    "budgets",
+    "expenses",
+    "approvals",
+    "receipts",
+    "receipt_line_items",
+    "reconciliation_matches",
+    "match_members",
+    "ledger_accounts",
+    "ledger_posting_groups",
+    "ledger_postings",
+    "wealth_entities",
+    "securities",
+    "investment_lots",
+    "gl_accounts",
+    "gl_transactions",
+    "gl_splits",
+    "net_worth_snapshots"
+  )
+
+  /** Nullable UUID columns forming self-references or cross-table cycles (`id` UUID PK on the owning table). */
+  private val deferredUuidCols: Map[String, List[String]] = Map(
+    "users" -> List("photo_document_id"),
+    "properties" -> List("task_project_id"),
+    "locations" -> List("parent_id"),
+    "categories" -> List("parent_id"),
+    "taxonomy_nodes" -> List("parent_id"),
+    "assets" -> List("parent_asset_id", "superseded_by", "hero_document_id"),
+    "restructure_operations" -> List("reversed_by"),
+    "list_items" -> List("substitute_for"),
+    "teams" -> List("parent_team_id"),
+    "wealth_entities" -> List("parent_entity_id"),
+    "gl_transactions" -> List("reverses_transaction_id")
+  )
+
+  /** Nullable text self-FK on `roles(name)`. */
+  private val deferredRoleParent: Boolean = true
+
+  /** Foreign-key columns in archive tables pointing to tenant-owned parent tables with `id` UUID PKs. */
   private val fkChecks: Map[String, List[(String, String)]] = Map(
     "properties" -> List("owner_id" -> "users", "task_project_id" -> "task_projects"),
     "locations" -> List("owner_id" -> "users", "property_id" -> "properties", "parent_id" -> "locations"),
@@ -29,10 +161,42 @@ object BackupRepo {
       "parent_asset_id" -> "assets",
       "hero_document_id" -> "documents"
     ),
-    "bank_transactions" -> List("account_id" -> "financial_accounts")
+    "documents" -> List("property_id" -> "properties"),
+    "document_links" -> List("document_id" -> "documents"),
+    "bank_transactions" -> List("account_id" -> "financial_accounts"),
+    "bills" -> List("property_id" -> "properties"),
+    "expenses" -> List("property_id" -> "properties", "category_id" -> "categories"),
+    "tasks" -> List("project_id" -> "task_projects"),
+    "shopping_lists" -> List("property_id" -> "properties"),
+    "list_items" -> List("list_id" -> "shopping_lists"),
+    "products" -> List("property_id" -> "properties"),
+    "receipts" -> List("document_id" -> "documents", "property_id" -> "properties"),
+    "gl_accounts" -> List("entity_id" -> "wealth_entities"),
+    "gl_splits" -> List("account_id" -> "gl_accounts", "transaction_id" -> "gl_transactions")
+  )
+
+  /** Tables that do NOT carry a surrogate `id uuid` column (composite or natural PKs). */
+  private val tablesWithoutUuidId: Set[String] = Set(
+    "tenant_setup",
+    "tenant_preferences",
+    "trust_settings",
+    "roles",
+    "role_sets",
+    "user_roles",
+    "team_members",
+    "team_roles",
+    "team_property_scopes",
+    "user_property_scopes",
+    "vendor_property_link",
+    "brand_usage",
+    "asset_group_members",
+    "asset_tags",
+    "collection_members",
+    "product_vendors"
   )
 
   private def tbl(name: String): Fragment = Fragment.const(name)
+  private def colFrag(name: String): Fragment = Fragment.const(name)
 
   def countEntities(tenantId: UUID): ConnectionIO[Map[String, Long]] =
     tables.traverse(t => count(t, tenantId).map(t -> _)).map(_.toMap)
@@ -43,20 +207,23 @@ object BackupRepo {
   def count(table: String, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Long] =
     (fr"select count(*) from" ++ tbl(table) ++ fr"where tenant_id = $tenantId").query[Long].unique
 
-  /** One entity section as a JSON array of rows belonging strictly to `tenantId`. */
   def exportTable(table: String, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Json] =
     (fr"select coalesce(json_agg(row_to_json(t)), '[]'::json) from (select * from" ++ tbl(
       table
     ) ++ fr"where tenant_id = $tenantId) t").query[Json].unique
 
-  /** The whole archive's data block for `tenantId`: { table -> [rows…] } in dependency order. */
   def exportAll(tenantId: UUID): ConnectionIO[Map[String, Json]] =
     tables.traverse(t => exportTable(t, tenantId).map(t -> _)).map(_.toMap)
 
   def exportAll: ConnectionIO[Map[String, Json]] =
     exportAll(Tenant.DefaultId)
 
-  /** Verify no row in `data` explicitly claims a different `tenant_id`. */
+  /** List `(s3_key, content_type)` for all source documents belonging to `tenantId` (#6 S3 blob bundling). */
+  def listTenantDocumentBlobs(tenantId: UUID): ConnectionIO[List[(String, String)]] =
+    sql"select distinct s3_key, coalesce(content_type, 'application/octet-stream') from documents where tenant_id = $tenantId and s3_key is not null and s3_key <> ''"
+      .query[(String, String)]
+      .to[List]
+
   def rowsMatchTenant(data: Map[String, Json], tenantId: UUID): Boolean = {
     val expected = tenantId.toString.toLowerCase
     data.values.forall { section =>
@@ -77,18 +244,18 @@ object BackupRepo {
       .distinct
       .toList
 
-  /** Check whether any incoming row `id` in `rows` already exists in another tenant. */
   def hasCrossTenantIdCollision(table: String, rows: Json, tenantId: UUID): ConnectionIO[Boolean] =
-    extractUuids(rows, "id").toNel match {
-      case None => false.pure[ConnectionIO]
-      case Some(nel) =>
-        (fr"select exists(select 1 from" ++ tbl(table) ++ fr"where" ++ Fragments.in(
-          fr"id",
-          nel
-        ) ++ fr"and tenant_id <> $tenantId)").query[Boolean].unique
-    }
+    if (tablesWithoutUuidId.contains(table)) false.pure[ConnectionIO]
+    else
+      extractUuids(rows, "id").toNel match {
+        case None => false.pure[ConnectionIO]
+        case Some(nel) =>
+          (fr"select exists(select 1 from" ++ tbl(table) ++ fr"where" ++ Fragments.in(
+            fr"id",
+            nel
+          ) ++ fr"and tenant_id <> $tenantId)").query[Boolean].unique
+      }
 
-  /** Check whether any foreign key in `rows` references a row owned by another tenant. */
   def hasCrossTenantForeignKey(table: String, rows: Json, tenantId: UUID): ConnectionIO[Boolean] =
     fkChecks
       .getOrElse(table, Nil)
@@ -104,20 +271,20 @@ object BackupRepo {
       }
       .map(_.exists(identity))
 
-  /** Full database-backed tenancy check across `validate`, `dry_run`, and `full` restore. Never leaks details of other
-    * tenants' rows — returns generic tenant-mismatch messages only.
-    */
   def validateTenancy(
       manifestTenant: Option[String],
       data: Map[String, Json],
       tenantId: UUID
   ): ConnectionIO[List[String]] = {
     val expected = tenantId.toString.toLowerCase
+    val unknownTables = data.keys.filterNot(tables.toSet.contains).toList.sorted
+    val unknownErrs = unknownTables.map(u => s"unsupported archive section '$u'")
     val manifestErrs =
       if (manifestTenant.exists(_.toLowerCase != expected)) List("archive belongs to a different tenant") else Nil
     val rowTenantErrs =
       if (!rowsMatchTenant(data, tenantId)) List("archive contains rows belonging to a different tenant") else Nil
-    if (manifestErrs.nonEmpty || rowTenantErrs.nonEmpty) (manifestErrs ++ rowTenantErrs).pure[ConnectionIO]
+    if (unknownErrs.nonEmpty || manifestErrs.nonEmpty || rowTenantErrs.nonEmpty)
+      (unknownErrs ++ manifestErrs ++ rowTenantErrs).pure[ConnectionIO]
     else
       tables
         .traverse { t =>
@@ -132,41 +299,78 @@ object BackupRepo {
         .map(_.flatten)
   }
 
-  /** Count how many rows in `rows` do not yet exist in `tenantId` (accurate dry-run new-row preview). */
-  def countNewRows(table: String, rows: Json, tenantId: UUID): ConnectionIO[Int] = {
-    val ids = extractUuids(rows, "id")
-    ids.toNel match {
-      case None => rows.asArray.map(_.size).getOrElse(0).pure[ConnectionIO]
-      case Some(nel) =>
-        (fr"select count(*) from" ++ tbl(table) ++ fr"where tenant_id = $tenantId and" ++ Fragments.in(fr"id", nel))
-          .query[Int]
-          .unique
-          .map(existing => math.max(0, ids.size - existing))
-    }
-  }
-
-  private def stampTenant(rows: Json, tenantId: UUID): Json =
+  private def stampAndNullDeferred(table: String, rows: Json, tenantId: UUID): Json = {
+    val nullCols = deferredUuidCols.getOrElse(table, Nil) ++ (if (table == "roles" && deferredRoleParent)
+                                                                List("parent_role")
+                                                              else Nil)
     rows.asArray match {
       case None => rows
       case Some(arr) =>
         Json.fromValues(arr.map { r =>
           r.asObject match {
-            case Some(obj: JsonObject) => Json.fromJsonObject(obj.add("tenant_id", Json.fromString(tenantId.toString)))
+            case Some(obj: JsonObject) =>
+              val withTenant = obj.add("tenant_id", Json.fromString(tenantId.toString))
+              val cleaned =
+                nullCols.foldLeft(withTenant)((acc, c) => if (acc.contains(c)) acc.add(c, Json.Null) else acc)
+              Json.fromJsonObject(cleaned)
             case None => r
           }
         })
     }
+  }
 
-  /** Restore one section faithfully into `tenantId` (id-preserving; existing rows untouched). Returns rows inserted. */
+  /** Pass 1: insert rows with deferred cycle/self-FK columns nulled (`on conflict do nothing` handles both `id` PKs and
+    * composite PKs cleanly).
+    */
   def restoreTable(
       table: String,
       rows: Json,
       tenantId: UUID = Tenant.DefaultId
-  ): ConnectionIO[Int] = {
-    val stamped = stampTenant(rows, tenantId)
-    (fr"insert into" ++ tbl(table) ++ fr"select * from jsonb_populate_recordset(null::" ++ tbl(
-      table
-    ) ++ fr", $stamped) on conflict (id) do nothing").update.run
+  ): ConnectionIO[Int] =
+    if (rows.asArray.forall(_.isEmpty)) 0.pure[ConnectionIO]
+    else {
+      val prepared = stampAndNullDeferred(table, rows, tenantId)
+      (fr"insert into" ++ tbl(table) ++ fr"select * from jsonb_populate_recordset(null::" ++ tbl(
+        table
+      ) ++ fr", $prepared) on conflict do nothing").update.run
+    }
+
+  /** Pass 2: once all tables exist, restore deferred self-referencing & mutual foreign keys within `tenantId`. */
+  def restoreDeferredLinks(data: Map[String, Json], tenantId: UUID): ConnectionIO[Unit] = {
+    val uuidUpdates: List[ConnectionIO[Int]] = deferredUuidCols.toList.flatMap { case (table, cols) =>
+      val arr = data.get(table).flatMap(_.asArray).getOrElse(Vector.empty)
+      arr.toList.flatMap { row =>
+        val rowIdOpt =
+          row.hcursor.get[String]("id").toOption.flatMap(s => scala.util.Try(UUID.fromString(s)).toOption)
+        rowIdOpt.toList.flatMap { rowId =>
+          cols.flatMap { col =>
+            val fkOpt = row.hcursor
+              .get[Option[String]](col)
+              .toOption
+              .flatten
+              .flatMap(s => scala.util.Try(UUID.fromString(s)).toOption)
+            fkOpt.map { fkId =>
+              (fr"update" ++ tbl(table) ++ fr"set" ++ colFrag(
+                col
+              ) ++ fr"= $fkId where id = $rowId and tenant_id = $tenantId").update.run
+            }
+          }
+        }
+      }
+    }
+    val roleUpdates: List[ConnectionIO[Int]] =
+      data
+        .get("roles")
+        .flatMap(_.asArray)
+        .getOrElse(Vector.empty)
+        .toList
+        .flatMap { row =>
+          for {
+            name <- row.hcursor.get[String]("name").toOption
+            parent <- row.hcursor.get[Option[String]]("parent_role").toOption.flatten if parent.nonEmpty
+          } yield sql"update roles set parent_role = $parent where name = $name and tenant_id = $tenantId".update.run
+        }
+    (uuidUpdates ++ roleUpdates).sequence_
   }
 
   def recordExportJob(

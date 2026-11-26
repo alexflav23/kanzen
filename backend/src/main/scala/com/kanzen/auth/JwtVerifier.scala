@@ -32,8 +32,10 @@ object JwtVerifier {
             JwtCirce.decode(token, key, Seq(JwtAlgorithm.RS256)) match {
               case Failure(e) => Left(s"invalid token: ${e.getMessage}")
               case Success(claim) =>
+                val allowedAudiences = audience.split(',').map(_.trim).filter(_.nonEmpty).toSet
                 if (issuer.nonEmpty && !claim.issuer.contains(issuer)) Left("bad issuer")
-                else if (audience.nonEmpty && !claim.audience.exists(_.contains(audience))) Left("bad audience")
+                else if (allowedAudiences.nonEmpty && !claim.audience.exists(_.exists(allowedAudiences.contains)))
+                  Left("bad audience")
                 else
                   parser
                     .parse(claim.content)

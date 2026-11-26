@@ -6,12 +6,9 @@ import com.typesafe.config.{Config, ConfigFactory}
 
 final case class DbConfig(url: String, user: String, password: String)
 
-/** Cognito JWT validation (F01). Defaulted so the app boots without a pool — until a real dev pool is configured, the
-  * JWKS is empty and `/api/me` 401s; tests inject a local test-JWKS. See the plan's auth decision + ADR.
-  */
 final case class CognitoConfig(issuer: String, audience: String, jwksUri: String)
 
-/** F05 object store. `endpoint` empty ⇒ real AWS S3; set (e.g. http://localstack:4566) ⇒ LocalStack/custom. */
+/** F05 / #7 object store. `endpoint` empty ⇒ real AWS S3; set (e.g. http://localstack:4566) ⇒ LocalStack/custom. */
 final case class S3Config(bucket: String, endpoint: String, region: String, accessKey: String, secretKey: String)
 
 final case class AppConfig(
@@ -19,18 +16,17 @@ final case class AppConfig(
     port: Int,
     adminPort: Int,
     metricsPort: Int,
-    /** The base URL the browser uses to reach this API — used to build signed blob/download URLs. */
+    /** The base URL the browser uses to reach this API — used to build signed blob/download URLs (#7). */
     publicBaseUrl: String,
     /** HMAC secret for signed /api/blobs capability URLs. Stable across restarts so issued URLs stay valid. */
     blobSecret: String,
     db: DbConfig,
     cognito: CognitoConfig,
-    s3: S3Config
+    s3: S3Config,
+    /** Explicit allowed CORS origins for non-local environments (#10). */
+    corsAllowedOrigins: List[String] = Nil
 )
 
-/** F00 config — typesafe-config + ValidatedNel accumulation (Hypervolt athena pattern): report **all** missing keys at
-  * once, then fail fast.
-  */
 object AppConfig {
   private type V[A] = ValidatedNel[String, A]
 
@@ -62,10 +58,26 @@ object AppConfig {
         bucket = strOr("kanzen.s3.bucket", "kanzen-documents"),
         endpoint = strOr("kanzen.s3.endpoint", ""),
         region = strOr("kanzen.s3.region", "us-east-1"),
-        accessKey = strOr("kanzen.s3.access-key", "test"),
-        secretKey = strOr("kanzen.s3.secret-key", "test")
+        accessKey = strOr("kanzen.s3.access-key", ""),
+        secretKey = strOr("kanzen.s3.secret-key", "")
       )
-      AppConfig(env, port, admin, metrics, publicBaseUrl, blobSecret, DbConfig(url, user, pass), cognito, s3)
+      val corsOrigins = strOr("kanzen.cors.allowed-origins", "")
+        .split(',')
+        .map(_.trim)
+        .filter(_.nonEmpty)
+        .toList
+      AppConfig(
+        env,
+        port,
+        admin,
+        metrics,
+        publicBaseUrl,
+        blobSecret,
+        DbConfig(url, user, pass),
+        cognito,
+        s3,
+        corsOrigins
+      )
     }.toEither
       .leftMap(_.toList)
   }

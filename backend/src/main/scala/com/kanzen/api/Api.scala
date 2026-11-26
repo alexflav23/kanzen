@@ -58,7 +58,7 @@ object Api {
           auth,
           xa
         ) ++ NlQuery.serverEndpoints(auth, xa)
-        ++ Backup.serverEndpoints(auth, xa)
+        ++ Backup.serverEndpoints(auth, xa, Some(store))
         ++ Wealth.serverEndpoints(auth, xa) ++ Investments.serverEndpoints(auth, xa)
         ++ Insights.serverEndpoints(auth, xa) ++ Impersonate.serverEndpoints(auth, xa, dev)
         ++ Roles.serverEndpoints(auth, xa) ++ RbacAdmin.serverEndpoints(auth, xa) ++ Audit.serverEndpoints(auth, xa)

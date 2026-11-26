@@ -59,7 +59,7 @@ const styles = stylex.create({
   confirmText: { fontSize: "13px", color: colors.ink, flex: "1 1 260px" },
 });
 
-function fmtBytes(bytes: number | undefined): string {
+function fmtBytes(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
