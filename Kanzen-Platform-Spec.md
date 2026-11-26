@@ -1,13 +1,14 @@
 # Kanzen — Household Operations & Asset Registry Platform
 ### Combined end-to-end specification (v6)
 
-> **Document role:** product requirements and design history, not an implementation
-> report. The authoritative current-state assessment is
-> [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md),
-> and the executable roadmap is in
-> [GitHub issues](https://github.com/alexflav23/kanzen/issues). Where historical
-> stack or completion language below conflicts with the accepted PostgreSQL ledger
-> ADR, the checkpoint, or live code, those newer sources win.
+> [!IMPORTANT]
+> **Target Requirements & Design History — Not a Live Implementation Status Report (`2026-11-26`)**
+> - **Live implementation status & `F00`–`F48` traceability:** [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md) ([#5](https://github.com/alexflav23/kanzen/issues/5))
+> - **Binding architectural & product decisions (`DEC-001`–`DEC-160`):** [`specs/03-decision-register.md`](specs/03-decision-register.md) ([#38](https://github.com/alexflav23/kanzen/issues/38)) & [`specs/02-accounting-ledger-architecture.md`](specs/02-accounting-ledger-architecture.md) (`ADR-001`)
+> - **Live PostgreSQL schema (`V1_0_0`–`V4_13_0`):** [`specs/01-data-model.md`](specs/01-data-model.md)
+> - **Executable backlog:** [GitHub issues (`#1`–`#39`)](https://github.com/alexflav23/kanzen/issues) across milestones `M1`–`M4`
+>
+> Where historical stack, theme, auth, or open-decision notes below differ from `ADR-001`, `DEC-001`–`DEC-160`, or the checkpoint (for example: 3-mode `kanzen`/`light`/`dark` themes, Cognito + isolated `KANZEN_DEMO_MODE`, explicit `tenant_id` multi-tenancy, and PostgreSQL double-entry ledger), those newer canonical documents govern.
 
 A private, in-house platform that does two things as one system: **runs the household** as a small family office, and keeps a **rigorous registry of the household's assets and finances**. It is an operating system for the household and everything in it.
 
@@ -471,7 +472,7 @@ Built to the standard the name implies — *kanzen* (完), done as completely an
 - **Voice:** calm, precise, butler-like. Microcopy reassures and states facts ("A person disposes", "Inbox zero, on the agent's side", "Card numbers and credentials live in 1Password"). Never breathless.
 
 ### 16.2 Themes & colour
-- **Light (default) + dark**, toggled with **⌘D**. Light is a **warm paper** background, not stark white.
+- **3-mode theme system (`DEC-006`):** **`kanzen` (signature obsidian & brushed champagne-gold, default) + `light` (warm archival paper) + `dark` (midnight slate)**, cycled with **⌘D** or `ThemePicker` (`localStorage["kanzen-theme"]`). *(Supersedes the earlier v6 two-mode light/dark sketch.)*
 - An **ink scale** (`--ink` → `--ink-5`) for text/levels; warm surface tokens (`--bg`, `--bg-elev`, `--bg-sunken`, `--bg-overlay`); hairline borders (`--line`, `--line-strong`).
 - **A single accent** — indigo/periwinkle (`--accent`, with `--accent-soft`, `--accent-ink`). Used sparingly: primary actions, active nav, the current period in charts.
 - **Semantic colours** with soft variants: `--positive` (green), `--warn` (amber), `--danger` (red). Used only for status.
@@ -534,26 +535,26 @@ The build is successful when the system can:
 
 ## 19. Open decisions
 
-**Resolved in v6:**
-- **Compute & region** — **EC2 autoscaling + NixOS** (matching Hypervolt), region **`eu-west-1` (Ireland)** — settled. Backend on **Scala 2.13** (cats-effect + http4s + Tapir + Doobie + Flyway).
-- **Ledger visibility** — **fully hidden** behind the friendly UI; internal truth only.
-- **First-priority verticals** — watches, art, guitars, furniture, clothing, porcelain, glassware, vehicles.
-- **Watched mailboxes** — `deliveries@`, `accounts@`, `house@`, `vendors@`, `concierge@` (`@kanzen.family`).
-- **Agent trust defaults** — all categories start in `review`; **financial categories locked to review** (cannot be auto).
-- **App domain** — `kanzen.family` (suggest the web app at `app.kanzen.family`).
-- **Category taxonomy shape** — parent/child tree (the canonical seed tree is still to be drawn, see below).
-- **Documents** — in-house S3 only; Drive export-only (§3.2).
-- **Lists & Vehicles** — Lists in-scope; Vehicles a vertical + saved view.
+**Resolved in v6 (tracked in [`specs/03-decision-register.md`](specs/03-decision-register.md)):**
+- **Compute & region (`DEC-007`, [#9](https://github.com/alexflav23/kanzen/issues/9), [#26](https://github.com/alexflav23/kanzen/issues/26))** — **EC2 autoscaling + NixOS** (matching Hypervolt), region **`eu-west-1` (Ireland)** — settled. Backend on **Scala 2.13** (cats-effect + http4s + Tapir + Doobie + Flyway).
+- **Ledger visibility (`DEC-001`, `DEC-073`)** — **fully hidden** behind the friendly UI; internal PostgreSQL double-entry truth (`ADR-001`) surfaced via statements/registers only.
+- **First-priority verticals (`DEC-021`)** — watches, art, guitars, furniture, clothing, porcelain, glassware, vehicles.
+- **Watched mailboxes (`DEC-093`, `DEC-096`, [#12](https://github.com/alexflav23/kanzen/issues/12))** — `deliveries@`, `accounts@`, `house@`, `vendors@`, `concierge@` (`@kanzen.family`).
+- **Agent trust defaults (`DEC-095`)** — all categories start in `review`; **financial & asset categories locked to review** (cannot be auto).
+- **App domain ([#11](https://github.com/alexflav23/kanzen/issues/11), [#26](https://github.com/alexflav23/kanzen/issues/26))** — `kanzen.family` (web app at `app.kanzen.family` / `<slug>.kanzen.app`).
+- **Category taxonomy shape (`DEC-021`)** — parent/child tree seeded across the 8 canonical verticals (`V1_4_0`, `V2_31_0`).
+- **Documents (`DEC-004`, `DEC-118`)** — in-house S3 only ([#7](https://github.com/alexflav23/kanzen/issues/7)); Drive export-only ([#27](https://github.com/alexflav23/kanzen/issues/27), §3.2).
+- **Lists & Vehicles (`DEC-021`, `DEC-038`)** — Lists in-scope; Vehicles a vertical + bespoke showcase view (`/vehicles`).
 
-**Still open:**
-1. **Open-banking provider — UK resolved.** **GoCardless Bank Account Data** (AIS-only) for UK accounts/cards (Amex, Revolut, Coutts, …); **Singapore** still open (SGFinDex vs Finverse vs Brankas) behind the same `BankFeed` abstraction. See `specs/F12`.
-2. **Backup binaries** — original files inline in the archive vs sidecar files within it.
-3. **Repo layout** — confirm monorepo (assumed in §17/§20) vs three repos against Hypervolt convention.
-4. **Canonical category tree** — the initial seed taxonomy (top level + children) to ship.
-5. **Wear/use counts** — required in v1 for clothing and shoes?
-6. **Inference aggressiveness** — how aggressive automatic merchant/category inference should be in v1.
-7. **Payment-execution boundary** — confirm Kanzen never initiates payment (current assumption); "Mark paid" is a record only.
-8. **Cross-currency rollups — resolved (F37).** Native amounts stay truth; converted totals (e.g. net worth) are shown **explicitly + dated/labelled** in a chosen display currency with a per-currency breakdown, using stored daily FX snapshots + rate-at-transaction-time. Remaining sub-choice: the **FX rate provider** (ECB free vs commercial) — a SETUP item.
+**All historical v6 open decisions are now formally dispositioned in [`specs/03-decision-register.md`](specs/03-decision-register.md) ([#38](https://github.com/alexflav23/kanzen/issues/38)):**
+1. **Open-banking provider (`DEC-003`, `DEC-054`)** — **GoCardless Bank Account Data** (AIS-only) for UK accounts/cards ([#13](https://github.com/alexflav23/kanzen/issues/13)); **Singapore** launches on universal CSV import + manual/statement workflow ([#13](https://github.com/alexflav23/kanzen/issues/13)), with Finverse/SGFinDex dispositioned as an M1–M4 non-goal (`DEC-003`).
+2. **Backup binaries (`DEC-109`)** — single streamed archive bundling manifest + JSONL entities + `blobs/<sha256>` originals, encrypted with `age` ([#6](https://github.com/alexflav23/kanzen/issues/6)).
+3. **Repo layout (`DEC-007`)** — monorepo (`backend/`, `web/`, `mobile/`, `terraform/`, `specs/`) confirmed and implemented.
+4. **Canonical category tree (`DEC-021`)** — 8 top-level verticals + children seeded (`V1_4_0`, `V2_31_0`), paired with the global `brands` catalogue (`03-brand-catalogue.md`).
+5. **Wear/use counts (`DEC-085`)** — included as typed JSONB fields (`wear_count`, `dry_cleaning_history`) on the Clothing & Shoes template (`F22`).
+6. **Inference aggressiveness (`DEC-056`)** — conservative `0.90` threshold for non-financial line-item category/tag pre-fill ([#19](https://github.com/alexflav23/kanzen/issues/19)); financial/asset creation permanently locked to human review (`F27`).
+7. **Payment-execution boundary (`DEC-067`)** — permanently locked: **Kanzen never initiates payment** (no PIS); "Mark paid" records external settlement reality only (`F16`).
+8. **Cross-currency rollups & FX provider (`DEC-079`, `DEC-134`)** — native amounts stay truth; converted rollups are explicitly dated/labelled ([#37](https://github.com/alexflav23/kanzen/issues/37)), using **ECB daily reference rates** ([#16](https://github.com/alexflav23/kanzen/issues/16)).
 
 ---
 

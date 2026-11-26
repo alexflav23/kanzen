@@ -5,11 +5,13 @@
 | **Feature ID** | F43 |
 | **Milestone** | Wave G (Private Wealth) |
 | **Domain** | Private Wealth |
-| **Status** | spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F39 (accounting core / chart of accounts + splits), F40 (investments + securities), F41 (liabilities + net worth), F42 (entities, structures + accounting periods); F37 (FX / display currency); ties to F17 (budgets → Budget vs Actual), F38 (tax year framing + deductibility), F29 (informal insights — superseded here for wealth reporting), F30 (export / PDF / CSV) |
 | **Spec references** | GnuCash report suite (`gnucash/report/`), the implementation plan |
 
 > **Decisions:** financial statements are **generated directly from the double-entry ledger** (F39 splits + F42 accounting periods) — not re-derived from the transactional domain tables. They are **read-only** (no statement mutates the books). Every statement is **entity-scoped** (F42 entity or consolidated group) and **period-scoped** (F42 accounting period, e.g. 2025 calendar year, 2025/26 UK tax year). **Multi-currency translation uses period-end rates** for balance-sheet items and **average-period rates** for income-statement items (the temporal method), with full labelling (see §6). **Principal-private**: no Manager or Staff access except a documented carve-out for Budget vs Actual (open question, §12). The Agent has no write path here; it is read-only reporting. **Drill-down from a statement line → chart-of-accounts register → splits** (F39) but **never to raw the general ledger IDs** — the ledger is always hidden in the UI (CLAUDE.md invariant).
+
+> **Implementation checkpoint (2026-11-26): Partial.** Per-entity and consolidated Balance Sheet & Income Statement (`GET /api/wealth/balance-sheet`, `/income-statement`), Wealth → Statements account registers (raw postings hidden), client CSV export, operational `F17` Budgets, and Principal-only `403` enforcement are implemented. Intercompany eliminations, Cash Flow, Trial Balance, period close & TWR/IRR ([#21](https://github.com/alexflav23/kanzen/issues/21)), UK tax-year presets ([#33](https://github.com/alexflav23/kanzen/issues/33)), and IAS 21 temporal FX translation + branded PDF/CSV exports ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 ---
 
@@ -340,18 +342,11 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 
 ## 12. Open questions / decisions
 
-1. **Manager carve-out for Budget vs Actual** — expose a read-only Budget vs Actual operational view (budget vs actuals for household categories, no balance-sheet or net-worth figures) to a Manager (Lorna)? *(Lean: opt-in Principal-configurable carve-out only; all other statements remain Principal-private. The carve-out must not leak account balances, equity, or net-worth via the variance column.)*
-
-2. **FX translation method** — this spec adopts **period-end rate for balance-sheet items** and **average-period rate for income-statement items** (consistent with IAS 21 / the temporal method). Confirm with Principal before first production run; locking it post-first-run has historical restatement implications.
-
-3. **Cash Flow method** — indirect method (starts from net income, adjusts for non-cash items) or direct method (actual cash inflows/outflows per category)? *(Lean: indirect, as it follows naturally from the F39 accrual double-entry books; direct requires per-category cash tagging.)*
-
-4. **Consolidation eliminations scope** — which intercompany items are in scope for elimination (loans, dividends, management fees)? Full list to be confirmed when F42 entity types are finalised.
-
-5. **Period granularity for net-worth-over-time** — month | quarter | year are specified; should "week" be supported? *(Lean: no, consistent with F42 accounting-period granularity.)*
-
-6. **Tax-year framing** — tax-year periods (e.g. 6 April–5 April for UK) are defined as a period kind in F42 and referenced by F38. F43 should expose them in the period selector with a shortcut label. *(Decision: yes; confirm period kind labels with F42 spec once written.)*
-
-7. **PDF export format** — formal IFRS-style layout or a clean Kanzen-branded summary? *(Lean: Kanzen-branded, accountant-readable; the F30 PDF renderer handles the layout.)*
-
-8. **Performance attribution** — TWR (time-weighted return) vs MWR (money-weighted / IRR) for investment performance? *(Lean: TWR primary, MWR optional; delegate detail to F40 spec.)*
+1. **Manager Budget vs Actual carve-out** ([`DEC-153`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Managers access operational property Budget vs Actual in **Finance → Budgets** (`F17`), while **Wealth → Statements** (`F43`) stays strictly Principal-private (`403`).
+2. **IAS 21 FX translation method** ([`DEC-154`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #37`) — Lock Balance Sheet translation to **period-end FX rate** and Income Statement translation to **period arithmetic-mean FX rate**, emitting explicit `fx_basis_label` metadata ([#37](https://github.com/alexflav23/kanzen/issues/37)).
+3. **Cash Flow derivation method** ([`DEC-075`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Use the **indirect method** derived from accrual `gl_splits` ([#21](https://github.com/alexflav23/kanzen/issues/21)).
+4. **Consolidation elimination scope** ([`DEC-155`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Eliminate intercompany loans, receivables/payables, and internal transfers tagged via counterparty entity links ([#21](https://github.com/alexflav23/kanzen/issues/21)).
+5. **Net-worth-over-time granularity** ([`DEC-155`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Support `month`, `quarter`, and `year` series ([#21](https://github.com/alexflav23/kanzen/issues/21)); weekly granularity is excluded.
+6. **UK tax-year period shortcuts** ([`DEC-155`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Expose UK `6 Apr–5 Apr` tax-year shortcuts in the statement period selector ([#21](https://github.com/alexflav23/kanzen/issues/21), [#33](https://github.com/alexflav23/kanzen/issues/33)).
+7. **Accountant PDF export layout** ([`DEC-140`](03-decision-register.md), [`DEC-155`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #37`) — Render clean Kanzen-branded accountant summary PDFs alongside CSV exports ([#37](https://github.com/alexflav23/kanzen/issues/37)).
+8. **Investment performance attribution** ([`DEC-146`](03-decision-register.md), [`DEC-155`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Report **TWR** as primary return metric and **IRR** (MWR) as secondary ([#21](https://github.com/alexflav23/kanzen/issues/21)).

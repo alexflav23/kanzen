@@ -5,11 +5,13 @@
 | **Feature ID** | F12 |
 | **Milestone** | M3 (specced early at the user's request) |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F02 (authz). Feeds F13 (receipts), F14 (reconciliation), F15–F17, F18 (ledger) |
 | **Spec references** | SPEC §9.1–9.2, §11, §19 #1; domain `FinancialConnection`/`FinancialAccount`/`BankTransaction` |
 
 > **Decisions (this feature):** **read-only open banking (AIS)** via **GoCardless Bank Account Data** for the UK (current accounts, **Amex** cards, **Revolut** multi-currency, Coutts, …); **Singapore** is a separate connector (SGFinDex/Finverse — provider still open) behind one internal `BankFeed` abstraction; **CSV fallback** + manual entry. **No payment initiation (PIS) — Kanzen never moves money.** UK consent re-confirmed ~every **90 days**.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Bank accounts, transactions list, idempotent `provider_tx_id` dedup, CSV import API, `StubBankFeed` sync seam, and AIS-only (zero PIS) enforcement are implemented in sandbox. Live GoCardless Bank Account Data AIS integration, consent renewal UX, and the web CSV column-mapper UI are tracked in [#13](https://github.com/alexflav23/kanzen/issues/13) (long-tail tenant sweep in [#1](https://github.com/alexflav23/kanzen/issues/1)).
 
 ---
 
@@ -131,8 +133,9 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - `bank_sync_jobs` is the operational record; alert on stale connections + expiring consents.
 
 ## 12. Open questions / decisions
-1. **Singapore provider** (§19 #1) — SGFinDex vs Finverse vs Brankas; built in a later pass.
-2. **Sync cadence vs GC limits** — confirm acceptable freshness (e.g. 4×/day) given Bank Account Data fetch caps.
-3. **Transactions UI prominence** — given the "ledger hidden" ethos, how visible is the raw transactions list vs surfacing everything through reconciliation? *(Lean: understated Principal-only view + reconciliation in Inbox.)*
-4. **Balance refresh** — on each sync vs on demand (rate-limit sensitive).
-5. **GC commercial terms** — confirm Bank Account Data tier/limits for a private household scale.
+
+1. **Singapore open-banking provider** ([`DEC-003`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Launch Singapore accounts on universal CSV import + manual/agent-statement ingestion ([#13](https://github.com/alexflav23/kanzen/issues/13)); direct Finverse/SGFinDex/Brankas connectors are deferred outside M1–M4 until UK GoCardless AIS is live and SG volume justifies aggregator minimums.
+2. **Open-banking sync cadence** ([`DEC-051`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #13`) — Poll incremental AIS transactions 2×/day (every 12h) plus manual "Sync feed" with HTTP 429 backoff ([#13](https://github.com/alexflav23/kanzen/issues/13)).
+3. **Transactions UI prominence** ([`DEC-052`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Surface raw transactions in Finance → Transactions (balances Principal-only; transactions visible to Manager for operational reconciliation) alongside the Reconciliation queue.
+4. **Account balance refresh policy** ([`DEC-053`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #13`) — Refresh `balance_minor` on the 2×/day scheduled sync and explicit manual sync ([#13](https://github.com/alexflav23/kanzen/issues/13)), never on passive page loads.
+5. **GoCardless Bank Account Data tier & consent** ([`DEC-054`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #13`) — Use standard GoCardless AIS read-only tier with 90-day UK re-consent reminders ([#13](https://github.com/alexflav23/kanzen/issues/13), [#26](https://github.com/alexflav23/kanzen/issues/26)).

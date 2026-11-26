@@ -5,11 +5,13 @@
 | **Feature ID** | F26 |
 | **Milestone** | M6 |
 | **Domain** | Agent |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F25 (agent), F14 (reconciliation), F23 (data quality), F11 (reminders) |
 | **Spec references** | SPEC §3.6, §7.2; `input/views/inbox.jsx`, `triage.jsx`, App. E.3 |
 
 > **Decisions (made):** one **Inbox** with **four streams** — **Agent proposals (Triage)**, **Reconciliation**, **Data quality**, **Reminders** — each with live counts; Triage is master/detail with **editable extracted fields** and **proposed actions**, **Confirm · execute N** (⌘↵), edit-then-confirm, reject (feeds learning), success toast; tabs **Queue / History / Trust settings**.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Unified Inbox stream counts, Triage proposal cards, review-modal payload editing before Confirm, `409 Conflict` double-action guard, server-enforced financial/asset review lock, role/property scoping, and mobile Triage confirm/reject are implemented in sandbox; elevated into [`F25-F26v2-collaborative-inbox.md`](F25-F26v2-collaborative-inbox.md). Live Gmail/Bedrock backing ([#12](https://github.com/alexflav23/kanzen/issues/12), [#39](https://github.com/alexflav23/kanzen/issues/39)) and cross-instance realtime delivery ([#15](https://github.com/alexflav23/kanzen/issues/15)) remain open.
 
 ## 1. Purpose & user value
 The single place that surfaces everything needing a human eye — what the agent proposes, what won't reconcile, what's incomplete, what's coming due — so the household runs from one calm queue rather than scattered notifications.
@@ -101,5 +103,8 @@ Backend (weaver+PG): stream aggregation + counts; confirm/edit/reject execution 
 ## 11. Observability & audit
 Audit: confirm/edit/reject per action, stream resolutions. Metrics: queue depth by stream, time-to-triage, confirm/reject ratio, edit rate.
 
-## 12. Open questions
-1. Multi-reviewer locking. 2. Bulk-confirm policy (non-financial only). 3. Notifications ↔ Inbox relationship (in-app center vs the Inbox itself).
+## 12. Open questions / decisions
+
+1. **Multi-reviewer concurrency control** ([`DEC-099`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Optimistic atomic state transition (`409 Conflict` if already confirmed/rejected) paired with `F48` live WebSocket invalidation and viewer presence indicators.
+2. **Bulk-confirm policy** ([`DEC-100`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Bulk confirmation is allowed strictly for non-financial operational items; financial and asset proposals require individual human confirmation (`AC4`).
+3. **Notifications bell vs Unified Inbox boundary** ([`DEC-101`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Unified Inbox holds shared work queues awaiting disposition; the top-bar Notifications bell (`F34`) holds personal event pings (`@mention`, `task.assigned`, `task.completed`).

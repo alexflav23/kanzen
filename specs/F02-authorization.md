@@ -5,11 +5,13 @@
 | **Feature ID** | F02 |
 | **Milestone** | M1 |
 | **Domain** | Identity |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F01 |
 | **Spec references** | SPEC §4, §13; `input/views/stubs.jsx` (`PermissionsMatrix`) |
 
 > **Decisions (this feature):** **full resource/field-level RBAC** (a general policy engine, not just a module matrix) and **Principal-definable custom roles** (the four spec roles ship as seeded, editable defaults). Levels remain **none/read/write/admin**. Property scope is an **independent dimension**.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Central `Authorizer`, `permission_rules` (with per-grant `property_ids` in `V4_12_0`, [`DEC-014`](03-decision-register.md)), `F02v2` composable sets/roles/teams, field-level valuation stripping ([`DEC-016`](03-decision-register.md)), lockout guard, and audited impersonation are live. Exhaustive long-tail repository tenant/scope enforcement and centralized audit emission remain in [#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), and [#4](https://github.com/alexflav23/kanzen/issues/4).
 
 ---
 
@@ -144,7 +146,8 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - The `audit_log_entries` (F00) records the actor + change detail; the audit view (Settings) is itself behind `audit:read`.
 
 ## 12. Open questions / decisions
-1. **One role per user vs multiple** — assumed **one role + property scope** per user. Allow multiple roles (union of grants) if a person wears two hats?
-2. **Scope shape** — per-user property list (assumed) vs per-assignment (a user could have role A on Wardian and role B on Singapore). The latter needs a `user_role_scope` join.
-3. **Rule-cache TTL** — how fresh must permission changes be (e.g. 30s cache) vs strictly per-request DB read.
-4. **Aggregate leakage policy** — confirm Manager-facing Insights *omit* denied dimensions vs *403 the whole widget*.
+
+1. **Single role vs multi-role union** ([`DEC-013`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Users retain primary display `users.role` while supporting multi-role union via `user_roles` and nested `team_roles` (`V2_71_0`) with explicit-deny precedence in `Authz.forUser`.
+2. **Property scope shape** ([`DEC-014`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Both user/team property scopes (`user_property_scopes`, `team_property_scopes`) and per-grant `permission_rules.property_ids` (`V4_12_0`) / `permission_set_grants.scope` (`V2_71_0`) are supported; full repo verification is tracked in [#1](https://github.com/alexflav23/kanzen/issues/1) and [#2](https://github.com/alexflav23/kanzen/issues/2).
+3. **Permission rule-cache TTL** ([`DEC-015`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Permissions resolve per request from PostgreSQL (`Authz.forUser`) with zero stale-privilege window, refreshing WebSocket sessions on `user.role_changed`.
+4. **Aggregate leakage policy for Manager** ([`DEC-016`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Dedicated Principal-private endpoints (`/api/wealth/*`, `/api/valuations/*`, `/api/ledger/*`, `/api/tax/*`) return hard `403`, while shared surfaces (`/api/dashboard`, `/api/insights`, `/api/assets`) strip valuation-derived fields/sub-totals server-side ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2)).

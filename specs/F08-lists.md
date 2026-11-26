@@ -5,11 +5,13 @@
 | **Feature ID** | F08 |
 | **Milestone** | M2 |
 | **Domain** | Operations |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (property), F02 (authz), F09 (vendor), F06 (order → task) |
 | **Spec references** | SPEC §7.15, §3.10; `input/views/lists.jsx`, App. E.11 |
 
 > **Decisions (revisitable):** recurring shopping/supply lists **per property**; **staff propose → Principal approves**; recurring items auto-add next cycle; **budget-trigger** + non-staple items require approval; **roll-forward on order day**; "Place order" creates a native task (F06) + optional calendar event; vendor ordering is **manual/link-out** in v1 (no vendor API).
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Property-scoped supply lists, Staff propose → Manager/Principal approve/decline queue, recurring cycle roll-forward on Place order, item substitutions, `MediaGallery` item photos, `AssigneeScope`, and Inbox `add_to_list` proposals work end to end. Persisted-history replenishment ([#18](https://github.com/alexflav23/kanzen/issues/18)) and automatic `product.out_of_stock` → list-proposal consumer ([#36](https://github.com/alexflav23/kanzen/issues/36)) remain open.
 
 ## 1. Purpose & user value
 Recurring household shopping the staff manage and the Principal controls: staff add what's needed, the Principal approves anything above staples or budget, the list closes on order day and rolls forward. Keeps supplies running without the Principal micromanaging, while keeping spend in view.
@@ -94,5 +96,9 @@ Backend (weaver+PG): approval triggers, roll-forward + cycle math, recurring car
 ## 11. Observability & audit
 Audit: item propose/approve/decline, order placed, list archive. Metrics: pending approvals, items/cycle, on-time orders.
 
-## 12. Open questions
-1. Budget-trigger config (per-list vs per-property). 2. `cycle` as RRULE vs presets. 3. Future vendor-ordering API integration. 4. Whether Manager can approve or only the Principal.
+## 12. Open questions / decisions
+
+1. **Budget-trigger scope** ([`DEC-037`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Recurring staples auto-add while one-off staff proposals enter `needs_approval`; spend thresholds follow per-property `budgets` (`F17`) and `tenant_preferences` (`V4_13_0`).
+2. **List `cycle` representation** ([`DEC-038`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Use human-preset cadences (`weekly`, `fortnightly`, `monthly`, `quarterly`) on `shopping_lists.cycle`.
+3. **Direct grocery/retailer ordering APIs** ([`DEC-039`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Ordering remains human-executed via "Place order" native task + preferred vendor `buy_url` link-out (*Kanzen never moves money*).
+4. **Manager approval authority** ([`DEC-040`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Both Principal and Manager hold `list:approve` (`V2_72_0`, `Lists.scala`), while high-value expenses still route to Principal under `F17` thresholds.

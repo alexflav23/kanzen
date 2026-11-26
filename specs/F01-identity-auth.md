@@ -5,11 +5,13 @@
 | **Feature ID** | F01 |
 | **Milestone** | M1 |
 | **Domain** | Identity |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F00 |
 | **Spec references** | SPEC §4, §13, §15; `input/views/stubs.jsx` (Settings → Preferences/Permissions); login UI is new, built to §16 |
 
-> **Decisions (this feature):** login methods = **email+password, Google Workspace SSO, Apple Sign in, passkeys/WebAuthn**; **custom in-app login UI** (not Cognito Hosted UI); **TOTP** MFA, enforced; **admin-invite-only** provisioning (no self-signup). Identity provider = **AWS Cognito** (F00).
+> **Decisions (reconciled in [`DEC-002`](03-decision-register.md) & [`DEC-010`](03-decision-register.md)):** production login uses **AWS Cognito** custom SRP email+password + enforced **TOTP MFA** in-app, plus **Google Workspace SSO & Sign in with Apple** via Cognito Hosted UI OIDC redirect ([#11](https://github.com/alexflav23/kanzen/issues/11)); local evaluations support isolated **Demo Mode** (`KANZEN_DEMO_MODE`, `'default'` tenant only); **passkeys/WebAuthn** are deferred post-M4 (`DEC-010`).
+
+> **Implementation checkpoint (2026-11-26): Partial.** Custom Cognito SRP + TOTP MFA sign-in UI, Hosted UI OIDC redirect (`Google` / `SignInWithApple`), backend `HttpJwks` RS256 verification, `/api/me`, `/api/system/status`, and isolated `KANZEN_DEMO_MODE` ([`DEC-002`](03-decision-register.md)) exist. Live Cognito pool provisioning, automated principal bootstrap, session revocation, user suspension, and identity unlinking are tracked in [#11](https://github.com/alexflav23/kanzen/issues/11) and [#26](https://github.com/alexflav23/kanzen/issues/26); WebAuthn passkeys are deferred post-M4 ([`DEC-010`](03-decision-register.md)).
 
 ---
 
@@ -140,7 +142,8 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - Logs: auth decisions (without secrets), JWKS cache refreshes.
 
 ## 12. Open questions / decisions
-1. **Cognito local-dev** (inherited from F00) — confirm the local strategy for exercising SRP/WebAuthn/federation (dev pool vs LocalStack vs dev-mode issuer). WebAuthn + federation effectively need a real `dev` user pool.
-2. **Passkey-as-sole-factor** — confirm passkeys satisfy MFA with no TOTP (recommended); or still require TOTP enrolment as a recovery factor even for passkey users.
-3. **Apple Sign in** scope — web + Flutter both, or iOS-app only initially (Apple review nuances).
-4. **Session length per role** — 4h for all (prototype), or shorter for Staff / longer for Principal on trusted devices.
+
+1. **Cognito local-dev & Demo Mode coexistence** ([`DEC-002`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #11`) — Real Cognito user pools (`HttpJwks`) and Google/Apple federation coexist with isolated local Demo Mode (`KANZEN_DEMO_MODE`, scoped strictly to `'default'` tenant); live pool cutover & principal auto-provisioning ship in [#11](https://github.com/alexflav23/kanzen/issues/11).
+2. **Passkeys / WebAuthn vs enforced TOTP MFA** ([`DEC-010`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Enforce TOTP MFA on native Cognito accounts and Workspace 2SV / Apple 2FA on federated OIDC ([#11](https://github.com/alexflav23/kanzen/issues/11)); WebAuthn passkeys are deferred post-M4 after [#11](https://github.com/alexflav23/kanzen/issues/11) and [#26](https://github.com/alexflav23/kanzen/issues/26) staging rehearsal.
+3. **Sign in with Apple scope** ([`DEC-011`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #11`) — Configure Sign in with Apple alongside Google Workspace once on the shared Cognito User Pool Hosted UI so both Web and Flutter ([#11](https://github.com/alexflav23/kanzen/issues/11), [#23](https://github.com/alexflav23/kanzen/issues/23)) share identical OIDC federation.
+4. **Session duration across roles** ([`DEC-012`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #11`) — Uniform ≤1h access token and 4-hour refresh-session window across all roles ([#11](https://github.com/alexflav23/kanzen/issues/11)).

@@ -5,11 +5,13 @@
 | **Feature ID** | F07 |
 | **Milestone** | M2 |
 | **Domain** | Operations |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (properties), F06 (tasks overlay), F02 (authz); used by F11 (maintenance), F25 (agent) |
 | **Spec references** | SPEC §7.9, §11; `input/views/calendar.jsx`, App. E.12 |
 
 > **Reserved decision, now made (revisitable):** **keep Google Calendar with two-way sync** — *not* native, unlike tasks. Rationale: a calendar's core value is device/phone sync + sharing, which Google does natively and the household already uses (Google Workspace, `kanzen.family`); the tight-coupling argument that drove tasks-native is weaker here. Native event authoring stays possible later. Native **task due-dates are overlaid** read-only; agent **deliveries** also create a Google event.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Native `calendar_event_refs` CRUD, Month/Week/Day wall-clock views (`V2_83_0`), task/maintenance read-only overlays, signed iCal subscription feeds (`CalendarFeed`), and the `calendar_sync_queue` / `CalendarSyncWorker` push seam (`V4_7_0`) are implemented. Live Google Calendar two-way API sync ([#12](https://github.com/alexflav23/kanzen/issues/12)), reminder surfacing ([#31](https://github.com/alexflav23/kanzen/issues/31)), and full `RRULE` / timezone / drag-reschedule editing ([#34](https://github.com/alexflav23/kanzen/issues/34)) remain open.
 
 ---
 
@@ -124,7 +126,8 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - Metrics: sync lag, webhook receipt rate, token-expiry resyncs, conflict rate, events by category.
 
 ## 12. Open questions / decisions
-1. **Calendar-native reconsideration** — keep this revisitable; if device-sync proves unnecessary, a native calendar (mirroring tasks) is a later option.
-2. **Calendars topology** — one shared household calendar + per-property, vs per-person calendars + overlays.
-3. **Which native tasks push to Google** — only deliveries/scheduled, vs all due tasks (noise trade-off).
-4. **Staff leave source** — calendar event from F10 HR vs entered directly in calendar.
+
+1. **Native calendar + Google Calendar two-way sync** ([`DEC-033`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #12`) — Native-first `calendar_event_refs` + live signed iCal feed today, paired with bidirectional Google Calendar sync via `WorkspaceAuth` and `calendar_sync_queue` in [#12](https://github.com/alexflav23/kanzen/issues/12) ([#34](https://github.com/alexflav23/kanzen/issues/34)).
+2. **Calendar mapping topology** ([`DEC-034`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #12`) — Map household and per-property scopes to Google Calendar IDs via `workspace_calendar_map` (`V4_7_0`, [#12](https://github.com/alexflav23/kanzen/issues/12)).
+3. **Which native tasks sync to Google Calendar** ([`DEC-035`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Routine due-dated tasks and maintenance plans render as read-only overlays (and iCal items) without cluttering Google Calendar; scheduled deliveries/service bookings create `calendar_event_refs` rows that sync ([#12](https://github.com/alexflav23/kanzen/issues/12)).
+4. **Staff leave event source** ([`DEC-036`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #20`) — Approved staff leave originates in `F10` People/HR and writes an `hr`-category `calendar_event_refs` row on approval ([#20](https://github.com/alexflav23/kanzen/issues/20)).

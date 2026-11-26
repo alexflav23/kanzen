@@ -5,11 +5,13 @@
 | **Feature ID** | F15 |
 | **Milestone** | M3 |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (property), F09 (payee/vendor), F11 (reminders); feeds F16 (pay queue), F25 (agent reconciliation) |
 | **Spec references** | SPEC §9.5; `input/views/finance.jsx` (Recurring bills), `properties.jsx` (Utilities), App. E.8 |
 
 > **Decisions (revisitable):** recurring bill schedule per property; **agent reconciles incoming invoice emails** against the schedule (updates amount + next-due) and **flags variance at ±15%** (configurable); reminders via the F11 engine at a **5-day lead** (configurable); bills reference a **payment method** (F16) and link to invoices (F13) + transactions (F14).
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Recurring bills CRUD (`POST`/`GET`), `±15%` variance detection (`variance_flag_pct` in `tenant_preferences`), per-currency rollups, Finance → Recurring tab, and Property Bible Utilities tab are implemented. `PATCH` bill editing and calendar due-reminder generation are tracked in [#31](https://github.com/alexflav23/kanzen/issues/31) (repository tenant sweep in [#1](https://github.com/alexflav23/kanzen/issues/1)).
 
 ## 1. Purpose & user value
 Every recurring cost — utilities, service contracts, subscriptions, SP Group, council tax — on one rolling schedule that reminds ahead of time and flags when an amount jumps unexpectedly. The backbone the Pay queue (F16) and the agent's invoice handling sit on.
@@ -84,5 +86,8 @@ Backend (weaver+PG): roll-forward math, variance threshold, agent-reconcile upda
 ## 11. Observability & audit
 Audit: bill CRUD, roll, variance flag/ack, agent updates. Metrics: due-soon by property/currency, variance rate, on-time vs late.
 
-## 12. Open questions
-1. Variance threshold per category (±15% default). 2. New-bill-from-agent auto vs always-review (lean: review). 3. Seasonal/variable bill handling.
+## 12. Open questions / decisions
+
+1. **Bill variance alert threshold** ([`DEC-063`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Tenant-configurable `tenant_preferences.variance_flag_pct` (`V4_13_0`, default `±15%`).
+2. **Unscheduled bill detected by email agent** ([`DEC-064`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Always enters Triage as a `proposed` action (`review` locked); never auto-creates a recurring `bills` row.
+3. **Seasonal / variable recurring bills** ([`DEC-065`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #31`) — Flag ≥`±15%` delta against `prev_seen_minor` with one-click `ack-variance` acknowledgement; `PATCH` bill edit & cadence refinements ship in [#31](https://github.com/alexflav23/kanzen/issues/31).

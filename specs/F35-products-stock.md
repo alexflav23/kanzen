@@ -5,11 +5,13 @@
 | **Feature ID** | F35 |
 | **Milestone** | M2 (with Lists) |
 | **Domain** | Operations |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (property), F09 (vendors), F08 (lists), F33 (taxonomies/attributes), F34 (events), F06 (order task) |
 | **Spec references** | SPEC §7.15 (lists); user request (this turn) |
 
 > **Decisions (revisitable):** a **Products/Supplies domain for consumables** (eggs, shower gel) — distinct from the asset registry (durables) — with **preferred spec/brand**, **preferred vendors + buy links**, and **stock status** (in_stock / low / out) + par levels. Marking a product **out/low** emits `product.out_of_stock` (F34) → auto-proposes a **Lists** item (F08) with the spec + preferred vendor buy-link → approve → order task. Uses F33 taxonomies/attributes. Durables' "in stock" stays as owned+located/custody in the registry.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Consumables catalogue (`products`, `product_vendors`), Supplies web shelf (`Products.tsx`) with per-row `in`/`low`/`out` stock controls, preferred-vendor `buy_url` links, reorder lens, and `product.out_of_stock` event emission are implemented. Auto-proposed shopping-list consumer ([#36](https://github.com/alexflav23/kanzen/issues/36)), product detail/vendor-CRUD/taxonomy/history/Staff-scope depth ([#22](https://github.com/alexflav23/kanzen/issues/22)), replenishment integration ([#18](https://github.com/alexflav23/kanzen/issues/18)), and tenant sweep ([#1](https://github.com/alexflav23/kanzen/issues/1)) remain open.
 
 ## 1. Purpose & user value
 "We're out of eggs — the Burford Brown ones, get them from Harrods." A persistent catalogue of the things the household keeps in stock, with the *right* brand/spec and *where to buy*, so anyone can flag a shortage and it turns into an approved, correctly-specified order without re-explaining preferences each time.
@@ -96,5 +98,9 @@ Backend (weaver+PG): stock transitions + event emission; out→list-item auto-pr
 ## 11. Observability & audit
 Audit: product CRUD, stock changes, vendor-link changes. Metrics: out/low counts by property, reorder cycle time, buy-request → order conversion, most-reordered products.
 
-## 12. Open questions
-1. Auto-add to list on `out` vs propose-only (lean: propose into needs-approval). 2. Par-level automation depth. 3. Price tracking on buy links (manual vs scrape — likely manual). 4. Whether a "low" threshold auto-orders for true staples.
+## 12. Open questions / decisions
+
+1. **`out_of_stock` → shopping-list behaviour** ([`DEC-128`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #36`) — Marking a product `out` auto-proposes a deduplicated `needs_approval` list item pre-filled with `preferred_spec` and `buy_url` ([#36](https://github.com/alexflav23/kanzen/issues/36), [#22](https://github.com/alexflav23/kanzen/issues/22)).
+2. **Par-level & `low`-stock automation** ([`DEC-129`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #22`) — `low` stock surfaces in the Reorder lens and proposes `needs_approval` list items when par levels are configured ([#22](https://github.com/alexflav23/kanzen/issues/22)); unattended external ordering remains a non-goal ([`DEC-039`](03-decision-register.md)).
+3. **Buy-link price tracking** ([`DEC-130`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Update `product_vendors.last_price_minor` manually or from confirmed `F13` receipt line items ([#22](https://github.com/alexflav23/kanzen/issues/22)); retail web scraping is an explicit non-goal.
+4. **Auto-ordering staples on `low`** ([`DEC-129`](03-decision-register.md), [`DEC-039`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Even staples create human-reviewed list items/tasks and never place automated retail orders (*Kanzen never moves money*).

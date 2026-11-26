@@ -5,11 +5,13 @@
 | **Feature ID** | F18 |
 | **Milestone** | Wave C (Finance) |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F42 (entities/books), F14 (reconciliation), F37 (FX); the **engine** for F39/F40/F41/F43, F17/F19 |
 | **Spec references** | `02-accounting-ledger-architecture.md` (**ADR-001** — authoritative), GnuCash `Transaction`/`Split` |
 
 > **Decisions:** the general ledger is **Postgres double-entry** (ADR-001) — **TigerBeetle dropped** (not an exchange; it forced a dual source of truth + dual-write). `gl_splits` **are** the ledger; balances derive from them **in the same ACID transaction** (one balance authority). Postings are **immutable**; corrections are **reversing transactions**, never edits. Multi-currency via GnuCash's **value/amount** model. Entity-scoped (F42). **Hidden from the UI** (statements/registers only).
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** PostgreSQL double-entry general ledger (`gl_accounts`, `gl_transactions`, `gl_splits`, `ADR-001` / [`DEC-001`](03-decision-register.md)) with zero-sum ACID enforcement, reversing corrections, Principal-only access, and derived Wealth → Statements registers (raw postings hidden) is implemented. Accounting-period close guards ([#21](https://github.com/alexflav23/kanzen/issues/21)), complete domain-event posting cookbook & trading-account helpers ([#32](https://github.com/alexflav23/kanzen/issues/32)), and centralized event/audit parity ([#4](https://github.com/alexflav23/kanzen/issues/4)) remain open.
 
 ## 1. Purpose & user value
 The rigorous, immutable financial spine beneath the friendly UI: every acquisition, cost, refund, transfer, trade and adjustment is a **balanced transaction of splits** in Postgres. Balances and statements derive from it. Invisible day-to-day; indispensable for trust, audit and catastrophic-loss recovery. F39 (chart of accounts + entry) and the wealth features (F40/F41/F43) sit on this engine.
@@ -101,6 +103,7 @@ Backend (weaver + **Testcontainers-Postgres**): balance enforcement; atomic post
 Audit: transaction post + reversal. Metrics: `gl_transactions_total` by entity/kind, unbalanced-rejected count, balance-derivation latency, postings/day.
 
 ## 12. Open questions / decisions
-1. **Chart-of-accounts granularity** (per category/property/currency) — owned by F39.
-2. **Trading accounts** default on/off (ADR-001 supports both; lean: value/amount by default, trading-accounts opt-in).
-3. **Cash-flow derivation** — direct vs indirect from the GL (F43).
+
+1. **Chart-of-accounts granularity** ([`DEC-073`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Entity-scoped `gl_accounts` (`V2_34_0`, `V2_50_0`) typed `asset|liability|equity|income|expense` (+ `subkind`), hidden from operational screens and viewed via Wealth → Statements ([#32](https://github.com/alexflav23/kanzen/issues/32)).
+2. **Multi-currency trading accounts mode** ([`DEC-074`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #32`) — Default to `ADR-001` value/amount balancing with Rounding/FX residual support, plus opt-in GnuCash trading-account split helpers in [#32](https://github.com/alexflav23/kanzen/issues/32).
+3. **Cash-flow statement derivation** ([`DEC-075`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Derive Cash Flow via the **indirect method** over `gl_splits` in `F43` ([#21](https://github.com/alexflav23/kanzen/issues/21)).

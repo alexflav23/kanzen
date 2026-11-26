@@ -5,11 +5,13 @@
 | **Feature ID** | F16 |
 | **Milestone** | M3 |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F15 (bills), F12/F14 (transactions/reconcile); F09 (1Password reference) |
 | **Spec references** | SPEC §9.7; `input/views/finance.jsx → PayQueue/PaymentMethods`, App. E.8 |
 
 > **Decisions (revisitable):** a **`PaymentMethod`** wallet (display metadata only — **card numbers/credentials live in 1Password**); a **Pay queue** classifying due bills as **Auto** (DD/GIRO/card) · **Manual** ("Mark paid") · **Needs review** (variance/awaiting); a `BillPayment` lifecycle. **Kanzen never moves money** — "Mark paid" records reality, it does not pay.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Display-only `payment_methods` wallet (`vault_ref` to 1Password, zero PANs/secrets), `bill_payments` scheduling, Finance → Pay queue UI, and manual-only `mark-paid` (`409` on `auto`, zero PIS) are implemented. Auto-settle on confirmed reconciliation ([#19](https://github.com/alexflav23/kanzen/issues/19)), card-expiry/in-use guards & manual-bill reminders ([#31](https://github.com/alexflav23/kanzen/issues/31)), and tenant/audit sweeps ([#1](https://github.com/alexflav23/kanzen/issues/1), [#4](https://github.com/alexflav23/kanzen/issues/4)) remain open.
 
 ## 1. Purpose & user value
 A clear, forward view of what's due, how it'll be paid, and what needs a human — without Kanzen ever touching the money. Auto-paid bills show as scheduled; manual ones get marked paid; variances surface for review. Payment methods are a tidy, 1Password-backed wallet.
@@ -97,5 +99,8 @@ Backend (weaver+PG): queue materialisation from bills; mark-paid lifecycle; auto
 ## 11. Observability & audit
 Audit: payment-method CRUD, mark-paid, review-resolve, auto-settle. Metrics: due/paid/auto/review counts, overdue, card-expiry warnings.
 
-## 12. Open questions
-1. Auto-settle confidence (only on confident reconciliation match). 2. Whether Manager can edit payment methods or only view. 3. Reminders for manual bills due (ties to F11).
+## 12. Open questions / decisions
+
+1. **Auto-settle rule for `auto`-mode scheduled payments** ([`DEC-066`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #19`) — `auto` (DD/GIRO/card) `bill_payments` settle automatically only when linked to a confirmed `F14` bank-transaction reconciliation match ([#19](https://github.com/alexflav23/kanzen/issues/19)), flagging `review` if overdue unmatched.
+2. **Payment execution & Manager wallet permissions** ([`DEC-067`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Kanzen never initiates payments (no PIS); `payment_methods` holds display metadata + `vault_ref` only, and Managers hold operational write access.
+3. **Manual-bill due reminders** ([`DEC-068`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #31`) — Generate manual-bill reminders at `bills.lead_days` (default `tenant_preferences.bill_reminder_days = 5`) into `F11`/`F07` ([#31](https://github.com/alexflav23/kanzen/issues/31)).

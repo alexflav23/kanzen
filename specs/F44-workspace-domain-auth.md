@@ -1,6 +1,6 @@
 # F44 — Workspace domain-wide auth (the integration substrate)
 
-**Status**: 🟠 Adapter seam only — updated 2026-08-12. Connection API/UI, database records, queues, and deterministic `WorkspaceAuth`/Gmail/Calendar adapters exist. The submitted service-account JSON is structurally checked but not persisted to a real secret store, and no live Google token exchange occurs. Production work is tracked in [#12](https://github.com/alexflav23/kanzen/issues/12).
+> **Implementation checkpoint (2026-11-26): Adapter seam only.** `workspace_integrations` (`V4_4_0`, storing only `secrets_manager_ref` — never raw private keys in Postgres), `workspace_calendar_map` (`V4_7_0`), `WorkspaceAuth` / `StubWorkspaceAuth`, `/api/workspace` endpoints, and Settings → Integrations `WorkspaceCard` are implemented. Live Secrets Manager key storage, RS256 JWT→Google OAuth token exchange + caching ([#12](https://github.com/alexflav23/kanzen/issues/12)), and Google Drive read/export ([#27](https://github.com/alexflav23/kanzen/issues/27)) remain open.
 
 **Reads as**: the auth substrate the four downstream integrations share, so we don't re-invent OAuth + impersonation per producer.
 
@@ -111,7 +111,7 @@ Each is a `Consumer[Envelope]` from F34. The F34 event taxonomy carries the `ten
 ## 8. Out of scope
 
 - The actual Gmail / Calendar / Drive integrations — they're separate specs (Gmail in W9.5 / Calendar in Path B). This spec only provides the auth substrate.
-- OAuth user consent flows (we're using domain-wide delegation, not 3LO). Tenants who can't enable that (e.g. small free-tier Workspaces) get a degraded mode → spec'd later.
+- OAuth user consent flows (we use Domain-Wide Delegation, not 3LO — [`DEC-156`](03-decision-register.md), [#12](https://github.com/alexflav23/kanzen/issues/12); non-Workspace consumer accounts are an explicit non-goal for M1–M4).
 
 ## 9. Operator inputs (→ `SETUP.md`)
 
@@ -121,3 +121,8 @@ Per tenant:
 - Workspace super-admin authorises the service account client_id with the scopes we need (one-time, per tenant).
 
 Reads back: the integration validates and shows a green checkmark; setup is durable beyond reboots.
+
+## 10. Open questions / decisions
+
+1. **Domain-Wide Delegation vs per-user 3LO OAuth** ([`DEC-156`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #12`) — Standardise on Google Service Account + Domain-Wide Delegation (`secrets_manager_ref` only) for Gmail, Calendar, and Drive ([#12](https://github.com/alexflav23/kanzen/issues/12), [#27](https://github.com/alexflav23/kanzen/issues/27)); consumer 3-legged OAuth is an explicit non-goal for M1–M4.
+2. **Workspace calendar mapping scope** ([`DEC-034`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #12`) — Map household and per-property calendars via `workspace_calendar_map` (`V4_7_0`, [#12](https://github.com/alexflav23/kanzen/issues/12)).

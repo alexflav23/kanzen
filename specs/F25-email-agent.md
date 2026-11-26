@@ -5,11 +5,13 @@
 | **Feature ID** | F25 |
 | **Milestone** | M6 |
 | **Domain** | Agent |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Adapter seam only** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F05 (docs/S3), F13 (receipts/OCR), F15 (bills), F06 (tasks), F07 (calendar), F02 (agent principal), F27 (trust/rules) |
 | **Spec references** | SPEC §10.1–10.2; `input/views/triage.jsx`, App. E.3 |
 
 > **Decisions (made):** the agent watches **five Gmail role inboxes** (`deliveries@/accounts@/house@/vendors@/concierge@`); pipeline = ingest → **deterministic rules** → **Claude on Bedrock** classify+extract (structured output) → map to **AgentActions** → **trust check** → auto-execute (trusted, low-risk) or **propose in the Inbox/Triage**; the agent **files documents to S3** (never Drive); **financial records & asset creation never auto-commit**; every created record links back to its source email; runs as a **system principal** through the same authz/audit path.
+
+> **Implementation checkpoint (2026-11-26): Adapter seam only.** Deterministic sandbox ingestion (`EmailSource` / `StubEmailSource` seam), `provider_thread_id` idempotency (`V4_10_0`), typed multi-primitive `agent_actions` proposals, and server-enforced financial/asset review locks are implemented; elevated into [`F25-F26v2-collaborative-inbox.md`](F25-F26v2-collaborative-inbox.md). Live Gmail history/PubSub sync ([#12](https://github.com/alexflav23/kanzen/issues/12)), Bedrock Claude classification + raw RFC822 S3 storage + attachment malware scanning ([#39](https://github.com/alexflav23/kanzen/issues/39)), and receipt OCR ([#14](https://github.com/alexflav23/kanzen/issues/14)) remain open.
 
 ## 1. Purpose & user value
 Inbound household mail becomes proposed (or, where trusted, executed) actions — a delivery becomes a task + calendar event, a receipt becomes parsed line items + an asset proposal, an invoice reconciles against the bill schedule and flags variance — with a human in the loop and full auditability. The labour-saver that keeps the household running from the inbox.
@@ -103,5 +105,9 @@ Backend (weaver+PG; Gmail + Bedrock mocked): ingest idempotency; per-category ex
 ## 11. Observability & audit
 Audit: every ingest, classification, action proposed/executed/rejected, document filed. Metrics: emails/day by mailbox+category, auto-exec vs propose ratio, classification confidence, action acceptance rate, processing lag, errors.
 
-## 12. Open questions
-1. Poll interval per mailbox (latency vs Gmail quota). 2. Per-category extraction schemas (detail). 3. Phishing/spam handling depth. 4. Which categories (if any) start trusted (recommendation: all review, financial locked).
+## 12. Open questions / decisions
+
+1. **Inbound Gmail ingestion cadence** ([`DEC-093`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #12`) — Use Gmail `users.watch` → Google Pub/Sub push → incremental `users.history.list` cursor, backed by a 5-minute fallback poll and manual "Sync" button ([#12](https://github.com/alexflav23/kanzen/issues/12)).
+2. **Per-category extraction schemas** ([`DEC-094`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #39`) — Enforce typed per-intent JSON schemas via Bedrock Claude tool-use (`eu-west-1`) feeding `create_event`, `create_receipt`, `reconcile_bill`, `create_task`, and `add_to_list` ([#39](https://github.com/alexflav23/kanzen/issues/39)).
+3. **Phishing, spam & attachment malware controls** ([`DEC-026`](03-decision-register.md), [`DEC-094`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #39`) — Isolate spam in the `Spam` folder (`V3_5_0`), sanitize HTML via `DOMPurify` + sandboxed `<iframe srcdoc>`, and block attachment filing until malware scan passes ([#39](https://github.com/alexflav23/kanzen/issues/39)).
+4. **Initial category trust defaults** ([`DEC-095`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Seed all categories as `review` (`V2_48_0`), with financial and asset categories permanently `locked = true` to `review`.

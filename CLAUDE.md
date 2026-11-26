@@ -1,80 +1,62 @@
 # CLAUDE.md — Kanzen build conventions & house style
 
-Guidance for Claude Code (and humans) building **Kanzen**, the household operations & asset-registry platform. Conventions mirror existing Hypervolt repos (`ghost-busters`, `athena`, `hyperstore`); Cognito is the one deliberate divergence (they use Keycloak).
+Guidance for Claude Code (and humans) building **Kanzen**, the private family-office, household-operations & asset-registry platform. Conventions mirror Hypervolt repos (`ghost-busters`, `athena`, `hyperstore`); AWS Cognito is the deliberate divergence from Keycloak.
 
-## Canonical docs (read these first)
-- **`specs/00-implementation-checkpoint.md`** — authoritative audited implementation status, evidence, gaps, and issue ledger.
-- **GitHub issues/milestones** — authoritative executable roadmap and completion record.
-- **`Kanzen-Platform-Spec.md`** — product *what/why* and target behavior; it is not evidence that a feature is implemented.
-- **`specs/F__-*.md`** — target contracts (data model, API, UI states, edge cases, acceptance, tests). `Spec complete` describes the writing, not the code.
-- **`specs/00-master-implementation-plan.md`** — historical build journal and sequencing plan. Its `Done (sandbox)` labels never mean production-ready.
-- **`specs/01-data-model.md`** — target/consolidation model; Flyway migrations and repositories define the live schema.
-- **`SETUP.md`** — every operator-provided input (AWS, tokens, DNS, accounts). Keep current.
-- **`input/`** — the React/StyleX prototype is the **visual design target**, not implementation-status evidence.
+## Canonical docs (read these first, in authority order)
+- **`specs/00-implementation-checkpoint.md`** — authoritative audited implementation status, `F00`–`F48` (`+ W9.4b-iii`) acceptance-scenario traceability matrix, and open gap ledger ([#5](https://github.com/alexflav23/kanzen/issues/5)).
+- **GitHub issues (`#1`–`#39`) / milestones (`M1`–`M4`)** — authoritative executable roadmap and completion record.
+- **`specs/03-decision-register.md`** — binding architectural and product decisions (`DEC-001`–`DEC-160`, closing [#38](https://github.com/alexflav23/kanzen/issues/38)) alongside **`specs/02-accounting-ledger-architecture.md`** (`ADR-001`).
+- **`specs/01-data-model.md`** — live PostgreSQL schema inventory (`V1_0_0`–`V4_13_0`, `108` tables) + scheduled target tables; Flyway migrations in `backend/src/main/resources/db/migration/` define physical DDL.
+- **`Kanzen-Platform-Spec.md`** & **`specs/F__-*.md` / `specs/W*.md`** — target product contracts (`Spec complete` describes specification text only, never code status).
+- **`specs/00-master-implementation-plan.md`** — historical build journal and wave log (`Done (sandbox)` is historical slice evidence, superseded by the checkpoint).
+- **`SETUP.md`** & **`DEPLOY.md`** — operator-provided inputs and staging deployment sequence.
+- **`input/`** — visual design reference prototype, not implementation-status evidence.
 
 ## Stack (locked)
-- **Backend**: Scala **2.13** · **cats-effect 3** (`IOApp.Simple`, `Resource`) · **http4s** ember · **Tapir** (+ Swagger/OpenAPI) · **Circe** · **Doobie** (HikariTransactor) · **Flyway** · **PostgreSQL 16 + pgvector** (double-entry general ledger — `specs/02-accounting-ledger-architecture.md`, ADR-001) · typesafe-config (`Stringy`/`Hardcoded`/`Global` + `ValidatedNel`) · log4cats+logback. OpenTelemetry/Prometheus is a target, not a working server (#10).
-- **Auth**: **AWS Cognito** (JWKS validation middleware) — *not* Keycloak.
-- **Web**: React 19 · **Vite** · **StyleX** (`defineVars` tokens + `createTheme` themes + `ThemeContext`) · TanStack Query · **hand-written services + Zod** (no generated client) · dinero.js (money) · Vitest + Playwright.
-- **Mobile**: Flutter (capture-first companion).
-- **Infra target**: AWS **eu-west-1** · **Terraform** (EC2 autoscaling + **NixOS**, ALB, RDS, S3, Cognito, CloudFront) · GitHub Actions is the intended CI authority · packaged as `Universal/packageXzTarball` → S3 `pkgs` → NixOS pull · Secrets Manager (secrets) + SSM (config). The checked-in GitLab pipeline is legacy and the deploy path is not yet production-safe.
-- **Dev**: Nix + npins + direnv · `docker-compose` (Postgres 16, LocalStack).
+- **Backend**: Scala **2.13** · **cats-effect 3** (`IOApp.Simple`, `Resource`) · **http4s** ember · **Tapir** (+ Swagger/OpenAPI) · **Circe** · **Doobie** (HikariTransactor) · **Flyway** · **PostgreSQL 16 + pgvector** (double-entry general ledger — `ADR-001`, `DEC-001`) · typesafe-config + `ValidatedNel` · log4cats+logback. Prometheus/OpenTelemetry server remains [#10](https://github.com/alexflav23/kanzen/issues/10).
+- **Auth (`DEC-002`)**: **AWS Cognito** (SRP + enforced TOTP MFA + Google/Apple OIDC via Hosted UI, verified via `HttpJwks`, [#11](https://github.com/alexflav23/kanzen/issues/11)) + isolated local **Demo Mode** (`KANZEN_DEMO_MODE=true` or `KANZEN_ENV=local`, `POST /api/dev/token` restricted to the `'default'` sample household).
+- **Web**: React 19 · **Vite** · **StyleX** (`defineVars` tokens + 3 `createTheme` modes `kanzen`/`light`/`dark` + `ThemeContext`) · TanStack Query · **hand-written services + Zod** (no generated client) · dinero.js (money) · Vitest + Playwright.
+- **Mobile**: Flutter capture-first companion (`mobile/`, handwritten Dart client — `DEC-115`, [#23](https://github.com/alexflav23/kanzen/issues/23)).
+- **Infra target**: AWS **eu-west-1** · **Terraform** (EC2 autoscaling + **NixOS**, ALB, RDS PG16, S3, Cognito, CloudFront) · **GitHub Actions** CI authority ([#8](https://github.com/alexflav23/kanzen/issues/8), [#9](https://github.com/alexflav23/kanzen/issues/9); `.gitlab-ci.yml` is legacy) · `Universal/packageXzTarball` → S3 `pkgs` · Secrets Manager + SSM.
+- **Dev**: Nix + npins + direnv · `docker compose` (Postgres `:25432`, LocalStack `:24566`, API `:28080`/`:29990`, Web `:23020`).
 
-## Repo layout (monorepo)
+## Repo layout (monorepo — `DEC-007`)
 ```
-/backend   sbt (start single module; split domain/api/consumer when the agent lands)
-/web       Vite + React + StyleX
-/mobile    Flutter
-/specs     feature specs + master plan + data model
-/terraform per-service modules (state in s3, workspaces=env)
-README.md  BUILD.md  Kanzen-Platform-Spec.md  CLAUDE.md  SETUP.md
-docker-compose.yml  shell.nix  .gitlab-ci.yml (legacy)  .envrc
+/backend   sbt Scala 2.13 API, domain, repositories, workers & Flyway migrations
+/web       Vite + React 19 + StyleX SPA
+/mobile    Flutter companion
+/specs     checkpoint, decision register, data model, ADR-001, F00–F48 & W* specs
+/scripts   verification scripts (incl. check_spec_traceability.py)
+/terraform AWS eu-west-1 infrastructure modules
+README.md  BUILD.md  DEPLOY.md  SETUP.md  Kanzen-Platform-Spec.md  CLAUDE.md
 ```
 
 ## Backend conventions
-- **Current boot**: load+validate config → Flyway → S3-compatible object store → Doobie transactor → primary `:8080` (`/api`, `/docs`, WebSocket) + admin `:9990 /health` → in-process workers/relay. A metrics port is configured but no metrics server is currently started; see roadmap #10. Local defaults use `28080`/`29990` and retain `29464` as an unimplemented configuration placeholder.
-- **Endpoints**: define with Tapir, group by domain, serve OpenAPI at `/docs`. **Auth** = Tapir security partial validating the Cognito JWT (cached JWKS) → `Principal`.
-- **AuthZ once, centrally**: a shared `Authorizer` (resource/field level none/read/write/admin + property scope, F02); **agent actions take the same path**; **default deny**; **field-level response filtering** (e.g. strip valuations for Manager).
-- **DB target**: PKs `uuid default gen_random_uuid()`; timestamps `timestamptz`; **money = integer minor units + ISO currency** (never float); tenant-owned data carries an explicit `tenant_id`; soft deletion where the domain requires it. Legacy `owner_id` semantics and remaining unscoped repositories are tracked in #1/#2.
-- **Migrations**: Flyway `V<maj>_<min>_<patch>__desc.sql` in `resources/db/migration`, in the order in `specs/01-data-model.md`. `baselineOnMigrate=true`.
-- **Audit invariant**: every meaningful write must produce a transactional audit record and appropriate domain event; corrections are events, never mutations. The current code does not yet enforce this consistently; see #4.
-- **Config/secrets**: typed wrappers + `ValidatedNel`; secrets from Secrets Manager, config from SSM; nothing secret in git.
-- **Testing**: **weaver-cats + testcontainers-postgresql** (athena pattern); extra rigor for **reconciliation** and **backup/restore**.
-- **Integrations** (Gmail, Calendar, GoCardless, Bedrock, Cognito, SES, S3) = isolated adapters behind internal interfaces; **tasks are native, not an integration**.
+- **Current boot**: load+validate config → Flyway → S3 object store → Doobie transactor → primary `:28080` (prod `:8080`: `/api`, `/docs`, `/api/ws`) + admin `:29990` (prod `:9990`: `/health`) → in-process workers/relay (`Relay`, `IndexReconcile`, `CalendarSyncWorker`, `MailDeliveryWorker`, `GmailSendWorker`, `PushDeliveryWorker`). Metrics port `:29464` (prod `:9464`) is configured as a placeholder until [#10](https://github.com/alexflav23/kanzen/issues/10).
+- **Endpoints**: define with Tapir, group by domain, serve OpenAPI at `/docs`. **Auth** validates Cognito RS256 JWTs (`HttpJwks`) and/or isolated Demo tokens (`KANZEN_DEMO_MODE`) → `Principal`.
+- **AuthZ & Multi-tenancy (`DEC-005`, `DEC-013`–`DEC-016`)**: shared `Authorizer` (`Authz.forUser`, F02v2 action catalogue + permission sets + role inheritance + nested teams + `property_ids` scope, default-deny, field-level valuation/balance stripping) + explicit parameterized `tenant_id` (`Authz.tenantFilter`) on every repository query/write ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), [#3](https://github.com/alexflav23/kanzen/issues/3)) — never Postgres session-GUC RLS.
+- **DB invariants**: PKs `uuid default gen_random_uuid()`; timestamps `timestamptz`; **money = integer minor units + ISO currency** (never float); `tenant_id not null` (no silent DB default, `V4_3_0`); transactional audit + outbox event via `DomainWriter` ([#4](https://github.com/alexflav23/kanzen/issues/4)).
 
-## Frontend conventions (mirror hyperstore)
-- Vite + StyleX: Babel transform (dev) before the React plugin; `@stylexjs/rollup-plugin` (build). Path aliases (`@components`, `@styles`, …).
-- **Design tokens** (`src/styles/tokens/*.stylex.ts` via `defineVars`) + **themes** (`src/styles/themes/{light,dark}.stylex.ts` via `createTheme`) + `ThemeContext` (⌘D, localStorage) — port the prototype's variables.
-- Build the §16/App-E **component library** first (Card, Pill, SegmentedControl, Tabs, FilterRail, MetaGrid, KvCard, Table, Timeline+EventDot, AgentRibbon, Bar, Modal, Toast, CommandPalette, EmptyState).
+## Frontend & theme conventions (`DEC-006`)
+- Vite + StyleX (`src/styles/tokens.stylex.ts` via `defineVars`) + **3 themes** (`kanzen` signature obsidian & brushed champagne-gold default, `light` archival warm paper, `dark` midnight slate via `src/styles/themes/{kanzen,dark}.stylex.ts` + root tokens) managed solely through `ThemeContext` (`⌘D` / `ThemePicker`, persisted under `kanzen-theme`).
 - **Data layer**: `src/services/*` + **Zod at boundaries** + TanStack Query; **dinero.js** for money. No OpenAPI-generated client.
-- Tests: Vitest (unit) + Playwright (e2e) + axe (a11y).
-
-## Design language (SPEC §16, App. E; prototype in `input/`)
-Warm-paper light + dark (⌘D), single indigo accent, 完 mark, tabular money, grouped left nav + ⌘K top bar, agent ribbon wherever the agent acted, restrained motion, calm/butler tone. Apple-grade restraint.
+- Tests: Vitest (unit) + Playwright (e2e) + axe (a11y across themes).
 
 ## House rules (invariants — never violate)
-- **Kanzen never moves money** (AIS read-only; "Mark paid" records reality; no PIS).
-- **Financial & asset creation never auto-commit** — always proposed (agent trust, F27).
-- **The general ledger is hidden in the UI** — statements/registers only; raw postings never shown. The books are Postgres double-entry (ADR-001).
-- **Source documents are sacred** — immutable originals in S3; OCR is derived/versioned; the agent files to S3, never Drive.
-- **Everything is permission- and scope-filtered server-side** — including search, aggregates and NL queries (no leak via totals).
-- **Registry/finance is Principal-private** with the documented Manager operational carve-out.
+- **Kanzen never moves money** (AIS read-only; "Mark paid" records reality; investments record lots, never trade; no PIS).
+- **Financial & asset creation never auto-commit** — always proposed for human confirmation (`F27`).
+- **The general ledger is hidden in the UI** — statements/registers only; raw postings/IDs never shown (`ADR-001`, `DEC-001`).
+- **Source documents are sacred** — write-once immutable originals in S3 (`DEC-004`, [#7](https://github.com/alexflav23/kanzen/issues/7)); agent files to S3, never Drive (`DEC-118`).
+- **Everything is permission-, scope-, and tenant-filtered server-side** — including search, realtime sockets, aggregates, and NL queries (no leak via totals).
+- **Registry, tax, and Private Wealth are Principal-private** (with the documented Manager operational carve-out on household ops/finance).
 
-## How to build
-- **Milestone by milestone, spec-driven.** Each feature spec is the target contract. Update GitHub issues and the implementation checkpoint when evidence or scope changes; keep `SETUP.md` current as integrations land.
-- Define the schema + OpenAPI contract early (the domain model + `specs/01-data-model.md` are the spine).
-- Seed the two real properties (Wardian Apt 5206; Singapore) and the real users (Toby, Lorna, Marcia, Siti).
-- Implement the hard edge cases on purpose: split receipts/transactions, partial payments, refunds, grouped/structured assets, legacy assets, associated costs, restructures, the list approve→roll-forward cycle, and the catastrophic backup→restore round-trip.
-
-## Common commands (fill in exact targets during F00)
-```
-docker compose up                           # local stack: web :23020 · api :28080 · pg :25432 · S3 (internal)
-docker compose up -d postgres localstack    # just the deps, for host-side sbt run / npm run dev
-cd backend && sbt run                       # backend (:28080 api, :29990 health; metrics not yet served)
-# Non-standard host ports = the Hypervolt +20000 convention (don't clash with other local Docker stacks).
-# Container-internal + prod ports stay conventional (8080/9990); prod pins them via the NixOS EnvironmentFile.
-cd backend && sbt scalafmtAll test          # format + test (weaver + testcontainers)
-cd web && npm run dev | build | test        # Vite + StyleX web
-cd mobile && flutter run                     # Flutter companion
-cd terraform/kanzen && terraform workspace select staging && terraform plan
+## Common commands
+```sh
+docker compose up                           # full stack: web :23020 · api :28080 · admin :29990 · pg :25432 · localstack :24566
+docker compose up -d postgres localstack    # deps only for host-side sbt run / npm run dev
+cd backend && sbt run                       # backend (:28080 api/docs/ws, :29990 /health)
+cd backend && sbt scalafmtAll test          # format + backend unit/integration tests
+cd web && npm run dev | build | test        # Vite + StyleX web (:23020)
+cd mobile && flutter analyze && flutter test # Flutter companion checks
+python3 scripts/check_spec_traceability.py  # verify zero orphaned specs, decisions, issues, or tables
 ```

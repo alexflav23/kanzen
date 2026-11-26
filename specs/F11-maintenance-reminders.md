@@ -5,11 +5,13 @@
 | **Feature ID** | F11 |
 | **Milestone** | M2 |
 | **Domain** | Operations |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04 (assets/systems), F06 (tasks), F07 (calendar), F09 (vendors), F03 (property); the **reminder engine is cross-cutting** |
 | **Spec references** | SPEC §3.7, §7.3/§7.14; `input/views/add-maintenance.jsx`, `properties.jsx` (Maintenance tab), App. E.17 |
 
 > **Decisions (revisitable):** **one maintenance + reminder engine** serves both property systems and registry assets (SPEC §3.7); a plan **generates a recurring native task (F06) + calendar event (F07) + reminders**; completion writes a **MaintenanceLog** (cost/notes/docs) feeding the asset's lifetime cost; the **reminder engine is the shared scheduler** for maintenance, warranties, appraisals, backups, permits, reviews, bills and lists.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Maintenance plans, completion roll-forward + `maintenance_logs`, approved-vendor guard, and one-click Spawn task onto the property project/Calendar are implemented. Multi-kind reminder snooze/regeneration and manual-bill/warranty/insurance reminder scheduling are tracked in [#31](https://github.com/alexflav23/kanzen/issues/31) and [#36](https://github.com/alexflav23/kanzen/issues/36) (GL cost cookbook in [#32](https://github.com/alexflav23/kanzen/issues/32)).
 
 ## 1. Purpose & user value
 Nothing that needs servicing gets forgotten — the HVAC, the pool filter, a watch service, a warranty about to lapse, an annual backup. Plans schedule the work, assign the vendor, remind the right person (Lorna) ahead of time, and record what was done and what it cost. The reminder engine underneath is the platform's single "things coming due" heartbeat (the Inbox **Reminders** stream).
@@ -98,5 +100,9 @@ Backend (weaver+PG; mock EventBridge): plan→task/event/reminder generation; co
 ## 11. Observability & audit
 Audit: plan CRUD, completion/log, reminder snooze/act/done. Metrics: overdue plans, reminder delivery success, expected-vs-actual cost variance, reminders by kind.
 
-## 12. Open questions
-1. Default reminder recipient(s) per kind (Lorna for maintenance — confirm others). 2. Lead defaults per kind. 3. Whether the reminder engine is its own micro-feature vs embedded here (it's cross-cutting; specced here, consumed widely). 4. Associated-cost creation automatic vs prompted on completion.
+## 12. Open questions / decisions
+
+1. **Default reminder recipients by kind** ([`DEC-047`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #31`) — Operational reminders (maintenance, bills, permits, vendor compliance) route to Manager + Principal; Principal-private reminders (insurance, appraisals, backup) route strictly to Principal ([#31](https://github.com/alexflav23/kanzen/issues/31), [#36](https://github.com/alexflav23/kanzen/issues/36)).
+2. **Default lead-day windows** ([`DEC-048`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Default lead windows: bills `5` days (`tenant_preferences.bill_reminder_days`), maintenance `14` days (`maintenance_plans.lead_days`), permits/warranties/insurance/vendor compliance `60` days.
+3. **Reminder engine placement** ([`DEC-049`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Specced in `F11` and executed in-process over domain due dates + `F34` `NotificationFanout` ([#31](https://github.com/alexflav23/kanzen/issues/31), [#36](https://github.com/alexflav23/kanzen/issues/36)).
+4. **Maintenance cost creation on completion** ([`DEC-050`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Completion records `cost_minor` on `maintenance_logs` / `asset_events` feeding asset lifetime cost, with automatic GL posting wired via [#32](https://github.com/alexflav23/kanzen/issues/32).

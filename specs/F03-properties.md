@@ -5,11 +5,13 @@
 | **Feature ID** | F03 |
 | **Milestone** | M1 |
 | **Domain** | Properties |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F02 |
 | **Spec references** | SPEC §3.1, §7.3, §6, §8.5; `input/views/properties.jsx`, App. E.4 |
 
 > **Decisions (this feature):** location hierarchy is a **typed nested tree** (arbitrary depth); linked external systems are **reference-only** in F03 (the property's **task project is native**, created in F06; Calendar in F07; Drive/1Password are stored references); **defects are a first-class entity**.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Properties list, Property Bible tabs (Overview Particulars + Linked systems, nested Location tree with asset/child delete guards, Assets, Maintenance, Documents, Defects vendor/spawn-task ops, and Utilities bills), edit, and archive are implemented on web and read-wired on mobile. Centralized mutation event/audit parity is tracked in [#4](https://github.com/alexflav23/kanzen/issues/4) and mobile capture/offline depth in [#23](https://github.com/alexflav23/kanzen/issues/23).
 
 ---
 
@@ -57,7 +59,7 @@ Per `properties.jsx` + App. E.4:
 >
  - **Defect ops + property admin**: a defect can be assigned a **vendor** (F09 — server validates the vendor is approved + insured for the property; `defects.assigned_vendor_id`), **spawn a fix-task** (F06 — "Fix: <title>" into the property's task project, linked via `defects.task_id`, shown as "Task created") and have its particulars **edited**. The Overview offers (Manager+) **Edit property** (PATCH) and **Archive** (two-step confirm → hidden from default lists, records preserved; an archived property is read-only and rejects edits with 409).
 >
-> **W4 is complete**, and the **Utilities (bills) tab** landed in W5.1 (once `Bill.propertyId` shipped) — it lists the property's recurring bills (payee · category · amount + variance). Remaining for F03: mobile companion → F31.
+> **W4 is complete**, and the **Utilities (bills) tab** landed in W5.1 (once `Bill.propertyId` shipped) — it lists the property's recurring bills (payee · category · amount + variance). Remaining for F03: mobile companion → F31 ([#23](https://github.com/alexflav23/kanzen/issues/23)).
 
 ## 6. Business rules & validation
 - **Location tree integrity**: a node's `parent_id` must belong to the same `property_id`; no cycles (reparent validates); depth unbounded but typed.
@@ -137,7 +139,8 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - Metrics: open-defect count by property/severity, locations per property, scope-denied requests.
 
 ## 12. Open questions / decisions
-1. **Property cover** — generated gradient keyed by name (prototype) vs an uploaded cover image (S3). *(Lean: gradient now, optional upload later.)*
-2. **Defect → task automation** — raising a defect auto-creates a native task (F06) vs manual "create task". *(Lean: optional toggle, default on for high severity.)*
-3. **Custody history home** — confirm `asset_location_history`/`asset_custody_history` live in the locations domain (defined here, FK'd in F04) vs created entirely in F19. *(Lean: define here, FK in F04.)*
-4. **Per-property currency** — `default_currency` on the property drives money display defaults; confirm vs a global per-jurisdiction map.
+
+1. **Property cover visual** ([`DEC-017`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Render deterministic themed cover gradients keyed to the property, with property photography/deeds attached via `documents` / `MediaGallery` (sized variants in [#28](https://github.com/alexflav23/kanzen/issues/28)).
+2. **Defect → native task creation** ([`DEC-018`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Explicit one-click "Spawn task" action (`POST /api/defects/:id/task`, `V2_79_0`) linking `defects.task_id` rather than noisy automatic task creation on every minor defect.
+3. **Location & custody history ownership** ([`DEC-019`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `asset_location_history` and `asset_custody_history` (`V2_66_0`) reference `assets(id)` and `locations(id)` append-only alongside `AssetRepo` move/custody writes.
+4. **Per-property default currency** ([`DEC-020`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `properties.default_currency` (`GBP` for Wardian, `SGD` for Singapore) drives property-scoped money defaults directly.

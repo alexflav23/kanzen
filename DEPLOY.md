@@ -1,16 +1,21 @@
 # Kanzen — Staging Deploy Runbook
 
 > **Status: unverified engineering draft — do not treat as a copy-paste launch
-> runbook.** Terraform, packaging, and NixOS declarations exist and validate
-> syntactically, but no successful staging apply/rehearsal is recorded. Known
-> storage, artifact rollout/rollback, CI/E2E, observability, and production-readiness
-> gaps are tracked in [#7](https://github.com/alexflav23/kanzen/issues/7)–[#10](https://github.com/alexflav23/kanzen/issues/10)
+> runbook (reconciled `2026-11-26` at `d7b7ad5`).** Terraform, packaging, and NixOS
+> declarations exist and validate syntactically, but no successful staging
+> apply/rehearsal is recorded. Authoritative status lives in
+> [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md) and
+> binding decisions in [`specs/03-decision-register.md`](specs/03-decision-register.md).
+> Known storage, artifact rollout/rollback, CI/E2E, observability, and auth bootstrap
+> gaps are tracked in [#7](https://github.com/alexflav23/kanzen/issues/7)–[#11](https://github.com/alexflav23/kanzen/issues/11)
 > and the staging rehearsal in [#26](https://github.com/alexflav23/kanzen/issues/26).
 > Resolve those issues and revalidate every command before using this document.
 
 This file records the intended staging sequence. Region is **eu-west-1**
-throughout. Replace example domains, bucket names, profiles, users, and state
-configuration with reviewed environment-specific values.
+throughout. In deployed environments, container/ALB ports use `:8080` (API/WS) and
+`:9990` (`/health`, with `:9464` metrics pending [#10](https://github.com/alexflav23/kanzen/issues/10)), whereas local Docker
+development uses the `+20000` host ports (`:23020` web, `:28080` API, `:29990` admin,
+`:25432` Postgres, `:24566` LocalStack).
 
 > Secrets never go in git. `db_password` rides `TF_VAR_db_password`; integration creds go straight to Secrets Manager / the in-app Settings cards.
 
@@ -86,12 +91,15 @@ aws s3 cp backend/target/universal/kanzen-backend-*.txz s3://kanzen-staging-pkgs
 export VITE_API_URL="$($TF output -raw api_url)"
 export VITE_COGNITO_USER_POOL_ID="$($TF output -raw cognito_user_pool_id)"
 export VITE_COGNITO_CLIENT_ID="$($TF output -raw cognito_web_client_id)"
+# Optional: VITE_COGNITO_HOSTED_URL enables Google Workspace / Sign in with Apple OIDC buttons (DEC-002 / DEC-011).
 ( cd web && npm ci && npm run build )
 aws s3 sync web/dist "s3://$($TF output -raw web_bucket)" --delete
 aws cloudfront create-invalidation --distribution-id "$($TF output -raw cloudfront_distribution_id)" --paths '/*'
 ```
-> Set the same three `VITE_COGNITO_*` (+ `VITE_API_URL`) for the local web if you want to test the real Cognito login
-> on `localhost` against the live pool — otherwise localhost keeps the dev persona switcher.
+> Set the same `VITE_COGNITO_*` (+ `VITE_API_URL=http://localhost:28080`) locally at `:23020` if you want to exercise
+> live Cognito SRP + TOTP MFA + Hosted UI SSO alongside isolated **Demo Mode** (`KANZEN_DEMO_MODE=true`, `DEC-002`).
+> In production (`KANZEN_ENV=prod`), leave `KANZEN_DEMO_MODE` unset/`false` so `/api/dev/token` is disabled. The SPA
+> ships all three themes (`kanzen` default, `light`, `dark` — `DEC-006`) in one static build.
 > The checked-in GitLab job is legacy and is not an authoritative production gate.
 > GitHub Actions, deterministic E2E startup, versioned artifacts, rollout, and
 > rollback are tracked in #8/#9.

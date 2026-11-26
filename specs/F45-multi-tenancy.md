@@ -1,6 +1,6 @@
 # F45 — Multi-tenancy (the foundation pass)
 
-**Status**: 🔴 Critical partial — updated 2026-08-12. Tenant schema, principal context, authz filtering, signup, and isolation tests exist for major domains. The repo sweep is not complete: long-tail repositories and backup still contain unscoped/default-tenant paths. Do not onboard multiple untrusted tenants until [#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), and [#3](https://github.com/alexflav23/kanzen/issues/3) close.
+> **Implementation checkpoint (2026-11-26): Critical partial.** `tenants` (`V4_0_0`), `tenant_id NOT NULL` with silent DB defaults dropped across 54 tables (`V4_0_1`–`V4_3_0`), `tenant_preferences` (`V4_13_0`), `Principal.tenantId`, `Authz.tenantFilter`, and 11-domain `TenantNoLeakIT` are implemented. Long-tail repository read/by-id predicates ([#1](https://github.com/alexflav23/kanzen/issues/1)), exhaustive full-schema cross-tenant tests ([#2](https://github.com/alexflav23/kanzen/issues/2)), and tenant-safe backup/restore ([#3](https://github.com/alexflav23/kanzen/issues/3)) must close before onboarding mutually untrusted tenants.
 
 **Reads as**: a foundation pass, not a feature. The user-visible win is "Kanzen is now a platform that can host other households / orgs"; the internal win is row-level tenant isolation enforced server-side, with no leak path.
 
@@ -68,7 +68,7 @@ The domain tables (audited list — `find */migration -name "create table"`):
 - System: `documents`, `audit_log_entries`, `event_outbox`, `notifications`, `notification_preferences`, `entity_documents`.
 - New (F44): `workspace_integrations`.
 
-That's ~60 tables. ~10 of them have no tenant ownership (lookup tables like `categories` if those are global — TBD per-table during sweep).
+Across the live `108` Flyway tables (`01-data-model.md`), global vs tenant-owned boundaries are locked in [`DEC-157`](03-decision-register.md): `brands`, `currencies`, `fx_rates`, `securities`, and `security_prices` (+ system role/set templates) are global reference tables, while `categories`, `tags`, `taxonomies`, `brand_usage`, and all 54+ household domain/queue tables are strictly tenant-owned ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2)).
 
 ## 4. Principal + Authz
 
@@ -201,3 +201,8 @@ Each commit:
 - Schema-per-tenant. Already rejected (§2).
 - A tenant-switching UI within a single browser session. Each tenant gets a separate subdomain; switching is "log out, log in elsewhere."
 - Cross-tenant analytics for the platform operator. Separate read-only tool, not a Kanzen feature.
+
+## 11. Open questions / decisions
+
+1. **Parameterized `tenant_id` predicates vs PostgreSQL session-GUC RLS / schema-per-tenant** ([`DEC-005`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #1`) — Enforce row-level multi-tenancy in a single PostgreSQL schema via explicit parameterized `tenant_id` SQL predicates + CI repository/no-leak guards ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), [#3](https://github.com/alexflav23/kanzen/issues/3)), avoiding pooled async-fiber session-GUC hazards.
+2. **Tenant-owned tables vs global reference tables** ([`DEC-157`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #1`) — Only shared reference catalogues (`brands`, `currencies`, `fx_rates`, `securities`, `security_prices`) and protected starter role/set definitions are global; `categories`, `tags`, `taxonomies`, `brand_usage`, and all household domain/queue tables are strictly tenant-owned ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2)).

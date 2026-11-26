@@ -5,13 +5,13 @@
 | **Feature ID** | F36 |
 | **Milestone** | M7 (analytics) |
 | **Domain** | Operations / Insights |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F35 (products/stock), F12/F13/F14 (purchase history), F08 (lists), F34 (events), F29 (insights) |
 | **Spec references** | user request (this turn); builds on F35 + the transaction/line-item history |
 
 > **Decisions (revisitable):** learn each consumable's **purchase cadence** from history (transactions/receipts/line-items + product stock events + list orders), **predict the next run-out**, and **proactively suggest a reorder** before you run dry. v1 = explainable **interval statistics** (median/EWMA between purchases), not heavy ML; ML/seasonality later. Suggestions are **proposed** (human-approves), never auto-ordered (unless a staple is opted in).
 
-> **Implementation checkpoint (2026-08-12): partial façade.** The current endpoint averages purchase dates supplied by its caller; persisted purchase-to-product matching, materialized cadence, scheduled due scans, and reviewable list proposals are not implemented. Tracked in [#18](https://github.com/alexflav23/kanzen/issues/18).
+> **Implementation checkpoint (2026-11-26): Partial.** Pure interval-cadence math (`ReplenishmentService`) and the Supplies reorder lens exist, but the endpoint currently averages caller-supplied timestamps. Persisted `product_purchases` matching, `product_consumption` materialisation, scheduled due-scans, and reviewable `F08` list proposals are tracked in [#18](https://github.com/alexflav23/kanzen/issues/18).
 
 ## 1. Purpose & user value
 "You buy eggs about every 6 days — you'll be out in 2." The household stops running out of routine things: Kanzen watches what's actually purchased, learns the rhythm, and nudges a reorder (pre-filled with the preferred spec + buy link, F35) at the right moment — turning reactive shopping into quiet, predictive supply.
@@ -97,5 +97,9 @@ Backend (weaver+PG): interval stats (median/EWMA) + prediction; due-scan + event
 ## 11. Observability & audit
 Audit: auto-reorder opt-ins, suggestion → order conversions. Metrics: forecast accuracy (predicted vs actual purchase), suggestion acceptance, stock-out incidents avoided, most-replenished products.
 
-## 12. Open questions
-1. Forecasting method (interval stats v1; Croston/seasonal/ML later). 2. Confidence threshold for suggesting vs staying quiet. 3. Purchase→product matching aggressiveness (reuse F13 learning). 4. Whether any items truly auto-order (vs always approvable).
+## 12. Open questions / decisions
+
+1. **Forecasting method** ([`DEC-131`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #18`) — Use explainable median / EWMA interval statistics over persisted `product_purchases` ([#18](https://github.com/alexflav23/kanzen/issues/18)) rather than opaque ML/seasonal models in M1–M4.
+2. **Minimum confidence & sample-size floor** ([`DEC-132`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #18`) — Require `sample_size >= 3` matched purchases before emitting proactive `product.replenishment_due` nudges ([#18](https://github.com/alexflav23/kanzen/issues/18)).
+3. **Purchase → product matching rules** ([`DEC-132`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #18`) — Match via explicit `receipt_line_items.product_id`, normalized `brand_norm` + title rules, and `F13` confirmed history ([#18](https://github.com/alexflav23/kanzen/issues/18)).
+4. **`auto-reorder` opt-in boundary** ([`DEC-133`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Replenishment only ever proposes approvable `F08` list items (`needs_approval`) and never executes external orders (`AC3`).

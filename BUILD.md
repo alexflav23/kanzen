@@ -1,123 +1,99 @@
-# Kanzen — build and implementation status
+# Kanzen — Build & Implementation Status
 
-> Current as of **2026-08-12**, audited at commit `1b591d0` on branch `build`.
-> The authoritative status assessment is
-> [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md).
+> **Last reconciled:** `2026-11-26` at commit `d7b7ad5` on `build`.  
+> **Authoritative status & traceability:** [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md) ([#5](https://github.com/alexflav23/kanzen/issues/5)).  
+> **Binding decisions:** [`specs/03-decision-register.md`](specs/03-decision-register.md) (`DEC-001`–`DEC-160`, [#38](https://github.com/alexflav23/kanzen/issues/38)).
 
 ## Current verdict
 
-Kanzen is a **broad local sandbox alpha**. It is no longer a disconnected set of
-mock screens: the web and mobile clients call a substantial Tapir/Doobie/Postgres
-backend, and the deepest household, asset, property, finance, wealth, and
-collaboration workflows are usable against local seeded data.
+Kanzen is a **broad local sandbox alpha**. The React web app, Flutter companion, and
+Scala/Tapir/Doobie backend operate against a real PostgreSQL 16 schema (`127` Flyway
+migrations, `108` tables — [`specs/01-data-model.md`](specs/01-data-model.md)) and
+LocalStack S3 object storage.
 
-It is **not production-ready**. Tenant isolation is incomplete in long-tail
-repositories, audit/event coverage is inconsistent, backup is partial, production
-deployment has known correctness gaps, and most external services still use
-deterministic adapters.
+It is **not yet production-ready**. Long-tail repository tenant predicates ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2)),
+tenant-safe full backup ([#3](https://github.com/alexflav23/kanzen/issues/3), [#6](https://github.com/alexflav23/kanzen/issues/6)),
+centralized transactional audit/event enforcement ([#4](https://github.com/alexflav23/kanzen/issues/4)),
+production S3/CI/deploy/observability hardening ([#7](https://github.com/alexflav23/kanzen/issues/7)–[#10](https://github.com/alexflav23/kanzen/issues/10), [#26](https://github.com/alexflav23/kanzen/issues/26)),
+and live external adapters ([#11](https://github.com/alexflav23/kanzen/issues/11)–[#17](https://github.com/alexflav23/kanzen/issues/17), [#27](https://github.com/alexflav23/kanzen/issues/27), [#39](https://github.com/alexflav23/kanzen/issues/39))
+remain open on the GitHub roadmap.
 
-Do not use `Done (sandbox)` to mean production completion. The project now uses
-the status vocabulary in the checkpoint: **implemented (sandbox)**, **partial**,
-**adapter seam only**, **spec only**, and **production-ready**.
+Always use the checkpoint status vocabulary: **production-ready**, **implemented (sandbox)**,
+**partial**, **critical partial**, **adapter seam only**, and **spec only**. Historical
+`Done (sandbox)` labels in [`specs/00-master-implementation-plan.md`](specs/00-master-implementation-plan.md)
+mean **implemented (sandbox)** at the time of that wave, never production completion.
 
 ## What is implemented
 
-- Backend boot/config, Flyway migrations, Doobie/PostgreSQL, Tapir/OpenAPI,
-  Cognito-style JWT validation, default-deny RBAC, impersonation, and S3-compatible
-  object storage.
-- Deep asset registry, Property Bible, documents, people/vendors, tasks, lists,
-  calendar, inbox/chat/comments, and notification workflows.
-- Bills, recorded payments, expenses/approvals, budgets, bank transaction records,
-  receipt records, reconciliation suggestions, tax estimates, double-entry ledger,
-  entities, investment lots/FIFO, net worth, and statements.
-- 29 routed web pages backed by service modules. Unknown paths—not named product
-  routes—use the `Coming soon` fallback.
-- A Flutter companion with API-backed screens and a real session/client layer.
+- **Foundation, auth & themes:** Flyway, Doobie/PostgreSQL, Tapir/OpenAPI, S3-compatible
+  blob storage, 3-mode StyleX theme system (`kanzen` signature obsidian & champagne-gold
+  default, `light` archival paper, `dark` midnight slate — `DEC-006`), AWS Cognito SRP +
+  TOTP MFA + Hosted UI SSO (`HttpJwks`) coexisting with isolated local **Demo Mode**
+  (`KANZEN_DEMO_MODE`, restricted to the `'default'` sample household — `DEC-002`),
+  HubSpot-style RBAC builder + per-grant `property_ids`, impersonation, and DB-backed
+  `tenant_preferences`.
+- **Operations & registry:** Asset registry (8 vertical templates, global brand
+  catalogue, photos, move/custody history, lifecycle timeline, valuations, provenance,
+  restructure split/merge/undo, groups, collections), Property Bible, Documents, People,
+  Vendors, Todoist-grade Tasks & Lists, Month/Week/Day Calendar + signed iCal feeds,
+  Collaborative Inbox + `<CollabPanel>` + `/chat` + `seq`-resumable WebSockets.
+- **Finance & Private Wealth:** Bills, pay queue, payment methods, expense approvals,
+  budgets, bank transaction records + CSV import API, receipts, reconciliation
+  suggestions, UK income-tax estimates, PostgreSQL double-entry general ledger (`ADR-001`,
+  `DEC-001`), multi-entity books, FIFO investment lots, net worth, and statements.
+- **Mobile:** Flutter companion (`mobile/`) with handwritten Dart API/session layer,
+  role-trimmed navigation, and six live API-backed screens ([#23](https://github.com/alexflav23/kanzen/issues/23)).
 
-The detailed capability matrix and the distinction between working slices and
-semantic shells are in the [implementation checkpoint](specs/00-implementation-checkpoint.md).
+## Local port map (`+20000` convention)
 
-## Critical gaps
+| Service | Host port | Container / Prod port | Notes |
+|---|---:|---:|---|
+| Web SPA (Vite) | `:23020` | `80` / CloudFront | Runtime-configured via `VITE_*` |
+| Primary API + OpenAPI + WS | `:28080` | `:8080` | `/api`, `/docs`, `/api/ws` |
+| Admin health server | `:29990` | `:9990` | `/health` (ALB health check); `:29464`/`:9464` metrics pending [#10](https://github.com/alexflav23/kanzen/issues/10) |
+| PostgreSQL 16 | `:25432` | `:5432` | Auto-migrated & seeded by Flyway on backend boot |
+| LocalStack S3 | `:24566` | `:4566` | Persistent local `kanzen-documents` bucket |
 
-- Complete tenant isolation and prove it across every tenant-owned domain:
-  [#1](https://github.com/alexflav23/kanzen/issues/1),
-  [#2](https://github.com/alexflav23/kanzen/issues/2), and
-  [#3](https://github.com/alexflav23/kanzen/issues/3).
-- Enforce audit records and transactional events for every meaningful write:
-  [#4](https://github.com/alexflav23/kanzen/issues/4).
-- Replace the five-table backup with a complete encrypted relational-and-blob
-  round trip: [#6](https://github.com/alexflav23/kanzen/issues/6).
-- Repair production S3, CI/E2E, deployment, and observability:
-  [#7](https://github.com/alexflav23/kanzen/issues/7)–[#10](https://github.com/alexflav23/kanzen/issues/10).
-- Replace live-service stubs and complete authentication provisioning:
-  [#11](https://github.com/alexflav23/kanzen/issues/11)–[#17](https://github.com/alexflav23/kanzen/issues/17).
-
-The long-tail feature, quality, staging, Drive, reporting, and spec-decision work
-found in the reconciliation pass is tracked in
-[#24](https://github.com/alexflav23/kanzen/issues/24)–[#39](https://github.com/alexflav23/kanzen/issues/39).
-
-## Verification snapshot
-
-The 2026-08-12 audit produced the following local evidence:
-
-| Surface | Result |
-|---|---|
-| Web production build | passed |
-| Web unit tests | 176 passed in 52 files |
-| Flutter analysis | clean |
-| Flutter tests | 17 passed |
-| Scala formatting | passed |
-| Backend compile | passed |
-| Backend tests | 294 passed; 101 Testcontainers tests could not start because Docker was unavailable |
-| Terraform format + validate | passed |
-| Playwright | 133 tests declared; not run because the live backend/database stack was unavailable |
-
-These counts are a dated observation, not a permanent project claim. The
-Docker-backed and browser suites must run in CI before a production-readiness
-claim; that work is tracked in [#8](https://github.com/alexflav23/kanzen/issues/8).
-
-## Run it
+## Run & verify locally
 
 ```bash
-# Local dependencies
+# 1. Start local infrastructure (Postgres :25432, LocalStack :24566, API :28080/:29990, Web :23020)
 docker compose up -d
 
-# Backend (:28080, OpenAPI at /docs)
+# Or start only DB + LocalStack when running sbt / Vite directly on the host:
+docker compose up -d postgres localstack
+
+# 2. Backend (:28080 API + /docs, :29990 /health)
 cd backend
-sbt test
+sbt scalafmtCheckAll test
 sbt run
 
-# Web (:23020 in the local convention)
+# 3. Web (:23020, themes: kanzen / light / dark via ⌘D)
 cd web
 npm install
 npm test -- --run
 npm run build
 
-# Browser tests require the migrated/seeded DB, backend, and web app to be running
+# Browser E2E requires migrated/seeded DB, backend (:28080), and web (:23020) running
 npx playwright install chromium
 npm run e2e
 
-# Mobile
+# 4. Flutter mobile companion
 cd mobile
 flutter analyze
 flutter test
 
-# Infrastructure syntax/shape
-cd terraform/kanzen
-terraform fmt -check -recursive
-terraform init -backend=false
-terraform validate
+# 5. Infrastructure syntax & spec/schema no-orphan traceability guard
+cd terraform/kanzen && terraform fmt -check -recursive && terraform init -backend=false && terraform validate
+python3 scripts/check_spec_traceability.py
 ```
 
 ## Project tracking
 
-Work is tracked in [GitHub issues](https://github.com/alexflav23/kanzen/issues)
-and four [milestones](https://github.com/alexflav23/kanzen/milestones):
+All open work is sequenced across four [GitHub milestones](https://github.com/alexflav23/kanzen/milestones)
+([#1](https://github.com/alexflav23/kanzen/issues/1)–[#39](https://github.com/alexflav23/kanzen/issues/39)):
 
-1. Trustworthy Multi-Tenant Alpha
-2. Production-Ready Core
-3. Live Integrations Beta
-4. Workflow & Mobile Depth
-
-When a change materially alters a capability or closes one of the recorded gaps,
-update the checkpoint and the relevant feature spec in the same pull request.
+1. **M1 — Trustworthy Multi-Tenant Alpha** (`#1`–`#5`, `#38`)
+2. **M2 — Production-Ready Core** (`#6`–`#11`, `#24`–`#26`)
+3. **M3 — Live Integrations Beta** (`#12`–`#17`, `#27`, `#39`)
+4. **M4 — Workflow & Mobile Depth** (`#18`–`#23`, `#28`–`#37`)

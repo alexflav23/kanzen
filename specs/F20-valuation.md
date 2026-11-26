@@ -5,11 +5,13 @@
 | **Feature ID** | F20 |
 | **Milestone** | M5 |
 | **Domain** | Assets |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04 (assets), F19 (events), F05 (docs); feeds F29 (Insights), F23 (appraisal recency) |
 | **Spec references** | SPEC §8.6; `input/views/asset-detail.jsx → ValuationTab`, App. E.6 |
 
 > **Decisions (revisitable):** dated **valuation snapshots** of several kinds (acquisition / replacement / market / insured / appraisal / realised-sale) with source, confidence, supporting docs and rationale; valuation/insured fields are **Principal-private** (Manager field-denied, F02); history queryable per asset/collection/category/group.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Dated `valuation_snapshots` (`acquisition`, `replacement`, `market`, `insured`, `appraisal`, `realised`), latest-by-kind rollups, relative history bars on Asset detail, and strict Principal-only server-side field stripping (Manager sees `null`/403) are implemented. Appraisal-recency DQ scanning ([#29](https://github.com/alexflav23/kanzen/issues/29)), disposal cross-links ([#28](https://github.com/alexflav23/kanzen/issues/28)), and labelled display-currency FX rollups ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 ## 1. Purpose & user value
 What everything is worth, tracked over time and by whom — market estimates, insured values, professional appraisals — so the Principal sees change-since-acquisition, total inventory value, and what needs re-appraising.
@@ -91,5 +93,8 @@ Backend (weaver+PG): latest-by-kind derivation, aggregate rollups per currency, 
 ## 11. Observability & audit
 Audit: snapshot add/edit. Metrics: assets valued/insured %, appraisal-recency distribution, total inventory value over time.
 
-## 12. Open questions
-1. Cross-currency net-worth view (§19 open). 2. External valuation feeds (auction indices) later. 3. Confidence scale definition.
+## 12. Open questions / decisions
+
+1. **Cross-currency valuation & net-worth rollups** ([`DEC-079`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #37`) — Native currency remains authoritative; optional consolidated totals convert via `F37` `fx_rates` into `display_currency` with explicit dated rate labels ([#37](https://github.com/alexflav23/kanzen/issues/37)).
+2. **External auction/collectibles valuation feeds** ([`DEC-080`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Keep illiquid asset valuations manual/appraiser-sourced with proof attachments; automated collectibles scraping is excluded from M1–M4.
+3. **Valuation confidence representation** ([`DEC-081`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Represent authority via explicit snapshot `kind` (`appraisal`, `insured`, `market`, `replacement`, `acquisition`, `realised`) and `source` attribution (`V1_9_0`).
