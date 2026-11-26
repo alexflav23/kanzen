@@ -44,7 +44,7 @@ object Api {
         ++ AssetEvents.serverEndpoints(auth, xa) ++ Provenance.serverEndpoints(auth, xa)
         ++ Templates.serverEndpoints(auth, xa) ++ Documents.serverEndpoints(auth, xa, store)
         ++ People.serverEndpoints(auth, xa, Some(store)) ++ Vendors.serverEndpoints(auth, xa)
-        ++ Bank.serverEndpoints(auth, xa) ++ Receipts.serverEndpoints(auth, xa)
+        ++ Bank.serverEndpoints(auth, xa) ++ Receipts.serverEndpoints(auth, xa, Some(store))
         ++ Reconciliation.serverEndpoints(auth, xa) ++ Ledger.serverEndpoints(auth, xa)
         ++ Expenses.serverEndpoints(auth, xa) ++ Tax.serverEndpoints(auth, xa)
         ++ Finance.serverEndpoints(auth, xa) ++ Dashboard.serverEndpoints(auth, xa)

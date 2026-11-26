@@ -9,19 +9,41 @@ import { Check, X, Plus, Trash } from "../components/icons";
 import { fmtMoney } from "../data/money";
 import { useAuth } from "../state/AuthContext";
 import { Loading, EmptyState, ErrorState } from "../components/states";
-import { approveExpense, createBill, submitExpense, EXPENSE_THRESHOLDS, getDeductibleReport, getIncomeEstimate, listBills, listBudgets, createBudget, deleteBudget, listExpenses, listMethods, createMethod, schedulePayment, listPayments, markPaid, rejectExpense } from "../services/finance";
+import * as financeApi from "../services/finance";
+import {
+  approveExpense,
+  createBill,
+  submitExpense,
+  EXPENSE_THRESHOLDS,
+  getDeductibleReport,
+  getIncomeEstimate,
+  listBills,
+  listBudgets,
+  createBudget,
+  deleteBudget,
+  listExpenses,
+  listMethods,
+  createMethod,
+  schedulePayment,
+  listPayments,
+  markPaid,
+  rejectExpense,
+} from "../services/finance";
 import { listProperties } from "../services/properties";
 import { getSuggestions, listAccounts, listTransactions, matchTxn, syncAccount } from "../services/bank";
-import { getReceipt, listReceipts } from "../services/receipts";
+import { getReceipt, listReceipts, type ReceiptDetail } from "../services/receipts";
+import { BankCsvImportModal } from "../features/finance/BankCsvImportModal";
+import { ReceiptReviewDrawer, UploadReceiptModal } from "../features/finance/ReceiptReviewDrawer";
+import { FxRatesPanel } from "../features/finance/FxRatesPanel";
 
-type Tab = "bills" | "pay" | "transactions" | "reconcile" | "receipts" | "expenses" | "budgets" | "tax";
+type Tab = "bills" | "pay" | "transactions" | "reconcile" | "receipts" | "expenses" | "budgets" | "tax" | "fx";
 
 const styles = stylex.create({
   header: { marginBottom: "20px" },
   eyebrow: { fontSize: "11px", letterSpacing: "0.08em", textTransform: "uppercase", color: colors.ink3, marginBottom: "8px", fontWeight: 600 },
   title: { fontSize: "30px", fontWeight: 600, letterSpacing: "-0.02em", color: colors.ink },
   desc: { color: colors.ink3, marginTop: "6px", fontSize: "14px" },
-  tabs: { display: "flex", gap: "4px", borderBottom: `1px solid ${colors.line}`, marginBottom: "24px" },
+  tabs: { display: "flex", gap: "4px", borderBottom: `1px solid ${colors.line}`, marginBottom: "24px", flexWrap: "wrap" },
   tab: { padding: "10px 14px", border: 0, background: "transparent", cursor: "pointer", fontSize: "13.5px", color: colors.ink3, borderBottom: "2px solid transparent", marginBottom: "-1px" },
   tabActive: { color: colors.ink, borderBottomColor: colors.accent, fontWeight: 500 },
   table: { width: "100%", borderCollapse: "collapse" },
@@ -31,8 +53,10 @@ const styles = stylex.create({
   tdR: { textAlign: "right", fontVariantNumeric: "tabular-nums", fontWeight: 500 },
   bold: { fontWeight: 500 },
   row: { display: "flex", alignItems: "center", gap: "12px", padding: "14px 18px", borderBottom: `1px solid ${colors.line}` },
+  connBar: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", padding: "12px 18px", borderBottom: `1px solid ${colors.line}`, backgroundColor: colors.bgSunken, flexWrap: "wrap" },
+  connMeta: { display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", color: colors.ink2, flexWrap: "wrap" },
   grow: { flex: 1 },
-  actions: { display: "flex", gap: "8px" },
+  actions: { display: "flex", gap: "8px", flexWrap: "wrap" },
   btn: { display: "inline-flex", alignItems: "center", gap: "5px", padding: "6px 12px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, cursor: "pointer", fontSize: "13px", color: colors.ink },
   approve: { backgroundColor: colors.accent, color: colors.accentInk, borderColor: colors.accent },
   amount: { fontWeight: 600, fontVariantNumeric: "tabular-nums" },
@@ -66,9 +90,18 @@ const styles = stylex.create({
 const statusTone = (s: string): "default" | "warn" | "danger" =>
   s === "approved" || s === "paid" ? "default" : s === "rejected" ? "danger" : "warn";
 
+const connTone = (s: string): "positive" | "warn" | "danger" | "default" =>
+  s === "active" ? "positive" : s === "expired" ? "warn" : s === "error" ? "danger" : "default";
+
 const BILL_CATEGORIES = ["utilities", "insurance", "services", "subscriptions", "tax", "other"];
 const CADENCES = ["monthly", "quarterly", "annually", "weekly"];
 const CURRENCIES = ["GBP", "SGD", "USD", "EUR"];
+const INSTITUTIONS = [
+  { id: "COUTTS_COUTGB22", label: "Coutts & Co (UK Open Banking)" },
+  { id: "BARCLAYS_BUKBGB22", label: "Barclays UK" },
+  { id: "HSBC_HBUKGB4B", label: "HSBC UK" },
+  { id: "DBS_DBSSSGSG", label: "DBS Private Bank" },
+];
 
 /** F15 — add a recurring bill (Manager+). Money is captured in major units and stored as integer minor. */
 function AddBillModal({ token, onClose }: { token: string | null; onClose: () => void }) {
@@ -132,7 +165,7 @@ function AddExpenseModal({ token, onClose }: { token: string | null; onClose: ()
   const [vatReclaimable, setVatReclaimable] = useState(false);
   const amountMinor = Math.round((parseFloat(amount) || 0) * 100);
   const threshold = EXPENSE_THRESHOLDS[currency];
-  const overThreshold = threshold != null ? amountMinor >= threshold : amountMinor > 0; // unknown ccy → safe default
+  const overThreshold = threshold != null ? amountMinor >= threshold : amountMinor > 0;
   const mut = useMutation({
     mutationFn: () => submitExpense({ payee: payee.trim() || null, description: description.trim() || null, amountMinor, currency, propertyId: propertyId || null, deductible, vatReclaimable }, token),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["expenses"] }); onClose(); },
@@ -305,6 +338,68 @@ function AddBudgetModal({ token, onClose }: { token: string | null; onClose: () 
   );
 }
 
+/** #13 — Connect or reconnect GoCardless AIS (strictly read-only open banking consent). */
+function ConnectBankModal({
+  token,
+  accountId,
+  onClose,
+}: {
+  token: string | null;
+  accountId: string;
+  onClose: () => void;
+}) {
+  const qc = useQueryClient();
+  const [institutionId, setInstitutionId] = useState(INSTITUTIONS[0].id);
+  const mut = useMutation({
+    mutationFn: () => financeApi.connectBankAccount(token, accountId, { institutionId }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["bank", "connection", token, accountId] });
+      onClose();
+    },
+  });
+  return (
+    <div {...stylex.props(styles.overlay)} role="dialog" aria-modal="true" onClick={onClose}>
+      <form
+        {...stylex.props(styles.modal)}
+        data-testid="connect-bank-modal"
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => {
+          e.preventDefault();
+          mut.mutate();
+        }}
+      >
+        <div {...stylex.props(styles.modalTitle)}>Connect GoCardless AIS feed</div>
+        <label {...stylex.props(styles.field)}>
+          <span {...stylex.props(styles.flabel)}>Institution</span>
+          <select
+            {...stylex.props(styles.control)}
+            aria-label="Institution"
+            value={institutionId}
+            onChange={(e) => setInstitutionId(e.target.value)}
+          >
+            {INSTITUTIONS.map((inst) => (
+              <option key={inst.id} value={inst.id}>
+                {inst.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div {...stylex.props(styles.note)}>
+          Read-only AIS consent (90 days). Credentials are encrypted with AES-256-GCM; Kanzen never initiates payments.
+        </div>
+        <div {...stylex.props(styles.modalActions)}>
+          <button type="button" {...stylex.props(styles.ghost)} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" {...stylex.props(styles.primary)} disabled={mut.isPending}>
+            {mut.isPending ? "Connecting…" : "Authorize AIS"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 export function Finance() {
   const { token } = useAuth();
   const qc = useQueryClient();
@@ -314,6 +409,10 @@ export function Finance() {
   const [showAddMethod, setShowAddMethod] = useState(false);
   const [showSchedule, setShowSchedule] = useState(false);
   const [showAddBudget, setShowAddBudget] = useState(false);
+  const [showConnectBank, setShowConnectBank] = useState(false);
+  const [showCsvImport, setShowCsvImport] = useState(false);
+  const [showUploadReceipt, setShowUploadReceipt] = useState(false);
+  const [reviewingReceipt, setReviewingReceipt] = useState(false);
 
   const bills    = useQuery({ queryKey: ["bills", token], queryFn: () => listBills(token) });
   const payments = useQuery({ queryKey: ["payments", token], queryFn: () => listPayments(token) });
@@ -324,13 +423,31 @@ export function Finance() {
   const allExp   = useQuery({ queryKey: ["expenses", "all", token], queryFn: () => listExpenses(token, null) });
   const accounts = useQuery({ queryKey: ["bank", "accounts", token], queryFn: () => listAccounts(token) });
   const [acct, setAcct] = useState<string | null>(null);
-  const acctId = acct ?? accounts.data?.[0]?.id ?? null;
+  const selectedAcct = accounts.data?.find((a) => a.id === acct) ?? accounts.data?.[0] ?? null;
+  const acctId = selectedAcct?.id ?? null;
   const txns = useQuery({ queryKey: ["bank", "txns", token, acctId], queryFn: () => listTransactions(token, acctId as string), enabled: !!acctId });
   const suggestions = useQuery({ queryKey: ["bank", "suggest", token, acctId], queryFn: () => getSuggestions(token, acctId as string), enabled: !!acctId });
-  // F12 — pull new transactions from the connected bank feed (AIS read-only), then refresh the list + reconcile suggestions.
+
+  const hasBankConnFn = typeof financeApi.getBankConnection === "function";
+  const bankConn = useQuery({
+    queryKey: ["bank", "connection", token, acctId],
+    queryFn: () => financeApi.getBankConnection(token, acctId as string),
+    enabled: tab === "transactions" && !!acctId && hasBankConnFn,
+    retry: false,
+  });
+
+  const disconnectMut = useMutation({
+    mutationFn: () => financeApi.disconnectBankAccount(token, acctId as string),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["bank", "connection", token, acctId] }),
+  });
+
   const syncMut = useMutation({
     mutationFn: () => syncAccount(token, acctId as string),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["bank", "txns"] }); qc.invalidateQueries({ queryKey: ["bank", "suggest"] }); },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["bank", "txns"] });
+      qc.invalidateQueries({ queryKey: ["bank", "suggest"] });
+      qc.invalidateQueries({ queryKey: ["bank", "connection", token, acctId] });
+    },
   });
   const confirmMatch = useMutation({
     mutationFn: ({ txnId, receiptId }: { txnId: string; receiptId: string }) => matchTxn(token, txnId, receiptId),
@@ -340,7 +457,8 @@ export function Finance() {
   const [rcpt, setRcpt] = useState<string | null>(null);
   const rcptId = rcpt ?? receipts.data?.[0]?.id ?? null;
   const receiptDetail = useQuery({ queryKey: ["receipt", token, rcptId], queryFn: () => getReceipt(token, rcptId as string), enabled: !!rcptId });
-  const [incomeGbp, setIncomeGbp] = useState(150000); // gross income in whole £ (F38 estimate)
+  const [uploadedDetail, setUploadedDetail] = useState<ReceiptDetail | null>(null);
+  const [incomeGbp, setIncomeGbp] = useState(150000);
   const deductible = useQuery({ queryKey: ["tax", "deductible", token], queryFn: () => getDeductibleReport(token) });
   const estimate   = useQuery({ queryKey: ["tax", "estimate", token, incomeGbp], queryFn: () => getIncomeEstimate(token, incomeGbp * 100) });
 
@@ -348,6 +466,8 @@ export function Finance() {
   const approve = useMutation({ mutationFn: (id: string) => approveExpense(id, token), onSuccess: invalidateExpenses });
   const reject  = useMutation({ mutationFn: (id: string) => rejectExpense(id, token), onSuccess: invalidateExpenses });
   const pay     = useMutation({ mutationFn: (id: string) => markPaid(id, token), onSuccess: () => qc.invalidateQueries({ queryKey: ["payments"] }) });
+
+  const activeReviewDetail = uploadedDetail && uploadedDetail.receipt.id === rcptId ? uploadedDetail : receiptDetail.data ?? null;
 
   return (
     <div>
@@ -358,7 +478,7 @@ export function Finance() {
       </header>
 
       <div {...stylex.props(styles.tabs)}>
-        {([["bills", "Recurring"], ["pay", "Pay queue"], ["transactions", "Transactions"], ["reconcile", "Reconcile"], ["receipts", "Receipts"], ["expenses", "Expenses"], ["tax", "Tax"], ["budgets", "Budgets"]] as const).map(([t, label]) => (
+        {([["bills", "Recurring"], ["pay", "Pay queue"], ["transactions", "Transactions"], ["reconcile", "Reconcile"], ["receipts", "Receipts"], ["expenses", "Expenses"], ["tax", "Tax"], ["budgets", "Budgets"], ["fx", "FX rates"]] as const).map(([t, label]) => (
           <button key={t} type="button" aria-pressed={tab === t} onClick={() => setTab(t)} {...stylex.props(styles.tab, tab === t && styles.tabActive)}>{label}</button>
         ))}
       </div>
@@ -488,10 +608,64 @@ export function Finance() {
                 <Card>
                   <CardHeader>
                     <CardTitle>Transactions · {txns.data?.length ?? 0}</CardTitle>
-                    <button type="button" {...stylex.props(styles.headBtn)} data-testid="sync-feed" disabled={!acctId || syncMut.isPending} onClick={() => syncMut.mutate()}>
-                      {syncMut.isPending ? "Syncing…" : "Sync feed"}
-                    </button>
+                    <div {...stylex.props(styles.actions)}>
+                      <button
+                        type="button"
+                        {...stylex.props(styles.btn)}
+                        data-testid="open-csv-import"
+                        disabled={!acctId}
+                        onClick={() => setShowCsvImport(true)}
+                      >
+                        Import CSV
+                      </button>
+                      <button
+                        type="button"
+                        {...stylex.props(styles.headBtn)}
+                        data-testid="sync-feed"
+                        disabled={!acctId || syncMut.isPending}
+                        onClick={() => syncMut.mutate()}
+                      >
+                        {syncMut.isPending ? "Syncing…" : "Sync feed"}
+                      </button>
+                    </div>
                   </CardHeader>
+
+                  {acctId && hasBankConnFn && (
+                    <div {...stylex.props(styles.connBar)} data-testid="bank-connection-bar">
+                      <div {...stylex.props(styles.connMeta)}>
+                        <span>AIS bank feed:</span>
+                        <Pill tone={connTone(bankConn.data?.status ?? "disconnected")}>
+                          {bankConn.data?.status ?? "disconnected"}
+                        </Pill>
+                        {bankConn.data?.institutionName && <span>· {bankConn.data.institutionName}</span>}
+                        {bankConn.data?.cursorDate && <span>· cursor {bankConn.data.cursorDate}</span>}
+                        {bankConn.data?.lastError && <span>· {bankConn.data.lastError}</span>}
+                      </div>
+                      <div {...stylex.props(styles.actions)}>
+                        {bankConn.data?.status === "active" ? (
+                          <button
+                            type="button"
+                            {...stylex.props(styles.btn)}
+                            data-testid="disconnect-bank-btn"
+                            disabled={disconnectMut.isPending}
+                            onClick={() => disconnectMut.mutate()}
+                          >
+                            Disconnect
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            {...stylex.props(styles.btn)}
+                            data-testid="connect-bank-btn"
+                            onClick={() => setShowConnectBank(true)}
+                          >
+                            {bankConn.data?.status === "expired" ? "Reconnect AIS" : "Connect bank (AIS)"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {txns.isPending ? <Loading /> : txns.isError ? <ErrorState error={txns.error} />
                     : txns.data.length === 0 ? <EmptyState title="No transactions" />
                     : (
@@ -515,6 +689,17 @@ export function Finance() {
                       </table>
                     )}
                 </Card>
+                {showConnectBank && acctId && (
+                  <ConnectBankModal token={token} accountId={acctId} onClose={() => setShowConnectBank(false)} />
+                )}
+                {showCsvImport && acctId && (
+                  <BankCsvImportModal
+                    token={token}
+                    accountId={acctId}
+                    accountCurrency={selectedAcct?.currency ?? "GBP"}
+                    onClose={() => setShowCsvImport(false)}
+                  />
+                )}
               </>
             )}
         </div>
@@ -523,8 +708,17 @@ export function Finance() {
       {tab === "receipts" && (
         <div data-testid="receipts-tab">
           {receipts.isPending ? <Loading /> : receipts.isError ? <ErrorState error={receipts.error} />
-            : receipts.data.length === 0 ? <EmptyState title="No receipts">Captured receipts appear here once parsed.</EmptyState>
-            : (
+            : receipts.data.length === 0 ? (
+              <Card>
+                <CardHeader>
+                  <CardTitle>Receipts · 0</CardTitle>
+                  <button type="button" {...stylex.props(styles.headBtn)} data-testid="upload-receipt-btn" onClick={() => setShowUploadReceipt(true)}>
+                    <Plus size={14} /> Upload receipt
+                  </button>
+                </CardHeader>
+                <EmptyState title="No receipts">Captured receipts appear here once parsed.</EmptyState>
+              </Card>
+            ) : (
               <>
                 <div {...stylex.props(styles.tabs)}>
                   {receipts.data.map((r) => (
@@ -536,7 +730,32 @@ export function Finance() {
                 <Card>
                   <CardHeader>
                     <CardTitle>{receiptDetail.data?.receipt.merchant ?? "Receipt"} · line items</CardTitle>
-                    {receiptDetail.data?.receipt.totalMinor != null && <Pill>{fmtMoney(receiptDetail.data.receipt.totalMinor, receiptDetail.data.receipt.currency ?? "GBP")}</Pill>}
+                    <div {...stylex.props(styles.actions)}>
+                      {receiptDetail.data?.receipt.totalMinor != null && (
+                        <Pill>{fmtMoney(receiptDetail.data.receipt.totalMinor, receiptDetail.data.receipt.currency ?? "GBP")}</Pill>
+                      )}
+                      {(receiptDetail.data?.lowConfidenceFields?.length ?? 0) > 0 && (
+                        <Pill tone="warn">{receiptDetail.data?.lowConfidenceFields?.length} low-confidence</Pill>
+                      )}
+                      {receiptDetail.data?.receipt.postedExpenseId && <Pill tone="positive">posted</Pill>}
+                      <button
+                        type="button"
+                        {...stylex.props(styles.btn)}
+                        data-testid="review-receipt-btn"
+                        disabled={!activeReviewDetail}
+                        onClick={() => setReviewingReceipt(true)}
+                      >
+                        Review &amp; post
+                      </button>
+                      <button
+                        type="button"
+                        {...stylex.props(styles.headBtn)}
+                        data-testid="upload-receipt-btn"
+                        onClick={() => setShowUploadReceipt(true)}
+                      >
+                        <Plus size={14} /> Upload receipt
+                      </button>
+                    </div>
                   </CardHeader>
                   {receiptDetail.isPending ? <Loading /> : receiptDetail.isError ? <ErrorState error={receiptDetail.error} />
                     : receiptDetail.data.lines.length === 0 ? <div {...stylex.props(styles.note)}>No parsed line items for this receipt.</div>
@@ -563,6 +782,25 @@ export function Finance() {
                 </Card>
               </>
             )}
+          {showUploadReceipt && (
+            <UploadReceiptModal
+              token={token}
+              onClose={() => setShowUploadReceipt(false)}
+              onUploaded={(detail) => {
+                setShowUploadReceipt(false);
+                setRcpt(detail.receipt.id);
+                setUploadedDetail(detail);
+                setReviewingReceipt(true);
+              }}
+            />
+          )}
+          {reviewingReceipt && activeReviewDetail && (
+            <ReceiptReviewDrawer
+              token={token}
+              detail={activeReviewDetail}
+              onClose={() => setReviewingReceipt(false)}
+            />
+          )}
         </div>
       )}
 
@@ -660,6 +898,12 @@ export function Finance() {
               })}
           {showAddBudget && <AddBudgetModal token={token} onClose={() => setShowAddBudget(false)} />}
         </Card>
+      )}
+
+      {tab === "fx" && (
+        <div data-testid="fx-tab">
+          <FxRatesPanel token={token} />
+        </div>
       )}
     </div>
   );

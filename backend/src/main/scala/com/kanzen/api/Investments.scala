@@ -5,11 +5,16 @@ import cats.syntax.all._
 import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
+import com.kanzen.fx.MarketCalendar
 import com.kanzen.wealth.{
   Holding,
+  HttpMarketQuoteProvider,
   InvestmentRepo,
   InvestmentService,
+  QuoteProviderError,
   QuoteRefresher,
+  QuoteSource,
+  ResolvedSecurityQuote,
   Security,
   StubQuoteSource,
   WealthRepo
@@ -26,11 +31,12 @@ import sttp.tapir.generic.auto._
 import sttp.tapir.json.circe._
 import sttp.tapir.server.ServerEndpoint
 
-import java.time.LocalDate
+import java.time.{Instant, LocalDate}
 import java.util.UUID
 
-/** F40 — investments & securities: cost-basis lots, a price database, holdings valuation with unrealised gains, and
-  * FIFO sells with realised gains. **Records investments, never executes trades.** Principal-private.
+/** F40 / #16 — investments & securities: cost-basis lots, market-quote refresh with provenance + calendar-aware
+  * freshness, Principal-only audited tenant price overrides, holdings valuation, and FIFO sells. **Records investments,
+  * never executes trades.** Principal-private.
   */
 object Investments {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -38,6 +44,30 @@ object Investments {
   final case class SecurityView(id: UUID, symbol: String, name: String, currency: String, assetClass: String)
   final case class CreateSecurityReq(symbol: String, name: String, currency: Option[String], assetClass: Option[String])
   final case class PriceReq(priceMinor: Long, asOf: Option[LocalDate])
+  final case class PriceOverrideReq(priceMinor: Long, effectiveDate: Option[LocalDate] = None, reason: String)
+  final case class PriceOverrideView(
+      id: UUID,
+      securityId: UUID,
+      priceMinor: Long,
+      currency: String,
+      effectiveDate: LocalDate,
+      reason: String,
+      createdBy: UUID,
+      createdAt: Instant
+  )
+  final case class SecurityQuoteView(
+      securityId: UUID,
+      symbol: String,
+      name: String,
+      currency: String,
+      priceMinor: Option[Long],
+      effectiveDate: Option[LocalDate],
+      observedAt: Option[Instant],
+      provider: Option[String],
+      freshness: String,
+      isOverride: Boolean,
+      overrideReason: Option[String]
+  )
   final case class BuyReq(
       entityId: UUID,
       securityId: UUID,
@@ -59,21 +89,59 @@ object Investments {
       quantity: Double,
       costBasisMinor: Long,
       marketValueMinor: Long,
-      unrealizedGainMinor: Long
+      unrealizedGainMinor: Long,
+      priceMinor: Option[Long] = None,
+      priceEffectiveDate: Option[LocalDate] = None,
+      priceObservedAt: Option[Instant] = None,
+      priceProvider: Option[String] = None,
+      freshness: String = MarketCalendar.Unavailable,
+      isOverride: Boolean = false
   )
   final case class Ok(id: UUID)
+  final case class RefreshResult(updated: Int)
 
   private val forbidden: (StatusCode, ApiError) =
     (StatusCode.Forbidden, ApiError(403, "forbidden", "Private Wealth is Principal-only"))
   private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such security."))
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
   private def conflict(m: String): (StatusCode, ApiError) = (StatusCode.Conflict, ApiError(409, "conflict", m))
+  private def rateLimited(m: String): (StatusCode, ApiError) =
+    (StatusCode.TooManyRequests, ApiError(429, "rate_limited", m))
+  private def badGateway(m: String): (StatusCode, ApiError) =
+    (StatusCode.BadGateway, ApiError(502, "provider_unavailable", m))
 
   private def sv(s: Security): SecurityView = SecurityView(s.id, s.symbol, s.name, s.currency, s.assetClass)
   private def hv(h: Holding): HoldingView =
-    HoldingView(h.securityId, h.symbol, h.quantity, h.costBasisMinor, h.marketValueMinor, h.unrealizedGainMinor)
+    HoldingView(
+      securityId = h.securityId,
+      symbol = h.symbol,
+      quantity = h.quantity,
+      costBasisMinor = h.costBasisMinor,
+      marketValueMinor = h.marketValueMinor,
+      unrealizedGainMinor = h.unrealizedGainMinor,
+      priceMinor = h.priceMinor,
+      priceEffectiveDate = h.priceEffectiveDate,
+      priceObservedAt = h.priceObservedAt,
+      priceProvider = h.priceProvider,
+      freshness = h.freshness,
+      isOverride = h.isOverride
+    )
 
-  // F02 v2 — investments authorize as part of `wealth` (Principal-grade, admin-level + sensitive).
+  private def qv(q: ResolvedSecurityQuote): SecurityQuoteView =
+    SecurityQuoteView(
+      securityId = q.securityId,
+      symbol = q.symbol,
+      name = q.name,
+      currency = q.currency,
+      priceMinor = q.priceMinor,
+      effectiveDate = q.effectiveDate,
+      observedAt = q.observedAt,
+      provider = q.provider,
+      freshness = q.freshness,
+      isOverride = q.isOverride,
+      overrideReason = q.overrideReason
+    )
+
   private val viewA = Actions.byKey("wealth:view")
   private val createA = Actions.byKey("wealth:create")
   private val editA = Actions.byKey("wealth:edit")
@@ -100,6 +168,11 @@ object Investments {
 
   def securities(xa: Transactor[IO], p: Principal): IO[Out[List[SecurityView]]] =
     principalRead(p)(InvestmentRepo.securities(p.tenantId).map(_.map(sv))).transact(xa)
+
+  def quotes(xa: Transactor[IO], p: Principal, asOfOpt: Option[LocalDate] = None): IO[Out[List[SecurityQuoteView]]] = {
+    val asOf = asOfOpt.getOrElse(LocalDate.now())
+    principalRead(p)(InvestmentRepo.resolveAllQuotes(p.tenantId, asOf).map(_.map(qv))).transact(xa)
+  }
 
   def createSecurity(xa: Transactor[IO], p: Principal, r: CreateSecurityReq): IO[Out[SecurityView]] =
     if (r.symbol.trim.isEmpty) IO.pure(Left(badReq("symbol required")))
@@ -155,6 +228,72 @@ object Investments {
             .map(Right(_): Out[Ok])
       }
     ).transact(xa)
+  }
+
+  def setPriceOverride(
+      xa: Transactor[IO],
+      p: Principal,
+      securityId: UUID,
+      r: PriceOverrideReq
+  ): IO[Out[PriceOverrideView]] = {
+    val rsn = r.reason.trim
+    val eff = r.effectiveDate.getOrElse(LocalDate.now())
+    if (r.priceMinor < 0L) IO.pure(Left(badReq("priceMinor must be >= 0")))
+    else if (rsn.isEmpty) IO.pure(Left(badReq("reason is required for a security price override")))
+    else if (p.role != "principal")
+      MutationBoundary
+        .deny[ApiError, PriceOverrideView](
+          p,
+          "investment.security.price_override",
+          "security",
+          Some(securityId),
+          Json.obj("priceMinor" -> r.priceMinor.asJson, "reason" -> rsn.asJson),
+          forbidden
+        )
+        .transact(xa)
+    else
+      principalWrite(
+        p,
+        editA,
+        "investment.security.price_override",
+        "security",
+        Some(securityId),
+        Json.obj("priceMinor" -> r.priceMinor.asJson)
+      )(
+        InvestmentRepo.findSecurity(securityId, p.tenantId).flatMap {
+          case None => (Left(notFound): Out[PriceOverrideView]).pure[ConnectionIO]
+          case Some(sec) =>
+            MutationBoundary
+              .auditedResult(p, "investment.security.price_override", "security")(
+                InvestmentRepo
+                  .upsertPriceOverride(p.tenantId, sec.id, r.priceMinor, sec.currency, eff, rsn, p.userId)
+                  .map(ov =>
+                    PriceOverrideView(
+                      id = ov.id,
+                      securityId = ov.securityId,
+                      priceMinor = ov.priceMinor,
+                      currency = ov.currency,
+                      effectiveDate = ov.effectiveDate,
+                      reason = ov.reason,
+                      createdBy = ov.createdBy,
+                      createdAt = ov.createdAt
+                    )
+                  )
+              )(
+                targetIdOf = _ => Some(sec.id),
+                detailOf = v =>
+                  Json.obj(
+                    "overrideId" -> v.id.asJson,
+                    "symbol" -> sec.symbol.asJson,
+                    "priceMinor" -> v.priceMinor.asJson,
+                    "currency" -> v.currency.asJson,
+                    "effectiveDate" -> v.effectiveDate.toString.asJson,
+                    "reason" -> v.reason.asJson
+                  )
+              )
+              .map(Right(_): Out[PriceOverrideView])
+        }
+      ).transact(xa)
   }
 
   def buy(xa: Transactor[IO], p: Principal, r: BuyReq): IO[Out[Ok]] =
@@ -258,8 +397,46 @@ object Investments {
     }
   }
 
-  def holdings(xa: Transactor[IO], p: Principal, entity: Option[UUID]): IO[Out[List[HoldingView]]] =
-    principalRead(p)(InvestmentRepo.holdings(p.userId, entity, p.tenantId).map(_.map(hv))).transact(xa)
+  def holdings(
+      xa: Transactor[IO],
+      p: Principal,
+      entity: Option[UUID],
+      asOfOpt: Option[LocalDate] = None
+  ): IO[Out[List[HoldingView]]] = {
+    val asOf = asOfOpt.getOrElse(LocalDate.now())
+    principalRead(p)(InvestmentRepo.holdings(p.userId, entity, p.tenantId, asOf).map(_.map(hv))).transact(xa)
+  }
+
+  def refreshQuotes(
+      xa: Transactor[IO],
+      p: Principal,
+      quoteSource: QuoteSource = StubQuoteSource
+  ): IO[Out[RefreshResult]] =
+    Authz.forUser(p.userId, p.role, p.tenantId).transact(xa).flatMap { a =>
+      if (!a.can(editA))
+        MutationBoundary
+          .deny[ApiError, RefreshResult](p, "investment.refresh_quotes", "security_quotes", err = forbidden)
+          .transact(xa)
+      else
+        QuoteRefresher.refreshAllDetailed(xa, quoteSource).flatMap {
+          case Left(QuoteProviderError.RateLimited(msg)) => IO.pure(Left(rateLimited(msg)))
+          case Left(QuoteProviderError.ProviderUnavailable(msg)) => IO.pure(Left(badGateway(msg)))
+          case Left(QuoteProviderError.MalformedQuote(msg)) => IO.pure(Left(badGateway(msg)))
+          case Right(n) =>
+            MutationBoundary
+              .audited(
+                p,
+                "investment.refresh_quotes",
+                "security_quotes",
+                None,
+                Json.obj("updated" -> n.asJson, "provider" -> quoteSource.providerName.asJson)
+              )(
+                RefreshResult(n).pure[ConnectionIO]
+              )
+              .transact(xa)
+              .map(Right(_): Out[RefreshResult])
+        }
+    }
 
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()
@@ -270,6 +447,15 @@ object Investments {
     .errorOut(err)
     .out(jsonBody[List[SecurityView]])
     .summary("Securities")
+
+  val quotesEndpoint = sttp.tapir.endpoint.get
+    .securityIn(bearer)
+    .in("api" / "investments" / "quotes")
+    .in(query[Option[LocalDate]]("asOf"))
+    .errorOut(err)
+    .out(jsonBody[List[SecurityQuoteView]])
+    .summary("Resolved security quotes with provider, effective date, calendar freshness, and tenant overrides")
+
   val createSecEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
     .in("api" / "investments" / "securities")
@@ -277,6 +463,7 @@ object Investments {
     .errorOut(err)
     .out(jsonBody[SecurityView])
     .summary("Add a security")
+
   val priceEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
     .in("api" / "investments" / "securities" / path[UUID]("id") / "price")
@@ -284,6 +471,15 @@ object Investments {
     .errorOut(err)
     .out(jsonBody[Ok])
     .summary("Record a price")
+
+  val priceOverrideEndpoint = sttp.tapir.endpoint.post
+    .securityIn(bearer)
+    .in("api" / "investments" / "securities" / path[UUID]("id") / "price-override")
+    .in(jsonBody[PriceOverrideReq])
+    .errorOut(err)
+    .out(jsonBody[PriceOverrideView])
+    .summary("Record an audited tenant-scoped security price override (Principal-only)")
+
   val buyEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
     .in("api" / "investments" / "lots")
@@ -291,6 +487,7 @@ object Investments {
     .errorOut(err)
     .out(jsonBody[Ok])
     .summary("Buy (open a cost-basis lot)")
+
   val sellEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
     .in("api" / "investments" / "sell")
@@ -298,32 +495,15 @@ object Investments {
     .errorOut(err)
     .out(jsonBody[SellResult])
     .summary("Sell (FIFO close → realised gain)")
+
   val holdingsEndpoint = sttp.tapir.endpoint.get
     .securityIn(bearer)
     .in("api" / "investments" / "holdings")
     .in(query[Option[UUID]]("entity"))
+    .in(query[Option[LocalDate]]("asOf"))
     .errorOut(err)
     .out(jsonBody[List[HoldingView]])
-    .summary("Holdings (market value + unrealised gain)")
-
-  // F40 — refresh every security's quote through the market-data seam (StubQuoteSource now; a real quotes API later).
-  final case class RefreshResult(updated: Int)
-  def refreshQuotes(xa: Transactor[IO], p: Principal): IO[Out[RefreshResult]] =
-    Authz.forUser(p.userId, p.role, p.tenantId).transact(xa).flatMap { a =>
-      if (!a.can(editA))
-        MutationBoundary
-          .deny[ApiError, RefreshResult](p, "investment.refresh_quotes", "security_quotes", err = forbidden)
-          .transact(xa)
-      else
-        QuoteRefresher.refreshAll(xa, StubQuoteSource).flatMap { n =>
-          MutationBoundary
-            .audited(p, "investment.refresh_quotes", "security_quotes", None, Json.obj("updated" -> n.asJson))(
-              RefreshResult(n).pure[ConnectionIO]
-            )
-            .transact(xa)
-            .map(Right(_): Out[RefreshResult])
-        }
-    }
+    .summary("Holdings (market value + unrealised gain + quote freshness)")
 
   val refreshEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
@@ -332,23 +512,39 @@ object Investments {
     .out(jsonBody[RefreshResult])
     .summary("Refresh all security quotes from market data (Principal-only)")
 
-  def serverEndpoints(a: Auth, xa: Transactor[IO]): List[ServerEndpoint[Any, IO]] = List(
+  def serverEndpoints(
+      a: Auth,
+      xa: Transactor[IO],
+      quoteSource: QuoteSource = HttpMarketQuoteProvider.fromEnv()
+  ): List[ServerEndpoint[Any, IO]] = List(
     securitiesEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => securities(xa, p)),
+    quotesEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (asOf: Option[LocalDate]) => quotes(xa, p, asOf)),
     createSecEndpoint
       .serverSecurityLogic(a.securityLogic)
       .serverLogic(p => (r: CreateSecurityReq) => createSecurity(xa, p, r)),
     priceEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => { case (id, r) => setPrice(xa, p, id, r) }),
+    priceOverrideEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => { case (id, r) => setPriceOverride(xa, p, id, r) }),
     buyEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: BuyReq) => buy(xa, p, r)),
     sellEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: SellReq) => sell(xa, p, r)),
-    holdingsEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (e: Option[UUID]) => holdings(xa, p, e)),
-    refreshEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => refreshQuotes(xa, p))
+    holdingsEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => { case (e, asOf) => holdings(xa, p, e, asOf) }),
+    refreshEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (_: Unit) => refreshQuotes(xa, p, quoteSource))
   )
 
   val endpoints: List[AnyEndpoint] =
     List(
       securitiesEndpoint,
+      quotesEndpoint,
       createSecEndpoint,
       priceEndpoint,
+      priceOverrideEndpoint,
       buyEndpoint,
       sellEndpoint,
       holdingsEndpoint,

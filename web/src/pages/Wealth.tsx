@@ -9,10 +9,24 @@ import { Plus } from "../components/icons";
 import { fmtMoney } from "../data/money";
 import { useAuth } from "../state/AuthContext";
 import { Loading, EmptyState, ErrorState } from "../components/states";
+import * as wealthApi from "../services/wealth";
 import {
-  createSecurity, getBalanceSheet, getIncomeStatement, getNetWorth, listEntities, listHoldings, listSecurities, refreshQuotes,
-  recordBuy, recordSell, type BalanceSheet, type Entity, type IncomeStatement, type Security,
+  createSecurity,
+  getBalanceSheet,
+  getIncomeStatement,
+  getNetWorth,
+  listEntities,
+  listHoldings,
+  listSecurities,
+  refreshQuotes,
+  recordBuy,
+  recordSell,
+  type BalanceSheet,
+  type Entity,
+  type IncomeStatement,
+  type Security,
 } from "../services/wealth";
+import { FxRatesPanel, freshnessLabel, freshnessTone } from "../features/finance/FxRatesPanel";
 
 const styles = stylex.create({
   header: { display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "16px", marginBottom: "20px" },
@@ -37,6 +51,7 @@ const styles = stylex.create({
   thR: { textAlign: "right" },
   td: { padding: "12px 16px", borderBottom: `1px solid ${colors.line}`, fontSize: "13.5px" },
   tdR: { textAlign: "right", fontVariantNumeric: "tabular-nums", fontWeight: 500 },
+  symWrap: { display: "inline-flex", alignItems: "center", gap: "8px", flexWrap: "wrap" },
   bold: { fontWeight: 500 },
   gain: { color: colors.positive },
   loss: { color: colors.danger },
@@ -46,10 +61,11 @@ const styles = stylex.create({
   periodBtn: { padding: "5px 10px", borderRadius: "8px", border: `1px solid ${colors.line}`, background: "transparent", color: colors.ink3, cursor: "pointer", fontSize: "12.5px" },
   periodBtnOn: { backgroundColor: colors.accentSoft, color: colors.accent, borderColor: "transparent" },
   exportBtn: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "6px 11px", borderRadius: "8px", border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", fontSize: "12.5px", marginLeft: "8px" },
-  cardActions: { display: "flex", gap: "8px", marginLeft: "auto" },
+  cardActions: { display: "flex", gap: "8px", marginLeft: "auto", flexWrap: "wrap" },
   smallBtn: { display: "inline-flex", alignItems: "center", gap: "5px", padding: "6px 11px", borderRadius: "8px", border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", fontSize: "12.5px" },
   accentBtn: { border: 0, backgroundColor: colors.accent, color: colors.accentInk },
-  // trade / security modals
+  spacer20: { height: "20px" },
+  // trade / security / override modals
   overlay: { position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.4)", display: "grid", placeItems: "center", zIndex: 50 },
   modal: { width: "440px", backgroundColor: colors.bgElev, borderRadius: radius.lg, border: `1px solid ${colors.line}`, padding: "26px" },
   modalTitle: { fontSize: "18px", fontWeight: 600, marginBottom: "18px", color: colors.ink },
@@ -122,7 +138,7 @@ function RecordTradeModal({ entities, defaultEntity, securities, token, onClose 
   const [on, setOn] = useState("");
   const [sold, setSold] = useState<number | null>(null);
 
-  const invalidate = () => { for (const k of ["holdings", "net", "bs"]) qc.invalidateQueries({ queryKey: ["wealth", k] }); };
+  const invalidate = () => { for (const k of ["holdings", "net", "bs", "quotes"]) qc.invalidateQueries({ queryKey: ["wealth", k] }); };
   const trade = useMutation({
     mutationFn: () => {
       const qty = parseFloat(quantity) || 0;
@@ -215,12 +231,126 @@ function AddSecurityModal({ token, onClose }: { token: string | null; onClose: (
   );
 }
 
+/** #16 — Principal-only audited manual security price override (scoped strictly to this household). */
+function OverridePriceModal({
+  securities,
+  token,
+  onClose,
+}: {
+  securities: Security[];
+  token: string | null;
+  onClose: () => void;
+}) {
+  const qc = useQueryClient();
+  const [securityId, setSecurityId] = useState(securities[0]?.id ?? "");
+  const [priceMajor, setPriceMajor] = useState("");
+  const [effectiveDate, setEffectiveDate] = useState("");
+  const [reason, setReason] = useState("");
+
+  const priceMinor = toMinor(priceMajor);
+  const valid = Boolean(securityId) && priceMinor > 0 && reason.trim().length > 0;
+
+  const overrideMut = useMutation({
+    mutationFn: () =>
+      wealthApi.overrideSecurityPrice(
+        securityId,
+        {
+          priceMinor,
+          effectiveDate: effectiveDate.trim() || null,
+          reason: reason.trim(),
+        },
+        token,
+      ),
+    onSuccess: () => {
+      for (const k of ["holdings", "net", "bs", "quotes"]) qc.invalidateQueries({ queryKey: ["wealth", k] });
+      onClose();
+    },
+  });
+
+  return (
+    <div {...stylex.props(styles.overlay)} role="dialog" aria-modal="true" onClick={onClose}>
+      <form
+        {...stylex.props(styles.modal)}
+        data-testid="quote-override-modal"
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (valid) overrideMut.mutate();
+        }}
+      >
+        <div {...stylex.props(styles.modalTitle)}>Override security price</div>
+        <label {...stylex.props(styles.field)}>
+          <span {...stylex.props(styles.label)}>Security</span>
+          <select
+            {...stylex.props(styles.control)}
+            aria-label="Override security"
+            value={securityId}
+            onChange={(e) => setSecurityId(e.target.value)}
+          >
+            {securities.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.symbol} — {s.name} ({s.currency})
+              </option>
+            ))}
+          </select>
+        </label>
+        <div {...stylex.props(styles.two)}>
+          <label {...stylex.props(styles.field)}>
+            <span {...stylex.props(styles.label)}>Unit price</span>
+            <input
+              {...stylex.props(styles.control)}
+              aria-label="Override unit price"
+              inputMode="decimal"
+              value={priceMajor}
+              onChange={(e) => setPriceMajor(e.target.value)}
+              placeholder="104.50"
+            />
+          </label>
+          <label {...stylex.props(styles.field)}>
+            <span {...stylex.props(styles.label)}>Effective date (optional)</span>
+            <input
+              {...stylex.props(styles.control)}
+              aria-label="Override effective date"
+              type="date"
+              value={effectiveDate}
+              onChange={(e) => setEffectiveDate(e.target.value)}
+            />
+          </label>
+        </div>
+        <label {...stylex.props(styles.field)}>
+          <span {...stylex.props(styles.label)}>Valuation audit reason</span>
+          <input
+            {...stylex.props(styles.control)}
+            aria-label="Quote override reason"
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="e.g. Quarterly NAV statement valuation"
+          />
+        </label>
+        {overrideMut.isError && (
+          <div {...stylex.props(styles.errorText)} role="alert">
+            {(overrideMut.error as Error).message}
+          </div>
+        )}
+        <div {...stylex.props(styles.actions)}>
+          <button type="button" {...stylex.props(styles.ghost)} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" {...stylex.props(styles.primary)} disabled={!valid || overrideMut.isPending}>
+            {overrideMut.isPending ? "Saving…" : "Save price override"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 /** Wave G — Private Wealth: consolidated net worth (F41) + holdings (F40) + balance sheet (F43),
-  * per entity (F42) or consolidated. Principal-private (the API hard-403s anyone else). */
+  * per entity (F42) or consolidated, plus live quote & FX freshness and Principal overrides (#16). */
 export function Wealth() {
   const { token } = useAuth();
   const qc = useQueryClient();
-  const [entity, setEntity] = useState<string | null>(null); // null = consolidated
+  const [entity, setEntity] = useState<string | null>(null);
   const [period, setPeriod] = useState<Period>("year");
   const { from, to } = periodRange(period);
 
@@ -233,11 +363,13 @@ export function Wealth() {
   const entityName = entity === null ? "Consolidated" : entities.data?.find((e) => e.id === entity)?.name ?? "Entity";
   const [trading, setTrading] = useState(false);
   const [addingSec, setAddingSec] = useState(false);
+  const [overridingPrice, setOverridingPrice] = useState(false);
   const canTrade = (entities.data?.length ?? 0) > 0 && (securities.data?.length ?? 0) > 0;
-  // F40 — re-quote every security from market data, then revalue holdings + net worth + balance sheet.
+  const hasSecurities = (securities.data?.length ?? 0) > 0;
+
   const refreshMut = useMutation({
     mutationFn: () => refreshQuotes(token),
-    onSuccess: () => { for (const k of ["holdings", "net", "bs"]) qc.invalidateQueries({ queryKey: ["wealth", k] }); },
+    onSuccess: () => { for (const k of ["holdings", "net", "bs", "quotes"]) qc.invalidateQueries({ queryKey: ["wealth", k] }); },
   });
 
   return (
@@ -302,6 +434,15 @@ export function Wealth() {
             <button type="button" {...stylex.props(styles.smallBtn)} data-testid="refresh-quotes" disabled={refreshMut.isPending} onClick={() => refreshMut.mutate()}>
               {refreshMut.isPending ? "Refreshing…" : "Refresh quotes"}
             </button>
+            <button
+              type="button"
+              {...stylex.props(styles.smallBtn)}
+              data-testid="override-quote-btn"
+              disabled={!hasSecurities}
+              onClick={() => setOverridingPrice(true)}
+            >
+              Override price
+            </button>
             <button type="button" {...stylex.props(styles.smallBtn)} onClick={() => setAddingSec(true)}>Add security</button>
             <button type="button" {...stylex.props(styles.smallBtn, styles.accentBtn)} disabled={!canTrade} onClick={() => setTrading(true)}><Plus size={13} /> Record trade</button>
           </div>
@@ -320,12 +461,22 @@ export function Wealth() {
               <tbody>
                 {holdings.data.map((h) => (
                   <tr key={h.securityId} data-testid="holding-row">
-                    <td {...stylex.props(styles.td, styles.bold)}>{h.symbol}</td>
+                    <td {...stylex.props(styles.td)}>
+                      <span {...stylex.props(styles.symWrap)}>
+                        <span {...stylex.props(styles.bold)}>{h.symbol}</span>
+                        {h.freshness && (
+                          <Pill tone={freshnessTone(h.freshness)}>{freshnessLabel(h.freshness)}</Pill>
+                        )}
+                        {h.isOverride && <Pill tone="accent">override</Pill>}
+                      </span>
+                    </td>
                     <td {...stylex.props(styles.td, styles.tdR)}>{h.quantity}</td>
                     <td {...stylex.props(styles.td, styles.tdR)}>{gbp(h.costBasisMinor)}</td>
-                    <td {...stylex.props(styles.td, styles.tdR)}>{gbp(h.marketValueMinor)}</td>
+                    <td {...stylex.props(styles.td, styles.tdR)}>
+                      {h.freshness === "unavailable" ? "—" : gbp(h.marketValueMinor)}
+                    </td>
                     <td {...stylex.props(styles.td, styles.tdR, h.unrealizedGainMinor >= 0 ? styles.gain : styles.loss)}>
-                      {h.unrealizedGainMinor >= 0 ? "+" : ""}{gbp(h.unrealizedGainMinor)}
+                      {h.freshness === "unavailable" ? "—" : `${h.unrealizedGainMinor >= 0 ? "+" : ""}${gbp(h.unrealizedGainMinor)}`}
                     </td>
                   </tr>
                 ))}
@@ -345,8 +496,12 @@ export function Wealth() {
         )}
       </Card>
 
+      <div {...stylex.props(styles.spacer20)} />
+      <FxRatesPanel token={token} />
+
       {trading && <RecordTradeModal entities={entities.data ?? []} defaultEntity={entity} securities={securities.data ?? []} token={token} onClose={() => setTrading(false)} />}
       {addingSec && <AddSecurityModal token={token} onClose={() => setAddingSec(false)} />}
+      {overridingPrice && <OverridePriceModal securities={securities.data ?? []} token={token} onClose={() => setOverridingPrice(false)} />}
     </div>
   );
 }
