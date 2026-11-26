@@ -5,11 +5,13 @@
 | **Feature ID** | F38 |
 | **Milestone** | M3 / Wave C (Finance) |
 | **Domain** | Finance |
-| **Status** | spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F13 (receipts/line items), F17 (expenses), F37 (FX), F29 (insights), F30 (exports) |
 | **Spec references** | `gitlab.com/outworkers/marvis` (`domain/tax`, `domain/expenses`) — porting reference; SPEC §9 (finance); the implementation plan (`00-master-implementation-plan.md`) |
 
 > **Decisions:** ported from marvis's tax engine (Joda-Money/Cassandra → **Postgres/Doobie, integer minor units**). Tax computation is **estimation/reporting only — Kanzen never files or pays tax** (consistent with "never moves money"). UK-first (income/dividend/salary/NI/corporation tax, VAT), tax-year aware, with bands held as **versioned config** (not hard-coded). **Principal-private** (F02).
+
+> **Implementation checkpoint (2026-11-26): Partial.** UK personal income-tax estimate with £100k–£125,140 personal-allowance taper (`TaxService`), deductible/VAT expense report, Finance → Tax UI, Principal-only `403` enforcement, and estimation-only disclaimers are implemented. Versioned DB `tax_bands`, UK dividend/NI/corporation-tax calculators ([#33](https://github.com/alexflav23/kanzen/issues/33)), and formal accountant CSV/PDF export packs ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 ---
 
@@ -114,7 +116,8 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 Audit: profile create/edit, band edits, report generation/export, deductible-flag changes. Metrics: deductible total & VAT reclaimable by year, estimate runs, forbidden requests.
 
 ## 12. Open questions / decisions
-1. **Manager carve-out** — expose the deductible-expense report to a Manager (operational) or keep tax wholly Principal-private? *(Lean: Principal-private; opt-in carve-out for the deductible report only.)*
-2. **Scope of subjects** — personal only, or personal + a company entity (corporation tax)? *(Lean: support both `subject` values; company optional.)*
-3. **Non-UK** — structure supports `country`, but only UK bands are seeded initially.
-4. **Accountant export format** — CSV now; PDF/accountant-package later (F30).
+
+1. **Manager visibility on Tax & VAT** ([`DEC-138`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Keep `/api/tax/*` and Finance → Tax strictly Principal-private (`403` for Manager); Managers tag operational `deductible`/`vat_reclaimable` flags in `F17`.
+2. **Subject scope (`personal` + `company`)** ([`DEC-139`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #33`) — Support both `personal` (income, taper, dividend, NI) and `company` (UK corporation tax) over versioned `tax_bands` in [#33](https://github.com/alexflav23/kanzen/issues/33).
+3. **Non-UK tax jurisdictions** ([`DEC-139`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #33`) — Keep schema `country`-parameterised while scoping M1–M4 tax calculators to UK (`GB`, [#33](https://github.com/alexflav23/kanzen/issues/33)); Singapore IRAS estimation is deferred post-M4.
+4. **Accountant export formats** ([`DEC-140`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #37`) — Ship accountant-ready CSV and Kanzen-branded PDF packs in [#37](https://github.com/alexflav23/kanzen/issues/37) (direct HMRC/statutory filing remains a permanent non-goal).

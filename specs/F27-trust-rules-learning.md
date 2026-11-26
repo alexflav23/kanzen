@@ -5,11 +5,13 @@
 | **Feature ID** | F27 |
 | **Milestone** | M6 |
 | **Domain** | Agent |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F25 (agent), F13 (learned engine + pgvector), F14/F23 (suggestions) |
 | **Spec references** | SPEC §10.3, §10.4, §0 (v6.3); `input/views/triage.jsx → Trust settings`, App. E.3/E.14 |
 
 > **Decisions (made):** per-category **trust** (review/auto; **financial & asset categories locked to review**, cannot be auto); a **deterministic rules engine** (merchant→category, line-item→asset-category, match suggestions, service-vs-acquisition inference, reminder suggestions, duplicate heuristics); and the **learned categorisation engine** (rules → **pgvector** history retrieval → **Claude**, v6.3) — configured and tuned here, learning from confirmations. Everything **auditable and overridable**.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Per-category `trust_settings` (`V2_48_0`), server-side hard lock keeping financial & asset categories permanently in `review` (`409` on auto), and actor-authorized confirmation are implemented. Persistent deterministic `rules` editor/dry-run and `pgvector` `line_item_memory` online learning are tracked in [#19](https://github.com/alexflav23/kanzen/issues/19).
 
 ## 1. Purpose & user value
 The dial between automation and control. Decide what the agent may do without asking, codify deterministic shortcuts, and let the system learn the household's categorisation from every confirmation — while keeping money and asset creation firmly human-gated.
@@ -95,5 +97,8 @@ Backend (weaver+PG): financial-lock enforcement; rule precedence/conflict; rule 
 ## 11. Observability & audit
 Audit: trust + rule + threshold changes, auto-applied suggestions. Metrics: auto vs review ratio, rule hit rates, suggestion source mix + acceptance (the learning signal), threshold effectiveness.
 
-## 12. Open questions
-1. Default per-category confidence thresholds (§19 #6 inference aggressiveness). 2. Rule expressiveness (simple conditions vs a small DSL). 3. Whether Managers can edit rules or only the Principal.
+## 12. Open questions / decisions
+
+1. **Per-category confidence thresholds** ([`DEC-056`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #19`) — Default `0.90` confidence threshold for non-financial suggestions; financial and asset creation remain permanently locked to human `review` ([#19](https://github.com/alexflav23/kanzen/issues/19)).
+2. **Rules-engine expressiveness** ([`DEC-102`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #19`) — Declarative JSON condition predicates (sender/merchant, substring, amount range, mailbox) evaluated in priority order with 30-day dry-run preview ([#19](https://github.com/alexflav23/kanzen/issues/19)), never an arbitrary script DSL.
+3. **Rule authorship permissions** ([`DEC-103`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Persistent `trust_settings` and `rules` are Principal-only (`admin`); Managers may override individual category/tag suggestions in-flow.

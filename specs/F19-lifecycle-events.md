@@ -5,11 +5,13 @@
 | **Feature ID** | F19 |
 | **Milestone** | M5 |
 | **Domain** | Assets |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04 (assets), F03 (location/custody history), F05 (docs), F09 (parties); feeds F18 (postings), F20 (valuation), F29 (lifetime cost) |
 | **Spec references** | SPEC §8.4, §8.5; `input/views/asset-detail.jsx → TimelineTab`, App. E.6 |
 
 > **Decisions (revisitable):** a typed **event timeline** is the heart of asset detail; each event may carry cost, documents, comment, condition delta, valuation delta, party, and location/custody change; service costs become **associated costs** (F17) and feed **lifetime cost**; move/custody events write the F03 history tables.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Typed chronological `<Timeline>` (`AssetEventRepo`), backdated `occurred_at` ordering, append-only move/custody history (`V2_66_0`), ownership closure on `sold`/`gifted`/`lost`/`stolen`, lifetime cost rollup, and audited writes are implemented. Per-event document attachment links ([#28](https://github.com/alexflav23/kanzen/issues/28)), automatic GL cookbook postings ([#32](https://github.com/alexflav23/kanzen/issues/32)), and centralized outbox parity ([#4](https://github.com/alexflav23/kanzen/issues/4)) remain open.
 
 ## 1. Purpose & user value
 Every asset's life, in one chronological view — acquired, used, moved, cleaned, serviced, damaged, appraised, insured, sold. The provenance archive that makes the registry "kanzen", and the source of lifetime cost and valuation history.
@@ -89,5 +91,8 @@ Backend (weaver+PG): event side-effects (location/custody/associated-cost/valuat
 ## 11. Observability & audit
 Audit: every event create/edit/delete. Metrics: events by type, service spend per asset, disposals.
 
-## 12. Open questions
-1. Associated-cost auto-create on cost events vs prompt (ties F17). 2. Event templates per vertical (e.g. watch service vs guitar setup). 3. Bulk event entry for legacy (F24).
+## 12. Open questions / decisions
+
+1. **Service/cost event → associated cost & GL posting** ([`DEC-076`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #32`) — `asset_events.cost_minor` rolls into asset lifetime cost immediately today, and automatic double-entry GL posting (`Dr Expense:Service · Cr Bank`) ships in [#32](https://github.com/alexflav23/kanzen/issues/32).
+2. **Per-vertical custom event templates** ([`DEC-077`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Maintain one shared typed lifecycle vocabulary across all verticals for M1–M4 rather than per-vertical event schemas.
+3. **Bulk historical event entry for legacy items** ([`DEC-078`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #30`) — Fold initial acquisition/provenance history import into the `F24`/`F32` CSV & batch onboarding workflow ([#30](https://github.com/alexflav23/kanzen/issues/30)).

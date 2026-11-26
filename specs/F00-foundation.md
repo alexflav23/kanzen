@@ -5,13 +5,13 @@
 | **Feature ID** | F00 |
 | **Milestone** | M0 |
 | **Domain** | Platform |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | — |
 | **Spec references** | SPEC §14, §16, §17 (M0), Appendix E; mirrors `~/projects/hypervolt/{ghost-busters,athena,hyperstore}` |
 
 > **Stack is locked here and inherited by every later feature.** Backend **Scala 2.13 + cats-effect 3 + http4s (ember) + Tapir + Circe + Doobie + Flyway**; **PostgreSQL 16** (double-entry general ledger — ADR-001); **S3**; **AWS Cognito** (deliberate divergence from Hypervolt's Keycloak); web **React 19 + Vite + StyleX**; mobile **Flutter**; **GitHub Actions** as the target CI/CD system; **Terraform** (EC2 autoscaling + NixOS) in **eu-west-1**; secrets in **Secrets Manager** + config in **SSM Parameter Store**; money via **dinero.js**.
 
-> **Implementation checkpoint (2026-08-12): partial.** The primary API, separate admin health server, database migration, auth, design system, clients, and Terraform/Nix substrate exist. The configured metrics server is not started, the repository still carries a legacy `.gitlab-ci.yml`, real-stack E2E is not orchestrated, and production storage/deployment have known mismatches. Track [#7](https://github.com/alexflav23/kanzen/issues/7), [#8](https://github.com/alexflav23/kanzen/issues/8), [#9](https://github.com/alexflav23/kanzen/issues/9), and [#10](https://github.com/alexflav23/kanzen/issues/10).
+> **Implementation checkpoint (2026-11-26): Partial.** Primary API (`:28080` local / `:8080` prod), separate admin health server (`:29990` / `:9990`), PostgreSQL 16 + Flyway (`127` migrations), 3-mode StyleX themes (`kanzen` / `light` / `dark`, [`DEC-006`](03-decision-register.md)), Cognito `HttpJwks` + isolated `KANZEN_DEMO_MODE` ([`DEC-002`](03-decision-register.md)), web/mobile shells, and Terraform/NixOS substrate exist. Prometheus metrics listener ([#10](https://github.com/alexflav23/kanzen/issues/10)), container-backed CI E2E ([#8](https://github.com/alexflav23/kanzen/issues/8)), S3 IAM/Object Lock ([#7](https://github.com/alexflav23/kanzen/issues/7)), versioned rollback-safe deploys ([#9](https://github.com/alexflav23/kanzen/issues/9)), visual goldens ([#25](https://github.com/alexflav23/kanzen/issues/25)), and staging apply ([#26](https://github.com/alexflav23/kanzen/issues/26)) remain open.
 
 ---
 
@@ -35,10 +35,10 @@ F00 establishes the migration mechanism and a minimal baseline; domain tables be
 ## 4. API (Tapir endpoints)
 The HTTP scaffolding (cats-effect `IOApp.Simple` → http4s `EmberServerBuilder`, CORS + Logger middleware, Tapir `Http4sServerInterpreter`):
 
-- **Primary server `:8080`** (app port). Mounts Tapir routes under `/api`.
+- **Primary server `:8080`** (container/prod port; `:28080` in local host-port `+20000` dev convention, paired with `:23020` Vite web, `:25432` Postgres, and `:24566` LocalStack). Mounts Tapir routes under `/api`.
   - `GET /api/health` → `200 {status, version, gitSha}` (unauthenticated).
   - `GET /api/whoami` → authenticated smoke endpoint returning the decoded Cognito principal (proves the security layer).
-- **Admin server `:9990`** (separate ember server, mirrors Hypervolt): `GET /health` for the ALB target-group health check.
+- **Admin server `:9990`** (container/prod port; `:29990` in local dev, mirrors Hypervolt): `GET /health` for the ALB target-group health check.
 - **Metrics `:9464`**: Prometheus scrape endpoint (`hv-telemetry` convention).
 - **OpenAPI/Swagger**: `SwaggerInterpreter` serves the generated contract at `/docs` (env-specific `addServer`). The contract is documentation; clients are **hand-written** (web/Flutter), not generated.
 - **Auth middleware**: a Tapir `EndpointInput.Auth` partial that validates a Cognito-issued JWT against the user-pool **JWKS** (cached), checks `iss`/`aud`/`exp`, and yields a `Principal(userId, identities, roles)`. Pattern mirrors `athena/.../api/auth/JwtConfig.scala` (JWKS host/subject/audience) but points at Cognito.
@@ -143,8 +143,9 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - **Web**: Sentry + a `loggerService` skeleton (mirrors Hyperstore).
 
 ## 12. Open questions / decisions
-1. **Cognito local dev** — LocalStack Cognito (limited) vs a shared real `dev` user pool vs a dev-mode JWT issuer behind a flag. *(Lean: dev-mode issuer locally; real pool in staging/prod.)*
-2. ~~TigerBeetle provisioning~~ — **resolved (ADR-001): dropped; the general ledger is Postgres double-entry.**
-3. **Backend module split timing** — single sbt module to start vs split `domain`/`api`/`consumer` at M0. *(Lean: single now, split when the agent/consumer arrives at M6.)*
-4. **i18n** — Hyperstore uses i18next/28 locales; Kanzen is a single private household. Skip i18n (English-only) for v1? *(Lean: yes, skip.)*
-5. **Flutter CI** — same GitHub Actions workflow vs a separate mobile pipeline; Codemagic vs macOS GitHub runners for signed iOS builds.
+
+1. **Cognito local dev & Demo Mode** ([`DEC-002`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #11`) — Production uses AWS Cognito (`HttpJwks` RS256 verification + SRP + enforced TOTP MFA + Hosted UI OIDC), paired with an isolated local Demo Mode (`KANZEN_DEMO_MODE` / `KANZEN_ENV=local`) restricted to the `'default'` sample household ([#11](https://github.com/alexflav23/kanzen/issues/11)).
+2. **General ledger datastore** ([`DEC-001`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — TigerBeetle is permanently dropped (`ADR-001`); the double-entry general ledger lives in PostgreSQL (`gl_accounts`, `gl_transactions`, `gl_splits`), with remaining domain-event posting-cookbook wiring in [#32](https://github.com/alexflav23/kanzen/issues/32).
+3. **Monorepo & backend sbt module layout** ([`DEC-007`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Single monorepo (`backend/`, `web/`, `mobile/`, `terraform/`, `specs/`) and single `backend` sbt module with package-level boundaries (`com.kanzen.*`) for M1–M4.
+4. **Internationalisation (`i18n`)** ([`DEC-008`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — English-only UI chrome (`en-GB` / `en-SG` date & multi-currency formatting via `dinero.js`) for M1–M4; `i18next` bundles deferred until a non-English household team is onboarded.
+5. **Flutter CI & signed mobile builds** ([`DEC-009`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #8`) — Run `flutter analyze` and `flutter test` in the unified GitHub Actions CI workflow ([#8](https://github.com/alexflav23/kanzen/issues/8)), adding macOS runner / Fastlane signing for TestFlight & Play distribution in [#23](https://github.com/alexflav23/kanzen/issues/23).

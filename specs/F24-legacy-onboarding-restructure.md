@@ -5,11 +5,13 @@
 | **Feature ID** | F24 |
 | **Milestone** | M5 |
 | **Domain** | Assets |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04 (assets), F19 (events), F20 (valuation), F13 (receipts) |
 | **Spec references** | SPEC §8.8; `input/views/assets.jsx` (Bulk import / New asset), `asset-detail.jsx` (Restructure) |
 
 > **Decisions (revisitable):** **legacy onboarding** is first-class (create assets with no receipt, approximate date/cost, unknown merchant, uncertainty note); **bulk import** (CSV/spreadsheet); **restructure ops** (merge / split / regroup / convert quantity↔structured / reallocate costs & receipt links) are **auditable and reversible**, never silently destructive — original identifiers and cost-basis/valuation history stay explainable.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Legacy asset creation with `uncertainty_note`, non-destructive `split` and `merge` with exact minor-unit cost reallocation, `superseded_by` lineage (`asset_restructure_events`), and reversible `undo` are implemented in sandbox. Staged CSV bulk-import UI/API and `regroup`/`convert`/`reallocate` restructure operations are tracked in [#30](https://github.com/alexflav23/kanzen/issues/30).
 
 ## 1. Purpose & user value
 Get years of existing possessions into the registry without perfect paperwork, and reshape groupings later (split a "set of 6" into individually-sold pieces, merge accidental duplicates) without losing the financial and provenance trail.
@@ -101,5 +103,8 @@ Backend (weaver+PG): legacy relaxed validation; bulk import map/commit; merge/sp
 ## 11. Observability & audit
 Audit: every legacy create, import batch, and restructure op (before/after cost basis). Metrics: legacy assets, import volume/success, restructures by kind, reversals.
 
-## 12. Open questions
-1. Reversibility scope (which ops are undoable). 2. Bulk-import formats/templates. 3. Cost-allocation defaults on split/convert (even vs manual).
+## 12. Open questions / decisions
+
+1. **Restructure reversibility scope** ([`DEC-090`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #30`) — Every restructure operation preserves non-destructive lineage (`superseded_at`/`superseded_by` + `cost_basis_before`/`after`) and supports audited undo (`split`/`merge` live; `regroup`/`convert`/`reallocate` in [#30](https://github.com/alexflav23/kanzen/issues/30)).
+2. **Bulk-import file formats & staging** ([`DEC-091`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #30`) — UTF-8 CSV upload → column mapping → validation preview → batch commit (`asset_import_batches`/`rows`) ships in [#30](https://github.com/alexflav23/kanzen/issues/30).
+3. **Default cost allocation on split / convert** ([`DEC-092`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Default to equal integer minor-unit division (assigning any remainder penny to the first child so `SUM(children) == parent`), editable before confirming.

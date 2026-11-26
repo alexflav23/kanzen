@@ -1,6 +1,6 @@
 # F34 — Unified event pipeline (instrumentation pass)
 
-**Status**: **Critical partial — re-audited 2026-08-12.** The F34 backbone is built and producer coverage has grown, but the invariant that *every* meaningful domain write publishes a transactional typed event is not satisfied. Completion is owned by [#4](https://github.com/alexflav23/kanzen/issues/4); cross-instance transport/delivery is [#15](https://github.com/alexflav23/kanzen/issues/15).
+> **Implementation checkpoint (2026-11-26): Critical partial.** `DomainWriter`, typed `Events` constants, `CalendarSyncConsumer`, `IndexConsumer`, and producer instrumentation across Calendar, Tasks, Collab, Inbox, Assets, Finance, Defects, and Properties are implemented. Enforcing transactional audit + `event_outbox` emission across 100% of domain writes plus structured `Relay` retry/DLQ is tracked in [#4](https://github.com/alexflav23/kanzen/issues/4) (live Pulsar/push/SES bridges in [#15](https://github.com/alexflav23/kanzen/issues/15), subscriber preferences in [#36](https://github.com/alexflav23/kanzen/issues/36)).
 
 **Reads as**: an extension to the existing F34 backbone, not a new feature. The architecture isn't changing — the *instrumentation reach* is.
 
@@ -22,7 +22,7 @@ The fix is mechanical: instrument every domain write. The cost of *not* doing it
 
 ## 2. Target architecture (already designed; restated for the contract)
 
-- **A single global durable queue** — `event_outbox` (Postgres JSONB). No new tech. Avro/Protobuf are deferred until the operator-gated Pulsar bridge ships (it'll do the serialisation at the bridge boundary; producers stay in JSONB).
+- **A single global durable queue** — `event_outbox` (Postgres JSONB). No new tech. External Avro/Protobuf schema registries are an explicit non-goal ([`DEC-124`](03-decision-register.md)); producers stay in versioned JSONB and multi-instance Pulsar transport is tracked in [#15](https://github.com/alexflav23/kanzen/issues/15).
 - **A typed `Envelope`**:
   ```scala
   final case class Actor(`type`: String, id: Option[UUID])  // user | system | agent
@@ -172,13 +172,13 @@ This is the bar that prevents drift forever. Adding a new mutation that doesn't 
 - An emit is one row insert. With 20 domains × ~5 events × a busy household, < 50 emits/min. No volume concern.
 - Index `event_outbox(published_at) where published_at is null` if not present (for the Relay query).
 
-## 8. Open items / one-time fixes
+## 8. Open items / decisions
 
-- ☐ Confirm `event_outbox` schema columns (id, event_type, aggregate_type, aggregate_id, payload, occurred_at, published_at, retry_count, last_error). Add missing.
-- ☐ Confirm Relay error handling + retry semantics. Add structured backoff if absent.
-- ☐ Decide whether to write the `actor.id` for **system-initiated writes** (agent confirm under principal authz) as the agent id (`agent`) or the human's id. Recommend: `actor = {type: "user", id: human}` with `payload.agent = true` when the agent triggered it. Keeps the audit trail human-centric.
-- ☐ Sensitive-payload review for `expense.*`, `ledger.posted`, `valuation.recorded`, `wealth_account.*` — these must not include monetary amounts in fields a non-Principal consumer would see. Index-side already filters; notifications must too.
-- ☐ Subscriber preference model — per-user opt-in/out per event family (already in `notification_preferences`?). Confirm and extend.
+1. **`event_outbox` retry/error columns** ([`DEC-125`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #4`) — `seq` cursor landed in `V4_5_0`; bounded `attempts`, `last_error`, and dead-letter quarantine columns complete in [#4](https://github.com/alexflav23/kanzen/issues/4) and [#15](https://github.com/alexflav23/kanzen/issues/15).
+2. **`Relay` structured backoff & DLQ** ([`DEC-125`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #4`) — Add exponential retry backoff and poison-event quarantine in [#4](https://github.com/alexflav23/kanzen/issues/4) / [#15](https://github.com/alexflav23/kanzen/issues/15).
+3. **Actor attribution on confirmed agent actions** ([`DEC-126`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #4`) — Record `actor = {type: "user", id: confirmingUserId}` with `payload.via_agent = true` on human-confirmed proposals ([#4](https://github.com/alexflav23/kanzen/issues/4)).
+4. **Sensitive financial/wealth payload scrubbing** ([`DEC-126`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #4`) — `expense.*`, `ledger.posted`, `valuation.recorded`, and `wealth_account.*` payloads carry entity IDs only (never monetary amounts), audited in [#4](https://github.com/alexflav23/kanzen/issues/4).
+5. **Subscriber preference & quiet-hours model** ([`DEC-127`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #36`) — Per-user event-family channel toggles and quiet hours on `notification_subscriptions` ship in [#36](https://github.com/alexflav23/kanzen/issues/36).
 
 ## 9. Definition of Done (this spec)
 

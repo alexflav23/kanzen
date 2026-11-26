@@ -5,11 +5,13 @@
 | **Feature ID** | F06 |
 | **Milestone** | M2 |
 | **Domain** | Operations |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (properties/projects), F02 (authz); feeds F07 (calendar), F11 (maintenance), F08 (lists), F25 (agent) |
 | **Spec references** | SPEC §7.8 (native), §3.1 (v6.2 decision); `input/views/stubs.jsx → TasksView`, App. E.13 |
 
 > **Decisions (this feature, planning-stage, revisitable):** tasks are a **native Kanzen domain** (decided in v6.2 — no Todoist as system-of-record); recurrence uses an **RFC-5545 RRULE subset** (interoperates with the calendar); **one task project per property** (auto-created with the property) + a few **system projects** (Finance, HR, General); reminders/notifications go via **EventBridge Scheduler → in-app + SES email + push (FCM/APNs)**; an **optional one-way mirror** to Todoist/Vikunja stays possible but non-authoritative.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Native `task_projects` and `tasks` CRUD, Todoist-grade priority/date-bucket UI, lazy next-occurrence recurrence spawn, `task_links` to properties/assets, `<PersonAvatar>`, and `AssigneeScope` Staff filtering are implemented. Full RFC-5545 `RRULE` & timezone reminder semantics ([#34](https://github.com/alexflav23/kanzen/issues/34)), live APNs/FCM mobile push ([#15](https://github.com/alexflav23/kanzen/issues/15), [#23](https://github.com/alexflav23/kanzen/issues/23)), and resolved person avatar photo URLs ([#35](https://github.com/alexflav23/kanzen/issues/35)) remain open.
 
 ---
 
@@ -132,7 +134,8 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - Metrics: open/overdue tasks by property/assignee, completion rate, reminder delivery success, recurrence materialisation.
 
 ## 12. Open questions / decisions
-1. **Push provider setup** — FCM + APNs credentials/infra (lands properly with F31 Flutter); web push too?
-2. **Recurrence edit scope UX** — "this occurrence / this and future / all" (calendar-style).
-3. **External mirror** — confirm whether to build the optional Todoist/Vikunja export in v1 or defer entirely.
-4. **Notifications entity ownership** — `notifications` defined here as shared infra; confirm it's the single notification table for agent/finance/reminders too.
+
+1. **Push notification channels** ([`DEC-029`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #15`) — Deliver mobile push via APNs + FCM (`PushDeliveryWorker` in [#15](https://github.com/alexflav23/kanzen/issues/15) & [#23](https://github.com/alexflav23/kanzen/issues/23)); active web sessions receive live F48 WebSocket bell updates rather than browser Web Push.
+2. **Recurrence editing UX** ([`DEC-030`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #34`) — Completing a recurring task lazily spawns the next occurrence carrying assignee + priority today; full RFC-5545 `RRULE` and series/occurrence edit scope ship in [#34](https://github.com/alexflav23/kanzen/issues/34).
+3. **External Todoist / Vikunja mirror** ([`DEC-031`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Tasks remain 100% native in Kanzen, surfaced externally via the Flutter companion (`F31`) and signed read-only iCal feed (`GET /api/calendar/feed/{token}.ics`).
+4. **Shared `notifications` table ownership** ([`DEC-032`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `notifications` (`V2_42_0`, `V4_11_0`) is the single platform notification store across tasks, collaboration, finance, and reminders (`F34`).

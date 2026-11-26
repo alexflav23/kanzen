@@ -5,11 +5,13 @@
 | **Feature ID** | F40 |
 | **Milestone** | Wave G (Private Wealth) |
 | **Domain** | Private Wealth |
-| **Status** | spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F39 (accounting core), F42 (entities), F37 (FX); feeds F41/F43, F38 |
 | **Spec references** | GnuCash `gnc-commodity` / `gnc-pricedb` / `gnc-lot`; the implementation plan |
 
 > **Decisions:** full investment accounting — securities/commodities including illiquid/private holdings; a time-series price database (live + manual); holdings managed as typed **security accounts** in the F39 chart of accounts, entity-scoped (F42); cost-basis lot accounting (buy creates a lot; sell closes lots via FIFO or specific-identification → realised capital gains; unrealised gain from current price); dividends/distributions; corporate actions (stock splits, mergers, spin-offs) adjusting lots and holdings. Portfolio view: holdings table, allocation (by asset class / sector / currency / entity), performance (TWR/IRR), gains. **Invariant: Kanzen records investments, never executes trades** (no brokerage order, no PIS); the general ledger (F18) is hidden in the UI; investments are **Principal-private**. Money always integer minor units + ISO currency; quantity of shares as `numeric` (fractional shares); FX at transaction-date rate via F37.
+
+> **Implementation checkpoint (2026-11-26): Partial.** `securities`, `security_prices`, `StubQuoteSource` refresh seam, `investment_lots` FIFO buy/sell with realised/unrealised gains, oversell `409` guard, Wealth holdings + Record-trade UI, and Principal-only `403` enforcement are implemented. Live market/crypto quotes ([#16](https://github.com/alexflav23/kanzen/issues/16)), corporate actions, dividends/DRIP, specific-ID lots, TWR/IRR, and staleness flags ([#21](https://github.com/alexflav23/kanzen/issues/21)), CGT tax feed ([#33](https://github.com/alexflav23/kanzen/issues/33)), and multi-currency FX ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 ---
 
@@ -439,10 +441,10 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 
 ## 12. Open questions / decisions
 
-1. **Quote provider choice** (SETUP): Yahoo Finance (fragile/free) vs Alpha Vantage (key+limit) vs Tiingo vs paid feed. *(Lean: Alpha Vantage free tier for equity/ETF in dev; swap to paid feed for prod.)*
-2. **Cost-basis method scope**: FIFO default is correct for UK CGT (actual-cost is allowed for shares); specific-identification is needed for US-style tax lots. Confirm whether the household's advisors require specific-id. *(Lean: FIFO default; specific-id supported but optional.)*
-3. **Gain-term definition**: 365-day short/long is a US convention; UK CGT does not distinguish short/long term — all gains taxed at the same CGT rate. Store `term` for F38 US-facing tax reporting, but UK tax summary (F38) uses the raw gain regardless of term. *(Lean: keep `term` as a stored field; UK F38 ignores it; useful for US tax residents.)*
-4. **Live-quote frequency**: daily is sufficient for a wealth dashboard; intra-day is rarely needed and triggers API-limit issues on free tiers. *(Lean: daily close prices only.)*
-5. **Performance metric (TWR/IRR) precision**: TWR requires sub-period returns at each cashflow date; IRR requires Newton-Raphson iteration on the cashflow schedule. Both are computationally cheap at household scale. *(No open question — implement both.)*
-6. **Crypto holdings**: include in `securities` with `asset_class='crypto'`, `is_illiquid=false`; quote source = a crypto price feed (e.g. CoinGecko API — free tier). Wallet addresses are out of scope (recording-only, no on-chain integration).
-7. **Private equity / illiquid in multiple entities**: an illiquid holding held partially by the personal entity and partially by a trust — model as two separate lots in two entities, not a fractional single lot. *(Lean: confirmed.)*
+1. **Market quote provider** ([`DEC-145`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #16`) — Implement live `QuoteSource` over Tiingo / Alpha Vantage for equities/ETFs/funds and CoinGecko for crypto, plus manual valuation for `is_illiquid` holdings ([#16](https://github.com/alexflav23/kanzen/issues/16)).
+2. **Cost-basis method scope** ([`DEC-146`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — FIFO is the implemented default (`V2_50_0`), with optional specific-lot ID selection scheduled in [#21](https://github.com/alexflav23/kanzen/issues/21).
+3. **Gain `term` (`short`/`long`) handling** ([`DEC-146`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Store `term` metadata on lot closures for cross-border reporting while UK `F38` CGT uses total realised gain ([#21](https://github.com/alexflav23/kanzen/issues/21), [#33](https://github.com/alexflav23/kanzen/issues/33)).
+4. **Quote refresh cadence** ([`DEC-145`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #16`) — Fetch daily market close prices plus explicit manual "Refresh quotes" ([#16](https://github.com/alexflav23/kanzen/issues/16)), avoiding noisy intraday polling.
+5. **Performance metrics (`TWR` & `IRR`)** ([`DEC-146`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Compute both TWR (primary) and money-weighted IRR (secondary) over lot/distribution cashflows in [#21](https://github.com/alexflav23/kanzen/issues/21).
+6. **Crypto holdings boundary** ([`DEC-145`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #16`) — Model crypto in `securities` (`asset_class = 'crypto'`) priced via daily quote feed ([#16](https://github.com/alexflav23/kanzen/issues/16)) with zero on-chain wallet integration.
+7. **Multi-entity illiquid co-ownership** ([`DEC-147`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Represent co-owned illiquid/PE stakes as separate per-entity `investment_lots` scoped to each `entity_id` (`V2_50_0`).

@@ -5,11 +5,13 @@
 | **Feature ID** | F29 |
 | **Milestone** | M7 |
 | **Domain** | Platform |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F18 (ledger/derived balances), F23 (completeness), F20 (valuation), F17 (spend), and every operational domain |
 | **Spec references** | SPEC §7.1, §7.12; `input/views/dashboard.jsx`, `insights.jsx`, App. E.2/E.10 |
 
 > **Decisions (revisitable):** **folds the Dashboard into this feature** (it was previously implicit). Two surfaces: a **role-aware Dashboard** (calm at-a-glance) and **Insights** (aggregate reporting). Both are **read/aggregation** layers over every domain, **permission- and scope-filtered** (Manager sees no valuations), **native-currency** (no silent FX). Built on the structured model so the F32 NL layer can sit on top.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** 100% live-data role-gated Dashboard (web + mobile) and Insights analytics (registry health, value by category, top assets, lifetime spend, DQ flags, and 12-month approved-spend trend) are implemented in sandbox with zero mock data. Labelled display-currency FX rollups ([#37](https://github.com/alexflav23/kanzen/issues/37)) and deeper DQ anomaly detectors ([#29](https://github.com/alexflav23/kanzen/issues/29)) remain open.
 
 ## 1. Purpose & user value
 The two "zoom levels" of the whole system: the Dashboard answers "what needs me today?" in a glance; Insights answers "where did the money go, what do we own, what's it worth, what's missing?". Together they make a sprawling system feel calm and legible.
@@ -88,5 +90,8 @@ Backend (weaver+PG): aggregate correctness; **permission/scope-filtered aggregat
 ## 11. Observability & audit
 Metrics: dashboard/insights latency, MV refresh lag, widget usage. (Reads only; no audit writes beyond access logging.)
 
-## 12. Open questions
-1. Cross-currency net-worth view (§19 open — if/where/what rate). 2. Dashboard widget personalisation depth. 3. Materialised-view vs on-the-fly for large histories.
+## 12. Open questions / decisions
+
+1. **Cross-currency net-worth & spend rollups** ([`DEC-079`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #37`) — Native currency stays primary; optional `display_currency` totals use dated `F37` `fx_rates` with explicit inline rate labels alongside per-currency breakdowns ([#37](https://github.com/alexflav23/kanzen/issues/37)).
+2. **Dashboard widget customisation** ([`DEC-107`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Ship opinionated, role-calibrated Dashboard layouts (Principal, Manager, Staff) rather than drag-and-drop widget builders in M1–M4.
+3. **Materialised views vs live indexed SQL** ([`DEC-108`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Compute Dashboard and Insights metrics via live indexed SQL scoped per request by `tenant_id` and `Authorizer` ([#1](https://github.com/alexflav23/kanzen/issues/1)).

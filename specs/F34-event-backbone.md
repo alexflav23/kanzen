@@ -5,11 +5,13 @@
 | **Feature ID** | F34 |
 | **Milestone** | M0.5 (foundational; built early, consumed by everything) |
 | **Domain** | Platform |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F00 (infra); **unifies** F00 audit, F06 notifications, F11 reminders, F28 search index, F18 ledger |
 | **Spec references** | SPEC §13; mirrors Hypervolt **Pulsar** + `athena-consumer`; user request (this turn) |
 
 > **Decisions (revisitable):** every meaningful action emits a **unified, serialized domain event** via a **transactional outbox** (Postgres) → **Apache Pulsar** (mirror Hypervolt's docker-compose + consumer pattern) → independent, idempotent **consumers**. Consumers deliver **notifications/push (APNs/FCM)**, index search, post the ledger, write audit, update learned memory, and schedule reminders. **At-least-once, ordered per aggregate.** This is the single reactive spine; "notify me when someone completes a task / leaves a comment" is a subscription, not bespoke code.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Transactional `event_outbox` (`seq` cursor `V4_5_0`), in-process `Relay`, `F02`-trimmed `NotificationFanout`, Notifications page + top-bar bell, and `MailDeliveryWorker` (`V4_8_0`) + `PushDeliveryWorker` (`V4_11_0`) seams are implemented. Centralized every-write emission & retry/DLQ ([#4](https://github.com/alexflav23/kanzen/issues/4)), live SES/APNs/FCM/Pulsar adapters ([#15](https://github.com/alexflav23/kanzen/issues/15)), and quiet hours + `product.out_of_stock` list consumer ([#36](https://github.com/alexflav23/kanzen/issues/36)) remain open.
 
 ## 1. Purpose & user value
 One stream that everything reacts to. Staff get an Apple push when assigned a task; the Principal is pinged when a task is completed or commented; an out-of-stock product becomes a buy request; an approval lands instantly. Because it's unified and serialized, *any* future consumer (a new notification rule, an export, an automation) just subscribes — no feature has to know about the others.
@@ -102,5 +104,9 @@ Backend (weaver + testcontainers-PG **+ Pulsar**): transactional-outbox atomicit
 ## 11. Observability & audit
 Audit: subscription + device changes. Metrics: events/sec by type, outbox lag, publish/consume latency, consumer error/DLQ rates, push delivery success, notification read rates.
 
-## 12. Open questions
-1. **Pulsar vs lighter** (SNS/SQS or Postgres-LISTEN) — recommend **Pulsar** to mirror Hypervolt; confirm. 2. Event **schema registry** (JSON Schema/Avro for the envelope payloads) — Avro fits *here* (the stream), unlike per-record fields. 3. Per-event retention/replay policy. 4. Quiet-hours / digest batching defaults.
+## 12. Open questions / decisions
+
+1. **Event broker topology** ([`DEC-123`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #15`) — PostgreSQL `event_outbox` + `InProcessTransport` locally, paired with `RtTransport` / Apache Pulsar for multi-instance production fan-out ([#15](https://github.com/alexflav23/kanzen/issues/15)).
+2. **Envelope payload serialization** ([`DEC-124`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Versioned Circe JSONB envelopes (`Envelope` + `Events` constants); external Avro/Protobuf schema registries are an explicit non-goal for M1–M4.
+3. **Outbox retention, replay & dead-letter handling** ([`DEC-125`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #4`) — Retain published `event_outbox` rows for `seq` cursor replay/audit and add bounded `attempts`/`last_error` backoff + DLQ quarantine in [#4](https://github.com/alexflav23/kanzen/issues/4) and [#15](https://github.com/alexflav23/kanzen/issues/15).
+4. **Quiet hours & digest preferences** ([`DEC-127`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #36`) — Per-user channel preferences and property-local quiet hours (default `23:00–07:00`, queuing push/email while keeping in-app bell live) ship in [#36](https://github.com/alexflav23/kanzen/issues/36).

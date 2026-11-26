@@ -5,11 +5,13 @@
 | **Feature ID** | F39 |
 | **Milestone** | Wave G |
 | **Domain** | Private Wealth |
-| **Status** | spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F42 (entities/books), F18 (general ledger), F37 (currencies/FX), F14 (reconciliation) |
 | **Spec references** | GnuCash `Account`/`Transaction`/`Split` model; `00-master-implementation-plan.md`; SPEC §9 (finance); F18 (GL posting engine) |
 
 > **Decisions:** a GnuCash-style chart of accounts + double-entry transaction/split engine, modernised in Postgres (ADR-001). The `gl_splits` **are** the ledger — balances derive from them in the **same ACID transaction**; there is no separate ledger store. The general ledger is **hidden from the UI** (statements/registers only). Splits sum to zero (balanced or rejected). Multi-currency transactions use **trading accounts** (one per currency pair), following GnuCash's model. Corrections are **reversing entries**, never edits. The chart of accounts is **entity-scoped** (F42) so each legal/family entity has its own books. Financial-statement placement (balance sheet vs P&L) is driven by account type. The Agent may **propose** entries but never auto-commits financial/asset creation. **Kanzen never moves money.**
+
+> **Implementation checkpoint (2026-11-26): Partial.** Entity-scoped `gl_accounts`, balanced `gl_transactions` + `gl_splits` (`422`/`400` on unbalanced splits), immutable reversing entries, and Wealth → Statements (`/ledger`) COA + account registers are implemented in sandbox. Closed-period guards & hierarchical statement trees ([#21](https://github.com/alexflav23/kanzen/issues/21)), starter COA templates, placeholder/reparent guards, trading-account helpers & domain-event posting ([#32](https://github.com/alexflav23/kanzen/issues/32)), and FX reporting ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 ---
 
@@ -133,7 +135,7 @@ All endpoints return OpenAPI-documented Tapir responses. Errors: 400 (unbalanced
 
 ## 5. UI / screens & states
 
-The accounting UI surfaces under **Finance → Books** (or a dedicated **Accounting** section, TBD in F42):
+The accounting UI surfaces under **Wealth → Statements** (`/ledger`) and **Wealth → Entities** (`/entities`) (resolved in [`DEC-141`](03-decision-register.md)):
 
 **Chart of accounts screen**
 - Hierarchical tree view with expand/collapse per type group (Assets / Liabilities / Equity / Income / Expenses).
@@ -341,10 +343,10 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 
 ## 12. Open questions / decisions
 
-1. **F42 dependency ordering** — F39 depends on F42 (entities/books) for `entity_id` scoping and accounting periods. If F42 lands after F39 in the build queue, F39's entity scope should be stubbed with a single default entity until F42 is available.
-2. **Account hierarchy depth** — GnuCash supports arbitrary depth. Should Kanzen impose a maximum depth (e.g. 5 levels) for display/performance reasons, or allow unlimited nesting?
-3. **System-generated vs user-initiated accounts** — should onboarding auto-create a canonical chart of accounts (mirroring a UK/SG family-office standard) per entity, or require the Principal to build it from scratch?
-4. **Lot tracking for investments (F40)** — `gl_splits.lot_id` is reserved for cost-basis tracking (FIFO/LIFO/average cost). The full lot model is F40's domain; F39 merely reserves the column.
-5. **Balance-sheet report format** — present as a flat type-grouped list or a fully collapsible hierarchical tree that mirrors the chart of accounts? (Lean: hierarchical tree, matches the account screen.)
-6. **Trading account automation** — should the API auto-insert the trading-account splits when a multi-currency transaction is detected, or require the caller to supply all four splits explicitly? (Lean: explicit for correctness; helper endpoint to compute the trading splits given two currency amounts and the F37 rate.)
-7. **Manager income/expense register** — should a Manager be able to post expense transactions directly (e.g. enter a bill), or only read the register? (Lean: read-only register for Manager; writes via F15/F17 approval flow which calls the same GL posting path with Principal privilege.)
+1. **F42 entity dependency & UI navigation placement** ([`DEC-141`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `wealth_entities` (`V2_50_0`) scopes `gl_accounts.entity_id` directly, and UI surfaces live under **Wealth → Statements** (`/ledger`) and **Wealth → Entities** (`/entities`).
+2. **Account hierarchy nesting depth** ([`DEC-142`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #32`) — Support unbounded parent/child `gl_accounts` depth in PostgreSQL with collapsible tree rendering ([#32](https://github.com/alexflav23/kanzen/issues/32)).
+3. **Starter chart-of-accounts seeding** ([`DEC-142`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #32`) — Provide an optional canonical UK/SG family-office starter COA template on entity creation ([#32](https://github.com/alexflav23/kanzen/issues/32)).
+4. **Investment lot linkage (`lot_id`)** ([`DEC-143`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — `F40` `investment_lots` (`V2_50_0`) owns FIFO lot state and links cleanly with GL security splits ([#21](https://github.com/alexflav23/kanzen/issues/21), [#32](https://github.com/alexflav23/kanzen/issues/32)).
+5. **Balance-sheet hierarchical tree presentation** ([`DEC-143`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Render Balance Sheet accounts as a collapsible hierarchical tree mirroring `gl_accounts` ([#21](https://github.com/alexflav23/kanzen/issues/21)).
+6. **Multi-currency trading-account split helper** ([`DEC-144`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #32`) — Require balanced splits at commit and provide a trading-split calculation helper in [#32](https://github.com/alexflav23/kanzen/issues/32).
+7. **Manager GL access boundary** ([`DEC-144`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #32`) — Managers never post directly to `gl_*`; approved operational bills/expenses post via the `F15`/`F17` domain-event cookbook ([#32](https://github.com/alexflav23/kanzen/issues/32)).

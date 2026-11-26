@@ -5,11 +5,13 @@
 | **Feature ID** | F22 |
 | **Milestone** | M5 |
 | **Domain** | Assets |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04 (assets/categories/JSONB attrs) |
 | **Spec references** | SPEC §8.3, Appendix C, §19 #4/#11; `input/views/asset-detail.jsx → SpecsTab` |
 
 > **Decisions (revisitable):** typed **category templates** define the JSONB-attribute schema per vertical (validation + per-vertical UI) — values live in `assets.attributes` (F04, not EAV); ships the **8 first-build verticals** (guitar, glassware, porcelain, clothing/shoes, furniture, watch/jewellery, **art**, vehicle, App. C) and the **canonical category tree** (resolves §19 #4); **vehicles** are a vertical surfaced as a saved Inventory view. Resolves wear/use counts (§19 #11) for clothing in-template.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Eight seeded vertical `category_templates` (`V1_4_0`, `V2_31_0`, `V2_75_0`), typed JSONB validation on asset create, template-driven New Asset form + Specifications panel, and bespoke `/vehicles` showcase cards (reg plate + MOT/Tax/Insurance pills) are implemented. Richer enum/select builder editing and migration polish are tracked in [#29](https://github.com/alexflav23/kanzen/issues/29).
 
 ## 1. Purpose & user value
 Each kind of thing shows the right fields — a guitar asks for pickups and serial, a watch for movement and box-&-papers, art for edition and signature — without schema changes when a new vertical appears. The taxonomy + templates that make the registry feel bespoke per category.
@@ -107,5 +109,8 @@ Backend (weaver+PG): tree seed, template validation (required/type/enum), versio
 ## 11. Observability & audit
 Audit: template/tree CRUD. Metrics: assets per vertical, attribute completeness per template, validation failures.
 
-## 12. Open questions
-1. **Canonical tree** final shape (seed proposal in this feature). 2. Template versioning/migration UX. 3. Per-vertical event templates (ties F19).
+## 12. Open questions / decisions
+
+1. **Canonical category tree & clothing wear fields** ([`DEC-021`](03-decision-register.md), [`DEC-085`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Eight canonical verticals + sub-trees are seeded per tenant, with garment `wear_count` / `dry_cleaning_history` modelled as optional JSONB template fields on Clothing & Shoes.
+2. **Template versioning & existing-asset migration UX** ([`DEC-086`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #29`) — Increment `category_templates.version` additively while keeping existing `assets.attributes` intact and re-validating lazily on edit; enum/select field-builder UX ships in [#29](https://github.com/alexflav23/kanzen/issues/29).
+3. **Per-vertical lifecycle event templates** ([`DEC-077`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Use `F19`'s unified typed event vocabulary across all verticals.

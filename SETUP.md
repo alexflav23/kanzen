@@ -52,12 +52,12 @@ The must-haves to boot locally and stand up the first deployed environment. (Loc
 
 ## B. Per-integration inputs (by feature)
 
-### B1. Auth — Cognito + identity providers (F01)
-- **Cognito user pool** (A8) with **TOTP MFA** enforced. → SSM: `COGNITO_USER_POOL_ID`, `COGNITO_REGION`, `COGNITO_JWKS_HOST`, app client IDs.
-- **Google Workspace sign-in** — a **Google OAuth 2.0 client** (Google Cloud Console, for `kanzen.family`): **client ID + secret** + authorised redirect URIs → configured as a Cognito IdP. *(Your action.)* 🟡 F01
-- **Sign in with Apple** — Apple Developer: **Services ID, Team ID, Key ID + `.p8` private key**. *(Your action.)* 🟡 F01
-- **Passkeys / WebAuthn** — RP ID = `app.kanzen.family`; Cognito WebAuthn config. 🟡 F01
-- **Local-dev auth strategy** — dev pool vs dev-mode issuer (F00 open Q). 🟡
+### B1. Auth — Cognito + identity providers + Demo Mode (F01, `DEC-002`, `DEC-010`, `DEC-011`)
+- **Cognito user pool** (A8) with **TOTP MFA** enforced (`SRP` + `TOTP`). → SSM: `COGNITO_USER_POOL_ID`, `COGNITO_REGION`, `COGNITO_JWKS_URI`, app client IDs (`#11`).
+- **Google Workspace sign-in** — a **Google OAuth 2.0 client** (Google Cloud Console, for `kanzen.family`): **client ID + secret** + authorised redirect URIs → configured as a Cognito Hosted UI IdP (`VITE_COGNITO_HOSTED_URL`). *(Your action.)* 🟡 F01 (`#11`)
+- **Sign in with Apple** — Apple Developer: **Services ID, Team ID, Key ID + `.p8` private key** configured on the shared Cognito Hosted UI for both Web and Flutter (`DEC-011`). *(Your action.)* 🟡 F01 (`#11`, `#23`)
+- **Passkeys / WebAuthn** — explicitly dispositioned as a **post-M4 non-blocking enhancement** (`DEC-010`; native Cognito WebAuthn toggle once `#11`/`#26` are live). ⚪ post-M4
+- **Local / evaluation Demo Mode (`DEC-002`)** — resolved: `KANZEN_ENV=local` (or `KANZEN_DEMO_MODE=true`) enables `POST /api/dev/token` strictly isolated to the `'default'` sample household, coexisting cleanly alongside real Cognito/workspace accounts. Keep `KANZEN_DEMO_MODE` unset in production. 🟢
 
 ### B2. Email — SES (F01, F11)
 - Domain verification + DKIM/SPF/DMARC, production access, from-addresses (A9). 🔴/🟡
@@ -68,12 +68,12 @@ The must-haves to boot locally and stand up the first deployed environment. (Loc
 - **Calendars**: a shared household calendar + per-property calendars; provide/identify calendar IDs. 🟡 F07
 
 ### B4. LLM — Amazon Bedrock (F13, F25, F27)
-- Enable **Bedrock model access** in **eu-west-1** for **Claude** (agent + multimodal OCR) **and** an **embeddings model** (Titan Embeddings or Cohere) for learned categorisation; IAM role for the app. *(Account action — some models need an access request.)* 🟡 F13
+- Enable **Bedrock model access** in **eu-west-1** for **Claude** (agent + multimodal OCR) **and** **Amazon Titan Text Embeddings V2** (`DEC-055`) for learned categorisation & semantic search; IAM role for the app. *(Account action — some models need an access request.)* 🟡 F13/F17 (`#14`, `#17`, `#39`)
 
-### B5. Open banking — GoCardless Bank Account Data, AIS (F12)
-- Sign up for **GoCardless Bank Account Data**; create **Secret ID + Secret Key** (sandbox **and** live); set redirect URI `https://app.kanzen.family/banking/callback`; confirm commercial tier/limits for a private household. *(Your action.)* → Secrets Manager. 🟡 F12
+### B5. Open banking — GoCardless Bank Account Data, AIS (F12, `DEC-003`)
+- Sign up for **GoCardless Bank Account Data**; create **Secret ID + Secret Key** (sandbox **and** live); set redirect URI `https://app.kanzen.family/banking/callback`; confirm commercial tier/limits for a private household. *(Your action.)* → Secrets Manager. 🟡 F12 (`#13`)
 - Connects: **Amex**, **Revolut**, **Coutts**, other UK banks (read-only).
-- **Singapore** open-banking provider — **still to decide** (SGFinDex / Finverse / Brankas), separate connector. 🟡 later
+- **Singapore** open-banking — **dispositioned (`DEC-003`)**: launch uses universal CSV import + manual/statement workflow (`#13`); direct Finverse/SGFinDex connector is an explicit non-goal for M1–M4, reconsidered post-UK GoCardless launch. ⚪ post-M4
 
 ### B6. Push notifications — FCM + APNs (F06 reminders, F31 mobile)
 - **Firebase project** (FCM service account/key) + **Apple APNs auth key** (`.p8`, Key ID, Team ID). *(Your action.)* ⚪/🟡 F31; the alternative email-delivery path is also a stub until #15.
@@ -106,26 +106,25 @@ The must-haves to boot locally and stand up the first deployed environment. (Loc
 | B3b | 5 operational mailboxes | F25 | Workspace | 🟡 ☐ |
 | B3c | Calendars (household + per-property) | F07 | SSM | 🟡 ☐ |
 | B4 | Bedrock model access (Claude + embeddings) | F13/F25 | AWS console/IAM | 🟡 ☐ |
-| B5a | GoCardless BAD credentials | F12 | Secrets Manager | 🟡 ☐ |
-| B5b | Singapore OB provider (decision) | F12 | — | 🟡 ☐ |
-| B5c | **FX rate provider** (decision: ECB reference [free] vs commercial) + daily fetch | F37 currencies | Secrets Manager (if keyed) | 🟡 ☐ |
+| B5a | GoCardless BAD credentials | F12 | Secrets Manager | 🟡 ☐ (`#13`) |
+| B5b | Singapore OB provider (`DEC-003`: CSV/manual for M1–M4; Finverse/SGFinDex post-UK AIS) | F12 | — | 🟢 decided (`DEC-003`) |
+| B5c | **FX rate provider** (`DEC-134`: **ECB daily reference rates**, keyless) + daily fetch | F37 currencies | App config (`#16`) | 🟢 decided (`DEC-134`) |
 | B6 | FCM + APNs keys | F06/F31 | Secrets Manager | ⚪ ☐ |
 | B7 | 1Password vault names | finance/property | SSM/config | ⚪ ☐ |
 | B8 | Apple Developer / Google Play | F31 | — | ⚪ ☐ |
 
 ---
 
-## D. Decisions still pending from you (from the specs)
-These do not block the local sandbox, but they must be dispositioned before the
-named feature ships. The complete decision register is
-[#38](https://github.com/alexflav23/kanzen/issues/38):
-- **Singapore open-banking provider** (F12) — SGFinDex vs Finverse vs Brankas.
-- **Apple Sign in scope** (F01) — web + mobile, or iOS-only initially.
-- **Cognito local-dev strategy** (F00) — dev pool vs dev-mode issuer.
-- **Canonical category tree** (F22) — the seed taxonomy.
-- **Document hard-immutability** (F05) — app-level vs S3 Object Lock.
-- Others are tracked in each spec's "§12 Open questions."
+## D. Product & architectural decisions (resolved in `specs/03-decision-register.md`)
+Every historical open question across `F00`–`F48` has been formally dispositioned in
+[`specs/03-decision-register.md`](specs/03-decision-register.md) ([#38](https://github.com/alexflav23/kanzen/issues/38)):
+- **Singapore open-banking** (`F12`, `DEC-003`) — universal CSV import + manual/statement workflow for launch (`#13`); Finverse/SGFinDex evaluated post-UK GoCardless AIS.
+- **Apple Sign in & Passkeys** (`F01`, `DEC-010`, `DEC-011`) — Google + Apple OIDC shared on Cognito Hosted UI for Web & Flutter (`#11`, `#23`); Passkeys deferred post-M4.
+- **Cognito + local Demo Mode** (`F00`/`F01`, `DEC-002`) — Cognito `HttpJwks` + isolated `KANZEN_DEMO_MODE` (`'default'` sample tenant only).
+- **Canonical category tree & global brands** (`F04`/`F22`, `DEC-021`) — 8 canonical verticals seeded per tenant; global `brands` + tenant-scoped `brand_usage`.
+- **Document hard-immutability** (`F05`, `DEC-004`) — conditional write-once (`If-None-Match: "*"`) + S3 bucket versioning & Object Lock Governance/Compliance alignment (`#7`, `#6`).
+- **Theme language** (`F00`/`F47`, `DEC-006`) — 3-mode StyleX system (`kanzen` default, `light`, `dark`).
 
 ---
 
-*Last reconciled with the implementation checkpoint on 2026-08-12. Local development uses PostgreSQL, dev JWTs, LocalStack through the AWS SDK object-store implementation, seeded data, and in-process event transport. External-service adapters remain sandboxed as listed above. Operator inputs alone do not make the system production-ready: complete the correctness and production milestones in [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md).*
+*Last reconciled on `2026-11-26` (`d7b7ad5`). Local development binds Web `:23020`, API `:28080`, Admin `:29990`, PostgreSQL `:25432`, and LocalStack S3 `:24566`, with isolated `KANZEN_DEMO_MODE` alongside optional live Cognito config. Complete the milestones in [`specs/00-implementation-checkpoint.md`](specs/00-implementation-checkpoint.md) before production launch.*

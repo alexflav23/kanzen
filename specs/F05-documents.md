@@ -5,11 +5,13 @@
 | **Feature ID** | F05 |
 | **Milestone** | M1 |
 | **Domain** | Documents |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F02 (authz), F03 (property scope); foundation for F13 (receipts/OCR), used by F04/F19/F25 |
 | **Spec references** | SPEC §3.2, §7.7, §12; `input/views/stubs.jsx → DocumentsView`, App. E.9 |
 
 > **Decisions (this feature):** documents are **owned in-house in S3** (not Drive) — **originals immutable**, derived data versioned; polymorphic attachment to assets/transactions/properties/people/vendors; a **Principal-private subset** the Manager cannot see (§4). Receipts/invoices and the **OCR parse pipeline build on this in F13**.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Upload, within-tenant SHA-256 deduplication ([`DEC-027`](03-decision-register.md)), `household` vs `principal_private` visibility, polymorphic `document_links`, signed `/api/blobs` URLs, LocalStack S3 storage, and PDF/image previews are implemented. Production IAM/URL/Object Lock hardening ([#7](https://github.com/alexflav23/kanzen/issues/7)), encrypted blob backup ([#6](https://github.com/alexflav23/kanzen/issues/6)), OCR indexing ([#14](https://github.com/alexflav23/kanzen/issues/14), [#17](https://github.com/alexflav23/kanzen/issues/17)), attachment malware scanning ([#39](https://github.com/alexflav23/kanzen/issues/39)), and image thumbnail variants ([#28](https://github.com/alexflav23/kanzen/issues/28)) remain open.
 
 ---
 
@@ -132,8 +134,9 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - Metrics: documents by category/source, storage bytes, preview-gen success/latency, presigned-URL issuance, dedup hits.
 
 ## 12. Open questions / decisions
-1. **Hard immutability** — app-level write-once (lean) vs **S3 Object Lock (WORM)** / bucket versioning for a regulatory-grade guarantee. *(Lean: app-level + SSE now; Object Lock optional for annual snapshots, §12.5.)*
-2. **Preview generation infra** — in-backend job vs a dedicated Lambda (PDF rendering deps). 
-3. **Virus/malware scan** on upload (agent-ingested attachments especially) — add a scan step? *(Lean: yes for agent-sourced.)*
-4. **Dedup default** — auto-link identical sha256 vs always prompt.
-5. **OCR text as a `document_version`** vs living entirely in F13's parse-run model. *(Lean: F13 owns parse runs; F05 may store a plain `ocr_text` version for search.)*
+
+1. **Hard immutability & WORM storage** ([`DEC-004`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #7`) — Enforce conditional write-once (`If-None-Match: "*"`), SHA-256 verification, and zero overwrite APIs in application code, paired with S3 bucket versioning + S3 Object Lock Governance mode (and optional Compliance mode on annual snapshots in [#6](https://github.com/alexflav23/kanzen/issues/6) and [#7](https://github.com/alexflav23/kanzen/issues/7)).
+2. **Preview & thumbnail generation infrastructure** ([`DEC-025`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #28`) — Generate `small`/`medium`/`large` JPEG image variants in-process via JVM `Thumbnailator` on upload and render PDFs natively in-browser ([#28](https://github.com/alexflav23/kanzen/issues/28)).
+3. **Malware/virus scanning on uploads & email attachments** ([`DEC-026`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #39`) — Enforce strict MIME/size guards ([#10](https://github.com/alexflav23/kanzen/issues/10)) and gate inbound agent email attachments behind S3 GuardDuty Malware Protection / ClamAV verification (`email_attachments.scanned`/`safe`) in [#39](https://github.com/alexflav23/kanzen/issues/39).
+4. **SHA-256 duplicate handling** ([`DEC-027`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Auto-deduplicate matching `sha256` strictly within the caller's `tenant_id` (`TenantNoLeakIT`), returning/linking the existing tenant document without cross-tenant probing.
+5. **OCR text storage ownership** ([`DEC-028`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #14`) — `F13` owns structured versioned parse runs ([#14](https://github.com/alexflav23/kanzen/issues/14)), while plain extracted OCR text feeds `entity_documents` (`DocumentDocRenderer`) for full-corpus RAG/search ([#17](https://github.com/alexflav23/kanzen/issues/17)).

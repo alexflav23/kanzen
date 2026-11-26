@@ -5,11 +5,13 @@
 | **Feature ID** | F23 |
 | **Milestone** | M5 |
 | **Domain** | Assets |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04, F19, F20, F21, F22; surfaces in F26 (Inbox), F29 (Insights) |
 | **Spec references** | SPEC §8.9, §13; `input/views/inbox.jsx → DataQualityStream`, `assets.jsx`, App. E.3/E.5/E.10 |
 
 > **Decisions (revisitable):** a per-asset **completeness score** (0–100%) + reasons; **registry-health** aggregate; **data-quality detection** — missing photo/category/location/proof, **expensive-missing-proof**, **suspected duplicates**, **anomalies** — surfaced in the Inbox Data-quality stream, Inventory summary, asset hero, and Insights.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Per-asset completeness scoring + improvement hints (`CompletenessService`), role-trimmed registry-health bars, and idempotent `data_quality_flags` scan/resolve/dismiss on Insights are implemented. Embedding/heuristic duplicate detection, cost-outlier detectors, scheduled scans ([#29](https://github.com/alexflav23/kanzen/issues/29)), and repository tenant sweep ([#1](https://github.com/alexflav23/kanzen/issues/1)) remain open.
 
 ## 1. Purpose & user value
 Keeps the registry honest and improving — shows what's incomplete or suspicious without nagging, turning "is this archive any good?" into a number and a short to-do.
@@ -99,5 +101,9 @@ Backend (weaver+PG+pgvector): score computation + weights (Manager vs Principal)
 ## 11. Observability & audit
 Audit: flag resolve/dismiss. Metrics: overall completeness, flags by kind/severity, duplicate/anomaly precision (dismiss rate), time-to-resolve.
 
-## 12. Open questions
-1. Completeness weightings. 2. Duplicate detection method (heuristic vs embeddings — lean: both). 3. Expensive threshold per currency. 4. Anomaly sensitivity (§19 #6 inference aggressiveness).
+## 12. Open questions / decisions
+
+1. **Completeness score weightings & role trimming** ([`DEC-087`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Operational completeness weights photo, category, location, and proof document for all registry readers, adding valuation/insurance recency strictly for Principal callers ([#29](https://github.com/alexflav23/kanzen/issues/29)).
+2. **Duplicate detection method** ([`DEC-088`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #29`) — Combine normalized title/maker/serial heuristics with `pgvector` semantic similarity once [#14](https://github.com/alexflav23/kanzen/issues/14)/[#17](https://github.com/alexflav23/kanzen/issues/17) embeddings are wired ([#29](https://github.com/alexflav23/kanzen/issues/29)).
+3. **High-value missing-proof threshold** ([`DEC-082`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Flag unproved/uninsured items above `£1,500` GBP / `S$2,500` SGD (`tenant_preferences`, [#29](https://github.com/alexflav23/kanzen/issues/29)).
+4. **Anomaly detection sensitivity** ([`DEC-089`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #29`) — Flag recurring bill variance ≥`±15%` (`tenant_preferences.variance_flag_pct`) and merchant/category spend outliers ≥`+50%` over trailing median ([#29](https://github.com/alexflav23/kanzen/issues/29)).

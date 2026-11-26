@@ -5,11 +5,13 @@
 | **Feature ID** | F42 |
 | **Milestone** | Wave G (Private Wealth) |
 | **Domain** | Private Wealth |
-| **Status** | spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F02 (RBAC — entity scope dimension), F18 (general ledger), F37 (FX + base currency per entity) |
 | **Spec references** | GnuCash multi-book model (`libgnucash/engine`); the implementation plan (multi-entity/multi-book locked decisions) |
 
 > **Decisions:** `entity` is a **first-class scoping dimension** across the entire accounting core — every downstream account, transaction/split, and the general ledger posting carries an `entity_id`. Each entity (personal / trust / company / SPV / partnership) keeps its own **book/ledger**, with a **base currency** and independent **accounting periods**; year-end close seals a period and blocks further postings into it. F02 RBAC gains an **entity scope** dimension (alongside property scope): Principal-private by default; no Manager carve-out for wealth/entity data. **Consolidation** rolls child entities up to a group net worth with intercompany elimination; the elimination is a computed view, never a ledger mutation. **Circular ownership is rejected at write time.** The general ledger remains hidden in the UI (F18 invariant holds per entity). **Financial and entity creation are always proposed, never auto-committed (F27).** This feature is **foundational**: F39, F40, F41, and F43 all extend it — land F42 first in Wave G.
+
+> **Implementation checkpoint (2026-11-26): Partial.** `wealth_entities` (`V2_50_0`) multi-book CRUD, parent-entity tree, self-parent `400` guard, `/entities` management UI, and Principal-only `403` enforcement are implemented. Fractional/multi-parent `entity_ownership` `%` with deep cycle detection, `accounting_periods` close/reopen, `entity_scopes`, and intercompany eliminations ([#21](https://github.com/alexflav23/kanzen/issues/21)), multi-currency FX consolidation ([#37](https://github.com/alexflav23/kanzen/issues/37)), and repository tenant sweep ([#1](https://github.com/alexflav23/kanzen/issues/1)) remain open.
 
 ---
 
@@ -468,14 +470,9 @@ Every write is audited:
 
 ## 12. Open questions / decisions
 
-1. ~~Per-entity ledger namespace~~ — **resolved (ADR-001):** every account/transaction/split carries `entity_id`; one Postgres GL, entity-partitioned. F42 provides the entity id; F39's chart of accounts is entity-scoped.
-
-2. **Entity scope grant granularity** — current design grants a non-Principal user access to a whole entity. Should it be per-resource within an entity (e.g. operational access to an entity's bills but not its balance sheet)? Lean: whole-entity scope for now; resource-level carve-out deferred to a later F02 extension if needed.
-
-3. **Beneficial ownership reporting** — `beneficial` flag is recorded for the Principal's own records. Is there a requirement to export a beneficial ownership register (e.g. UK PSC register format)? Lean: out of scope for Wave G (Kanzen never files); deferred.
-
-4. **Period granularity** — should periods be restricted to annual (fiscal year) or can they be quarterly / monthly? Current design allows free-form labels. Lean: free-form labels with `starts_on`/`ends_on`; the UI defaults to annual but imposes no constraint.
-
-5. **Holding graph depth in the UI** — 5-level collapse is arbitrary. Real structures can be deeper. Lean: keep 5-level default; add a "show full graph" mode (paginated / zoom) as a follow-on.
-
-6. **`parent_entity_id` column vs `entity_ownership` table** — the direct-parent convenience column on `entities` is redundant with the ownership table. Risk of divergence. Lean: keep the column for simple parent/child navigation (most entities are one level deep), but `entity_ownership` is authoritative for multi-parent and pct; a migration validates consistency.
+1. **Per-entity ledger partitioning** ([`DEC-001`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Single PostgreSQL double-entry GL (`ADR-001`) partitioned cleanly by `entity_id` on `gl_accounts` and `gl_transactions`.
+2. **Entity scope grant granularity** ([`DEC-150`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Keep Private Wealth Principal-only by default and support whole-entity `entity_scopes` delegation in [#21](https://github.com/alexflav23/kanzen/issues/21) without a 3D per-resource-per-entity matrix.
+3. **Statutory beneficial-ownership (UK PSC) filing export** ([`DEC-151`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Record `beneficial` ownership flags internally ([#21](https://github.com/alexflav23/kanzen/issues/21)); statutory Companies House PSC / UBO filing formats are permanently out of scope.
+4. **Accounting-period granularity** ([`DEC-152`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Allow non-overlapping free-form dated `accounting_periods` (`starts_on`/`ends_on`, annual default) in [#21](https://github.com/alexflav23/kanzen/issues/21).
+5. **Holding-graph UI depth** ([`DEC-152`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Default to 5 visible tree levels with an "Expand full graph" toggle in [#21](https://github.com/alexflav23/kanzen/issues/21).
+6. **`parent_entity_id` vs `entity_ownership` authority** ([`DEC-152`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — `entity_ownership` (`#21`) is authoritative for multi-parent/percentage graphs while keeping `wealth_entities.parent_entity_id` synchronized as primary display parent.

@@ -5,13 +5,13 @@
 | **Feature ID** | F30 |
 | **Milestone** | M8 |
 | **Domain** | Platform |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Critical partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | all domains (exports everything), F05 (S3 originals), F18 (ledger replay) |
 | **Spec references** | SPEC §12, Appendix D; `input/views/backup.jsx`, App. E.15 |
 
 > **Decisions (revisitable):** a **first-class, self-descriptive, portable export** of the whole system (relational + S3 originals + ledger history + audit + schema/version + manifest), restorable into a fresh install **without the original codebase**; **optional `age` encryption**; **annual immutable snapshots**; **restore with dry-run** in safe dependency order; daily RDS snapshots in addition.
 
-> **Implementation checkpoint (2026-08-12): critical partial.** Manifest validation, dry-run, and replay mechanics exist, but `BackupRepo.tables` includes only five tables, excludes blobs and most domains, and is not safely tenant-scoped. Immediate isolation is tracked in [#3](https://github.com/alexflav23/kanzen/issues/3); full encrypted relational-and-blob coverage is [#6](https://github.com/alexflav23/kanzen/issues/6).
+> **Implementation checkpoint (2026-11-26): Critical partial.** Archive export, per-section SHA-256 manifest verification, tamper detection, restore dry-run, and Principal-only gating exist, but `BackupRepo.tables` currently covers only five tables, omits S3 blobs and `age` encryption, and lacks full tenant isolation. Immediate tenant-safe scoping is tracked in [#3](https://github.com/alexflav23/kanzen/issues/3), full relational+blob encrypted archives in [#6](https://github.com/alexflav23/kanzen/issues/6), and S3 Object Lock snapshots in [#7](https://github.com/alexflav23/kanzen/issues/7).
 
 ## 1. Purpose & user value
 Catastrophic-loss insurance and true data ownership — the household can take its entire estate (assets, finance, documents, ledger, audit) as one verifiable archive and rebuild from it anywhere. Backup/restore is a product feature, not a DB afterthought.
@@ -95,5 +95,9 @@ Backend (weaver+PG+S3): full export→restore **round-trip into a fresh DB** (th
 ## 11. Observability & audit
 Audit: export, snapshot, validate, restore (dry-run + full). Metrics: export size/duration, checksum failures, restore success, snapshot cadence, last-successful-export age (alert if stale).
 
-## 12. Open questions
-1. **Binaries inline vs sidecar** in the archive (§19 #2). 2. Encryption key management/escrow. 3. Selective export scope (later). 4. Ledger export = snapshot vs full replayable history (lean: both).
+## 12. Open questions / decisions
+
+1. **Archive binary packaging** ([`DEC-109`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #6`) — Stream a single self-contained tenant archive (`manifest.json` + dependency-ordered `entities/*.jsonl` + `blobs/<sha256>` originals) in [#6](https://github.com/alexflav23/kanzen/issues/6) (with immediate tenant isolation in [#3](https://github.com/alexflav23/kanzen/issues/3)).
+2. **Encryption key management & escrow** ([`DEC-110`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #6`) — Encrypt portable exports with a Principal-supplied `age` public key (private key held in Principal's 1Password vault, never stored by Kanzen) atop S3 SSE-KMS ([#6](https://github.com/alexflav23/kanzen/issues/6), [#7](https://github.com/alexflav23/kanzen/issues/7)).
+3. **Selective / partial export scope** ([`DEC-111`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — `F30` archives are complete FK-closed tenant snapshots ([#6](https://github.com/alexflav23/kanzen/issues/6)), while partial domain extracts use CSV/PDF reporting exports ([#37](https://github.com/alexflav23/kanzen/issues/37)).
+4. **Ledger backup representation** ([`DEC-112`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #6`) — Export full replayable `gl_accounts`, `gl_transactions`, and `gl_splits` history plus derived balance checksums verified on restore ([#6](https://github.com/alexflav23/kanzen/issues/6)).

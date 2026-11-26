@@ -5,11 +5,13 @@
 | **Feature ID** | F04 |
 | **Milestone** | M1 |
 | **Domain** | Assets |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (locations), F02 (authz); soft-couples F05 (media) |
 | **Spec references** | SPEC §8.1–8.3; `input/views/assets.jsx`, `asset-detail.jsx`, `collections.jsx`, App. E.5–E.7 |
 
 > **Decisions (this feature):** vertical attributes stored as a **JSONB column** on the asset (validated against typed templates from F22), **not** EAV — spec §8.3/Appendix A patched to match. Asset **photos route through the Documents store** (F05): hero photo + gallery are document links. This feature delivers the **model + Inventory list/grid + asset-detail shell + collections/tags/groups**; lifecycle/valuation/provenance/completeness/restructure arrive in F19–F24.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Unified asset create/list/detail, tracking modes (`unique`, `grouped_quantity`, `structured_set`), server-side facets, global `brands` autocomplete, hero photo, move/custody history, field-stripped valuations, collections, and peer `asset_groups` work end to end in sandbox. Long-tail tenant sweep ([#1](https://github.com/alexflav23/kanzen/issues/1)), richer cross-entity links/thumbnails ([#28](https://github.com/alexflav23/kanzen/issues/28)), and display-currency FX rollups ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 ---
 
@@ -131,7 +133,8 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - Metrics: asset count by category/property/status, filter usage, search latency.
 
 ## 12. Open questions / decisions
-1. **Canonical category tree** (SPEC §19 #4) — finalised in F22; F04 seeds the eight top-level verticals. Confirm tree shape now or defer.
-2. **`maker` denormalisation** — keep a top-level `maker` for search/cards (recommended) vs derive from JSONB per vertical.
-3. **Comments tab** — build asset comments in F04 (simple) vs defer with lifecycle. *(Lean: simple comments in F04; they're part of the audit trail.)*
-4. **Estimated-value summary before F20** — show acquisition-cost sums as a placeholder vs hide the value tiles until valuation exists. *(Lean: show acquisition sums, label clearly.)*
+
+1. **Canonical category tree & brand catalogue** ([`DEC-021`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Seed the 8 canonical top-level verticals + children as tenant-owned `categories`, paired with the global `brands` reference library and tenant-isolated `brand_usage` hot caches ([#1](https://github.com/alexflav23/kanzen/issues/1), [#22](https://github.com/alexflav23/kanzen/issues/22), [#29](https://github.com/alexflav23/kanzen/issues/29)).
+2. **Top-level `maker` column** ([`DEC-022`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Retain indexed top-level `assets.maker` for cross-vertical cards, search, and brand autocomplete alongside typed `attributes` JSONB.
+3. **Asset comments storage** ([`DEC-023`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Use the generic polymorphic `entity_comments` table (`V3_0_0`) and `<CollabPanel>` ([#28](https://github.com/alexflav23/kanzen/issues/28)) rather than an asset-only comments table.
+4. **Value summary before formal appraisals** ([`DEC-024`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Show clearly labelled per-currency acquisition-cost rollups alongside Principal-only `F20` valuation snapshots.

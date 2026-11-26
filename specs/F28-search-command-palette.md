@@ -5,11 +5,13 @@
 | **Feature ID** | F28 |
 | **Milestone** | M7 |
 | **Domain** | Platform |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04 (assets) + every domain (searchable), F02 (permission-filtered), F13 (embeddings infra/pgvector) |
 | **Spec references** | SPEC §13; `input/views/search.jsx`, App. E.16 |
 
 > **Decisions (revisitable):** a **beautiful, keyboard-first ⌘K command palette** (navigate + act) over the *whole* corpus, **plus an Advanced Search** experience — blended **full-text (Postgres tsvector) + fuzzy (trigram) + semantic (pgvector)** so natural-language-ish queries work ("watches serviced this year", "insurance documents"); **permission-filtered** results (never leak); **saved searches** + **recents**. Reuses the F13 Bedrock-embeddings + pgvector infra.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Global `⌘K` Command Palette (`CommandPalette.tsx`), PostgreSQL full-text `search_index`, strict server-side `F02` permission/scope filtering, and inline `NL-1`/`NL-2` "Ask" Q&A are implemented. `pgvector` semantic ranking, trigram typo tolerance, saved searches, and citations are tracked in [#17](https://github.com/alexflav23/kanzen/issues/17) (inline result thumbnails in [#28](https://github.com/alexflav23/kanzen/issues/28), long-tail tenant sweep in [#1](https://github.com/alexflav23/kanzen/issues/1)).
 
 ## 1. Purpose & user value
 Find anything and do anything in two keystrokes. ⌘K is the spine of the product's "quiet, fast, predictable" feel — jump to an asset, log an expense, open Triage, toggle theme — while Advanced Search answers real questions across assets, finance, documents, people and tasks, respecting exactly what each person may see.
@@ -97,5 +99,8 @@ Backend (weaver+PG+pgvector): blended ranking (keyword/fuzzy/semantic); **permis
 ## 11. Observability & audit
 Audit: saved-search CRUD; (search queries logged sans sensitive content for tuning). Metrics: palette latency, query volume, semantic-vs-keyword hit mix, zero-result rate, index lag, permission-filter drops.
 
-## 12. Open questions
-1. Embeddings scope — which entities get semantic vectors (assets/documents/transactions first?). 2. Index strategy — Postgres-only (FTS+trigram+pgvector) vs adding OpenSearch later at scale. 3. Quick-action catalog breadth. 4. NL → structured query (the F32 advanced layer) builds on this.
+## 12. Open questions / decisions
+
+1. **Semantic embeddings entity scope** ([`DEC-104`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #17`) — Generate Titan V2 `pgvector` embeddings across the four `entity_documents` groups (`asset`, `person`, `property`, `document` incl. OCR text) in [#17](https://github.com/alexflav23/kanzen/issues/17), excluding raw GL splits.
+2. **Search index datastore** ([`DEC-105`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — PostgreSQL-native `tsvector` + `pg_trgm` + `pgvector` (`search_index`, `entity_documents`); external OpenSearch/Elasticsearch is an explicit non-goal.
+3. **Quick-action catalogue & NL integration** ([`DEC-106`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Global `⌘K` combines permission-filtered navigation/create/theme actions (`kanzen`/`light`/`dark`) with inline "Ask" NL queries, adding citations and guarded action proposals in [#17](https://github.com/alexflav23/kanzen/issues/17).

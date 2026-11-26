@@ -5,13 +5,13 @@
 | **Feature ID** | F13 |
 | **Milestone** | M3 |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F05 (documents/S3), F04 (assets), F02 (authz); feeds F14 (reconciliation), F17 (expenses), F19 (asset creation); learning layer shared with F27 |
 | **Spec references** | SPEC §9.2, §10.2 (Receipt), §10.4 (learned engine), §0 (v6.3); App. E.3/E.9 |
 
 > **Decisions (v6.3, made):** OCR + line-item **extraction via Claude on Bedrock (multimodal)** → **versioned, correctable parse runs** (originals immutable, F05). **Auto-categorisation/auto-tagging is a hybrid that learns from confirmations**: deterministic vendor rules → **pgvector** nearest-neighbour over confirmed history → **Claude** for novel items, each with a **confidence**, human-in-the-loop, online-learning (no retraining). Adds **Bedrock model access (Claude + an embeddings model)** to `SETUP.md` (B4).
 
-> **Implementation checkpoint (2026-08-12): partial.** Receipt and line-item records can be read and confirmed, but there is no complete upload → OCR/extraction → confidence review workflow and no Bedrock/embedding implementation. Delivery is tracked in [#14](https://github.com/alexflav23/kanzen/issues/14); categorization learning and richer reconciliation are [#19](https://github.com/alexflav23/kanzen/issues/19).
+> **Implementation checkpoint (2026-11-26): Partial.** Receipt and brand-normalised line-item records, review confirmation, `product_id` links, and operational finance RBAC exist in sandbox. End-to-end receipt upload → Bedrock Claude multimodal OCR extraction → confidence review is tracked in [#14](https://github.com/alexflav23/kanzen/issues/14), `pgvector` `line_item_memory` categorisation learning in [#19](https://github.com/alexflav23/kanzen/issues/19), and repository tenant sweep in [#1](https://github.com/alexflav23/kanzen/issues/1).
 
 ---
 
@@ -128,8 +128,9 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 - Metrics: extraction success/confidence distribution, suggestion source mix (rule/history/claude), **suggestion acceptance rate over time** (the learning signal), per-item Bedrock cost/latency, memory size.
 
 ## 12. Open questions / decisions
-1. **Embeddings model** — Bedrock **Titan Embeddings** vs **Cohere** (dimension, cost, multilingual). 
-2. **Auto-apply confidence thresholds** — per-category defaults; how aggressive (ties to §19 #6 inference aggressiveness).
-3. **Textract** — include the pre-OCR fallback in v1 or rely on Claude multimodal alone.
-4. **Tax modelling depth** — line vs receipt-level tax; VAT/GST handling for UK/SG.
-5. **Line-item → asset automation** — proposed-only (lean) vs auto-create above confidence.
+
+1. **Bedrock embeddings model** ([`DEC-055`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #14`) — Use Amazon Titan Text Embeddings V2 (`amazon.titan-embed-text-v2:0`, 1024-dim, `eu-west-1`) for `line_item_memory` and semantic search ([#14](https://github.com/alexflav23/kanzen/issues/14), [#17](https://github.com/alexflav23/kanzen/issues/17), [#19](https://github.com/alexflav23/kanzen/issues/19)).
+2. **Auto-categorisation confidence thresholds** ([`DEC-056`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #19`) — Conservative `0.90` threshold to pre-fill/auto-confirm non-financial line-item category/tag suggestions; financial postings, expenses, bills, and asset creation remain permanently locked to human review ([#14](https://github.com/alexflav23/kanzen/issues/14), [#19](https://github.com/alexflav23/kanzen/issues/19)).
+3. **AWS Textract fallback vs Claude multimodal** ([`DEC-057`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Rely on Claude multimodal on Bedrock (`eu-west-1`) directly in [#14](https://github.com/alexflav23/kanzen/issues/14); omit a separate Textract pre-OCR pipeline unless benchmark thermal-receipt accuracy falls below 90%.
+4. **Receipt & line-item tax modelling depth** ([`DEC-058`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #14`) — Capture receipt `tax_minor` plus per-expense `deductible`, `vat_reclaimable`, and `tax_category` (`V2_35_0`) feeding `F38` reports ([#14](https://github.com/alexflav23/kanzen/issues/14), [#33](https://github.com/alexflav23/kanzen/issues/33)).
+5. **Line-item → registry asset promotion** ([`DEC-059`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Always **proposed**, never auto-created (`F27` hard lock); human confirmation is mandatory before creating an `assets` row.

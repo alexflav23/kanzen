@@ -5,11 +5,13 @@
 | **Feature ID** | F09 |
 | **Milestone** | M2 |
 | **Domain** | Operations |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (property approval scope), F02 (authz); used by F08, F11, F15, F19 |
 | **Spec references** | SPEC §7.11; `input/views/stubs.jsx → VendorsView`, App. E.13 |
 
 > **Decisions (revisitable):** vendors are businesses **or** individuals relevant to the household and to assets; **approval is property-scoped**; **NDA + insurance status carry expiry** with reminders; vendors hold **asset/service roles** (dealer, luthier, appraiser, gift recipient, borrower, restorer); an expired-insurance vendor is **blocked from new maintenance assignment** (F11).
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Vendor directory CRUD, property-scoped approval, lapsed-insurance assignment guard, and Staff property-read scoping are implemented in sandbox. Related-record history panels (maintenance visits, recurring bills, and asset provenance roles) are tracked in [#35](https://github.com/alexflav23/kanzen/issues/35).
 
 ## 1. Purpose & user value
 The trusted directory behind everything that touches the household and its assets — who services the boiler, who appraises the watches, which dealer sold the guitar — with the compliance facts (NDA, insurance, rating) that decide who's allowed to do what, where.
@@ -92,5 +94,8 @@ Backend: property-scoped selectability, insurance-expiry block, role links, soft
 ## 11. Observability & audit
 Audit: vendor CRUD, approval, compliance changes, rating. Metrics: vendors by trade/property, expiring-compliance count.
 
-## 12. Open questions
-1. Field-level sensitivity on rates/contracts (Manager vs Principal). 2. Vendor merge tooling. 3. Whether ratings are manual or derived from maintenance outcomes.
+## 12. Open questions / decisions
+
+1. **Field-level sensitivity & vendor history panels** ([`DEC-041`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #35`) — Staff read contact particulars of approved vendors for their property while commercial contract/rate notes stay Manager/Principal-only; linked maintenance/bill/asset-role history panels ship in [#35](https://github.com/alexflav23/kanzen/issues/35).
+2. **Dedicated vendor merge tooling** ([`DEC-042`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Handle rare duplicate vendor entries via soft-delete + manual reassignment rather than building a merge wizard in M1–M4.
+3. **Vendor rating source** ([`DEC-043`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `vendors.rating` (`1–5`) is a manual Principal/Manager editorial score, never auto-derived from ticket metrics.

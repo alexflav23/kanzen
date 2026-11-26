@@ -5,11 +5,13 @@
 | **Feature ID** | F41 |
 | **Milestone** | Wave G (Private Wealth) |
 | **Domain** | Private Wealth |
-| **Status** | spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F39 (accounting core — chart of accounts, double-entry splits), F42 (entities & structures — entity model, multi-book, consolidation); reads F04/F20 (illiquid assets at valuation), F12 (liquid cash/bank), F40 (investments at market), F37 (FX/display currency), F18 (general ledger) |
 | **Spec references** | GnuCash liability accounts (`libgnucash/engine/Account`); the implementation plan; SPEC §8.6 (valuation), §9 (finance) |
 
 > **Decisions:** liability accounts are **F39 chart-of-accounts entries** of type `LIABILITY` (subkinds: `mortgage` / `loan` / `credit_line` / `margin`), posting repayments to the general ledger (F18, hidden in the UI) through the F39 split engine. The **consolidated net worth** view is a **computed, not stored, snapshot** of: liquid cash (F12 balances) + investments at market (F40 prices) + illiquid assets at latest valuation (F04/F20) − total outstanding liabilities — expressed in any **display currency (F37)**, per entity (F42) or consolidated across the full structure. Snapshots are persisted for time-series. **Net worth is Principal-private** — Manager and Staff receive a hard 403 (no leak via totals, aggregates, or partial data). The agent may **propose** new liability records, never auto-commits them (F27, invariant).
+
+> **Implementation checkpoint (2026-11-26): Partial.** Per-entity and consolidated net worth (`gl_accounts` assets − liabilities + `investment_lots` at market), `net_worth_snapshots`, seeded multi-entity UHNWI book (`V2_64_0`), Wealth net-worth hero, and Principal-only `403` enforcement are implemented. Dedicated liability terms/collateral/credit-limit tracking, `F20` illiquid asset valuation pull-in, intercompany elimination, and staleness flags ([#21](https://github.com/alexflav23/kanzen/issues/21)), live quotes ([#16](https://github.com/alexflav23/kanzen/issues/16)), and display-currency FX ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 ---
 
@@ -414,14 +416,9 @@ Actors per `specs/_acceptance-conventions.md`. Each scenario is automated (§10)
 
 ## 12. Open questions / decisions
 
-1. **Display currency default.** Should the net-worth dashboard default to the Principal's profile display currency (F37), or always GBP as the household base? *(Lean: use the F37 display preference; fallback to GBP.)*
-
-2. **Snapshot frequency and retention.** Daily snapshots accumulate fast. Should snapshots older than N years be down-sampled (e.g. keep monthly beyond 2 years)? *(Lean: yes, configurable; default: daily for 2 years → monthly beyond.)*
-
-3. **Investments staleness.** F40 prices may be intraday or end-of-day. Should the net-worth snapshot flag "price data N hours old" for market instruments, analogous to the illiquid valuation staleness? *(Lean: yes, configurable threshold per asset class.)*
-
-4. **Liability import from PDF statement.** The agent (F25) could extract outstanding balance + rate from an emailed mortgage statement and propose an update to `outstanding_minor`. Is this in F41 scope or F25 scope? *(Lean: the extraction is F25; the proposed update routes through F41's `PATCH` endpoint via F27 Triage — no new feature needed.)*
-
-5. **Credit-line utilisation.** A revolving credit line has both a `limit` and a current `outstanding`. Should the schema store `credit_limit_minor` separately for utilisation-rate display? *(Lean: yes, add `credit_limit_minor bigint null` — present only for `kind = 'credit_line'`; utilisation = `outstanding / limit`.)*
-
-6. **Margin loan mark-to-market.** A margin loan's outstanding balance may be called if the collateral investment falls in value (margin call). Should F41 flag proximity to a margin call threshold? *(Lean: flag when `outstanding / collateral_market_value > configurable_ltv_threshold`; deferred to a post-Wave-G enhancement.)*
+1. **Net-worth display currency default** ([`DEC-148`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #37`) — Default to `tenant_preferences.display_currency` (fallback `GBP`, [#37](https://github.com/alexflav23/kanzen/issues/37)) with explicit FX rate-basis labels.
+2. **Snapshot retention & down-sampling** ([`DEC-148`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Retain daily `net_worth_snapshots` for 24 months and down-sample older history to month-end snapshots ([#21](https://github.com/alexflav23/kanzen/issues/21)).
+3. **Market & illiquid staleness flags** ([`DEC-149`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Flag liquid security quotes older than 30 days and illiquid `F20` valuations older than 365 days ([#21](https://github.com/alexflav23/kanzen/issues/21)).
+4. **Mortgage/loan PDF statement updates** ([`DEC-149`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Inbound statement extraction stays in `F25`/`F39` and proposes liability balance updates through `F26` Triage ([#21](https://github.com/alexflav23/kanzen/issues/21), [#39](https://github.com/alexflav23/kanzen/issues/39)).
+5. **Revolving credit-line utilisation** ([`DEC-149`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #21`) — Store nullable `credit_limit_minor` on `credit_line` liabilities to surface utilisation `%` ([#21](https://github.com/alexflav23/kanzen/issues/21)).
+6. **Intraday margin-call LTV alerting** ([`DEC-149`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Real-time margin-call LTV monitoring is excluded from M1–M4 (handled by the prime broker; reconsidered only if leveraged margin exceeds 10% of liquid portfolio).

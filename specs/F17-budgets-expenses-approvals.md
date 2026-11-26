@@ -5,11 +5,13 @@
 | **Feature ID** | F17 |
 | **Milestone** | M3 |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F03 (property), F12/F13/F14 (transactions/receipts/reconcile), F04 (assets for associated costs), F16 (payment method) |
 | **Spec references** | SPEC §9.5, §9.6; `input/views/finance.jsx` (Expenses, Budgets), App. E.8 |
 
 > **Decisions (revisitable):** **expenses** are one-off costs (logged, or derived from a receipt/transaction); **approvals** route above **£1,500 (UK) / S$2,500 (SG)** to the Principal; **associated costs** link an expense to assets (feeding lifetime cost, §9.6); **budgets** are per property + (optional) category, per year.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** One-off expenses, jurisdiction threshold routing (`£1,500` GBP / `S$2,500` SGD in `tenant_preferences`), Principal approve/reject on web & mobile, deductibility/VAT flags (`V2_35_0`), and per-property `budgets` vs actual (`V2_80_0`) are implemented. Multi-asset associated-cost splits ([#28](https://github.com/alexflav23/kanzen/issues/28)), reconciliation/income cashflow polish ([#19](https://github.com/alexflav23/kanzen/issues/19)), and tenant/audit sweeps ([#1](https://github.com/alexflav23/kanzen/issues/1), [#4](https://github.com/alexflav23/kanzen/issues/4)) remain open.
 
 ## 1. Purpose & user value
 "The expense part" — log one-off spend, route anything above the threshold to the Principal for one-tap approval, attach costs to the assets they relate to (so a watch's service shows in its lifetime cost), and watch spend against budget per property. Pairs with the recurring side (F15/F16) to complete the management layer.
@@ -116,5 +118,9 @@ Backend (weaver+PG): threshold routing per jurisdiction; polymorphic approvals; 
 ## 11. Observability & audit
 Audit: expense CRUD/submit, approval decisions, associated-cost links, budget changes. Metrics: pending approvals + ageing, approval turnaround, budget utilisation, associated cost by asset/category.
 
-## 12. Open questions
-1. **Approval delegation** (Principal away → delegate?). 2. Budget alert thresholds (e.g. 80%/100%). 3. Associated-cost allocation default (even split vs manual). 4. Whether reconciled transactions auto-create expenses or only inform budget spend.
+## 12. Open questions / decisions
+
+1. **Approval delegation while Principal is away** ([`DEC-069`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Over-threshold approvals remain strictly Principal-only (with 1-tap mobile approval in `F31`); temporary role delegation is excluded from M1–M4.
+2. **Budget utilisation alert thresholds** ([`DEC-070`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Surface amber warning at `80%` utilisation and red overspend above `100%` in Finance → Budgets.
+3. **Associated-cost multi-asset split default** ([`DEC-071`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #28`) — Default to equal integer minor-unit split across linked assets (remainder penny on first item) with editable per-asset overrides ([#28](https://github.com/alexflav23/kanzen/issues/28)).
+4. **Reconciled bank transactions vs `expenses` rows** ([`DEC-072`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Reconciled transactions do not silently spawn duplicate `expenses` rows, preserving `F14`'s single-spend guarantee.

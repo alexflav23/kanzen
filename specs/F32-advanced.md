@@ -5,11 +5,13 @@
 | **Feature ID** | F32 |
 | **Milestone** | M10 |
 | **Domain** | Platform |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F24 (restructure), F28 (search/semantic), F29 (structured model), F30 (export) |
 | **Spec references** | SPEC §17 (M10), §7.12; builds on F28/F29 |
 
 > **Decisions (revisitable):** the "depth later" milestone — **bulk onboarding of legacy collections** (beyond F24's import: assisted/AI-aided cataloguing), a **natural-language query layer** over the structured model (Claude → structured query → existing search/insights, *read-only, permission-filtered*), deeper workflow automation, and **optional Google Drive export** (export-only, per §3.2). All additive; nothing here is required for v1 success criteria.
+
+> **Implementation checkpoint (2026-11-26): Partial.** `⌘K` "Ask" natural-language Q&A (`NL-1` structured intents + `NL-2` 4-group `entity_documents` RAG over assets, people, properties, and documents) and the `IntentParser` seam are implemented for Principal in sandbox. Scoped multi-role NL, live Bedrock `IntentParser`, OCR body indexing, citations, and guarded NL action proposals ([#17](https://github.com/alexflav23/kanzen/issues/17)), bulk collection onboarding ([#30](https://github.com/alexflav23/kanzen/issues/30)), and Google Drive export ([#27](https://github.com/alexflav23/kanzen/issues/27)) remain open.
 
 ## 1. Purpose & user value
 The polish and scale features once the core is solid: get a whole existing collection in fast (photo-batch + AI cataloguing), ask the registry questions in plain English ("what did we spend on the watches last year, and what's uninsured?"), automate more of the routine, and optionally mirror documents to Drive for reach.
@@ -86,5 +88,9 @@ Backend (weaver+PG; Bedrock mocked): NL→structured-query translation + **schem
 ## 11. Observability & audit
 Audit: bulk-onboarding confirmations, Drive exports. Metrics: NL query volume + interpretation accuracy/correction rate, bulk-onboarding throughput, Drive export usage. `nl_query_log` for tuning.
 
-## 12. Open questions
-1. NL guardrails (schema-validate every generated query; deny-by-default). 2. Bulk-onboarding AI cataloguing depth. 3. Drive export scope (full archive vs selected docs). 4. Whether NL graduates from "advanced" to a core surface once trusted.
+## 12. Open questions / decisions
+
+1. **Natural-language query guardrails & multi-role scoping** ([`DEC-116`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #17`) — Parse prompts strictly into a closed schema-validated `Intent` ADT executed through `Authorizer` + `tenant_id` (never LLM-generated SQL); any write intent creates a human-confirmed proposal ([#17](https://github.com/alexflav23/kanzen/issues/17)).
+2. **Bulk-onboarding AI cataloguing depth** ([`DEC-117`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #30`) — Batch photo/CSV imports populate editable draft rows (`asset_import_batches`) via `F13` extraction for explicit human confirmation ([#30](https://github.com/alexflav23/kanzen/issues/30)).
+3. **Google Drive export boundary** ([`DEC-118`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #27`) — Drive is strictly export/read-reach (`WorkspaceAuth` mirror of selected docs or backup archives in [#27](https://github.com/alexflav23/kanzen/issues/27)); S3 remains the sole authoritative document store (`F05`).
+4. **Graduation of NL query to core UX** ([`DEC-119`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Graduated into global `⌘K` "Ask" (`CommandPalette.tsx`), with Bedrock/citation completion in [#17](https://github.com/alexflav23/kanzen/issues/17).

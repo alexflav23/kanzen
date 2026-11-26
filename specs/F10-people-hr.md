@@ -5,11 +5,13 @@
 | **Feature ID** | F10 |
 | **Milestone** | M2 |
 | **Domain** | Operations |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F01 (users), F03 (property), F02 (authz); uses F11 (reminders), F07 (leave → calendar) |
 | **Spec references** | SPEC §7.10; `input/views/stubs.jsx → PeopleView`, App. E.13 |
 
 > **Decisions (revisitable):** a staff **Person/EmploymentRecord** may link to a login **User** (F01) — Marcia and Siti are both; **work-permit/visa & review dates carry expiry reminders**; **leave** creates calendar events (F07); **payroll is external** (reference only — no payroll engine).
+
+> **Implementation checkpoint (2026-11-26): Partial.** Household roster, compliance/work-permit countdowns, Staff own-record scoping, and rich Person detail (`V2_84_0`: contract dates, permit number, emergency contacts, payroll ref, HR documents) are implemented. Leave request→approve→calendar workflow, offboarding user deactivation, and Principal-private HR document subset are tracked in [#20](https://github.com/alexflav23/kanzen/issues/20) (avatar photo URL resolution in [#35](https://github.com/alexflav23/kanzen/issues/35)).
 
 ## 1. Purpose & user value
 The household team's HR record — roles, jurisdictions, contracts, key dates, leave, reviews, emergency contacts and documents — with proactive reminders so a work permit (Siti's) or review never lapses unnoticed.
@@ -86,5 +88,8 @@ Backend: expiry-reminder registration, leave→calendar, own-record scoping, off
 ## 11. Observability & audit
 Audit: record CRUD, leave decisions, offboarding, document access. Metrics: expiring permits/reviews, leave balance, headcount by property.
 
-## 12. Open questions
-1. Leave entitlement/balance tracking depth for v1. 2. Jurisdiction-specific compliance fields. 3. Whether to integrate the payroll bureau beyond a reference later.
+## 12. Open questions / decisions
+
+1. **Leave entitlement & balance depth** ([`DEC-044`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #20`) — Ship leave request → approve/reject → calendar event + annual days-taken summary in [#20](https://github.com/alexflav23/kanzen/issues/20); statutory accrual/holiday-pay calculations remain in the external payroll bureau.
+2. **Jurisdiction-specific compliance fields** ([`DEC-045`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Model UK/SG compliance via `employment_records` core columns (`jurisdiction`, `contract_type`, `work_permit_no`, `permit_expiry`, `review_due`, `emergency_contacts` in `V2_84_0`) plus `F33` custom fields.
+3. **External payroll bureau integration** ([`DEC-046`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Store `payroll_ref` reference only; Kanzen never calculates payroll, issues payslips, or disburses salaries.

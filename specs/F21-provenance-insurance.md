@@ -5,11 +5,13 @@
 | **Feature ID** | F21 |
 | **Milestone** | M5 |
 | **Domain** | Assets |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F04 (assets), F05 (docs), F09 (parties), F20 (insured value), F11 (expiry reminders) |
 | **Spec references** | SPEC §8.7; `input/views/asset-detail.jsx → ProvenanceTab`, App. E.6 |
 
 > **Decisions (revisitable):** four panels — **warranty** (provider/dates/terms/docs), **provenance** (source/dealer/auction/prior-owner/restoration via party links), **authenticity** (serial/reference/box-&-papers/signed/certificates), **insurance** (insured flag/policy/insured-value/last-valuation/coverage docs). Insurance + insured value are **Principal-private**; warranty/provenance/authenticity are operational. Warranty/appraisal expiry → F11 reminders.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** `asset_warranties` (operational write), Principal-private `asset_insurance`, and `<ProvenanceParties>` (`asset_parties` roles: `maker`, `restorer`, `appraiser`, `prior_owner`, `dealer`, `insurer` in `V2_74_0`) are implemented. Renewal/expiry reminder automation ([#31](https://github.com/alexflav23/kanzen/issues/31)) and rich attachment/snapshot cross-linking ([#28](https://github.com/alexflav23/kanzen/issues/28)) remain open.
 
 ## 1. Purpose & user value
 The trust dossier for high-value assets — proof of what it is, where it came from, that it's genuine, that it's covered, and what's guaranteed. Drives the "expensive asset missing proof/warranty/insurance" flags (F23) and insurance schedules.
@@ -99,5 +101,8 @@ Backend (weaver+PG): warranty/insurance CRUD, expiry-reminder registration, miss
 ## 11. Observability & audit
 Audit: warranty/insurance/provenance/authenticity changes. Metrics: insured %, expiring warranties/policies, assets missing proof.
 
-## 12. Open questions
-1. "Expensive" threshold for missing-proof flags. 2. Warranty transfer on disposal. 3. Insurer integration (data only — no carrier API, per non-goals).
+## 12. Open questions / decisions
+
+1. **"Expensive" asset threshold for missing-proof flags** ([`DEC-082`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Reuse the household materiality threshold (`£1,500` GBP / `S$2,500` SGD, aligned with `tenant_preferences`), with deeper `F23` rule tuning in [#29](https://github.com/alexflav23/kanzen/issues/29).
+2. **Warranty handling on asset disposal** ([`DEC-083`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Keep `asset_warranties` attached to `sold`/`gifted` assets for historical provenance while suppressing future expiry reminders on non-`owned` assets ([#31](https://github.com/alexflav23/kanzen/issues/31)).
+3. **Direct insurance-carrier API integration** ([`DEC-084`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Store policy metadata, insured values, and schedule exports (`#37`) only; carrier underwriting/claims APIs are permanently out of scope.

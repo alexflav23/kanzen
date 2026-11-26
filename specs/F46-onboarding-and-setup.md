@@ -1,6 +1,6 @@
 # F46 — Onboarding & setup flow
 
-**Status**: 🟡 Implemented (sandbox), production-blocked — updated 2026-08-12. Tenant signup, the `tenant_setup` state machine, wizard, verification capability, and dashboard banner exist. Production use depends on completing multi-tenant isolation ([#1](https://github.com/alexflav23/kanzen/issues/1)–[#3](https://github.com/alexflav23/kanzen/issues/3)), live Workspace integration [#12](https://github.com/alexflav23/kanzen/issues/12), and principal provisioning [#11](https://github.com/alexflav23/kanzen/issues/11).
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Public `POST /api/tenants`, `tenant_setup` wizard (`/onboard`), HMAC email verification (`/verify`) via `Mailer`/`outbound_emails`, Dashboard `SetupBanner`, and coexistence with isolated local `KANZEN_DEMO_MODE` ([`DEC-002`](03-decision-register.md)) work end to end in sandbox. Production readiness requires [#1](https://github.com/alexflav23/kanzen/issues/1)–[#3](https://github.com/alexflav23/kanzen/issues/3), Cognito bootstrap ([#11](https://github.com/alexflav23/kanzen/issues/11)), live Workspace ([#12](https://github.com/alexflav23/kanzen/issues/12)), live SES ([#15](https://github.com/alexflav23/kanzen/issues/15)), and staging rehearsal ([#26](https://github.com/alexflav23/kanzen/issues/26)).
 
 **Reads as**: a wizard backed by a `tenant_setup` state machine; designed so a tenant can break off mid-flow and resume, and so the Dashboard banner tells them exactly what's next.
 
@@ -126,3 +126,8 @@ The **Kanzen operator** has already provisioned:
 - Per-step billing prompts. Plan upgrade flows live separately under `tenants.plan`.
 - A "delete my tenant" flow. Operator tooling only for now.
 - Importing existing data (CSV / Asset registry / contacts). Optional follow-up — F46.1.
+
+## 11. Open questions / decisions
+
+1. **Cognito signup provisioning & Demo Mode isolation** ([`DEC-002`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #11`) — Pair Cognito user/tenant claim provisioning ([#11](https://github.com/alexflav23/kanzen/issues/11)) with isolated `KANZEN_DEMO_MODE` (`'default'` tenant only) so local evaluation and real workspace creation coexist cleanly.
+2. **Self-service tenant deletion & SaaS billing flows** ([`DEC-158`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Keep tenant archival/deletion operator-controlled and exclude SaaS billing/checkout flows (`tenants.plan` is informational metadata only).

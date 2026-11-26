@@ -1,6 +1,6 @@
 # F48 — Realtime pipeline (websocket + chat substrate)
 
-**Status**: 🟡 Implemented (sandbox) — updated 2026-08-12. Authenticated WebSockets, replay, authorization filtering, presence, client reconnection, and several live consumers exist. Fan-out is in-process and is not reliable across multiple backend instances; durable production transport is tracked in [#15](https://github.com/alexflav23/kanzen/issues/15).
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Authenticated WebSocket endpoint (`GET /api/ws`), server-side `RealtimeFilter` authz/tenant gate, `event_outbox.seq` cursor reconnect replay (`V4_5_0`), live entity viewer presence, `/chat` DM/group chat, and swappable `RtTransport` seam are implemented in sandbox. Multi-instance Apache Pulsar transport is tracked in [#15](https://github.com/alexflav23/kanzen/issues/15).
 
 **Reads as**: a single websocket carrying typed, authz-filtered domain events; consumers on the client invalidate TanStack Query caches and re-render. No new sync model — the events flowing through F34 *are* the realtime stream.
 
@@ -191,3 +191,8 @@ For pure DM-style 1:1 / N:N chat (not tied to a domain entity), we open a new `e
 - A reconnect after a network hiccup resumes from the last seen cursor with no data loss.
 - The notifications bell pings the recipient on `comment_mentioned` instantly.
 - Authz filter has its own no-leak IT and is exercised in CI.
+
+## 11. Open questions / decisions
+
+1. **Single-node vs multi-instance WebSocket transport** ([`DEC-123`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #15`) — Use `event_outbox.seq` + `InProcessTransport` (`fs2.Topic`) locally and wire `PulsarTransport` behind `RtTransport` for horizontal multi-node scale in [#15](https://github.com/alexflav23/kanzen/issues/15).
+2. **CRDT co-editing, WebRTC & client-side E2EE** ([`DEC-160`](03-decision-register.md), `2026-11-26 — Explicit Non-Goal`) — Comments and chats remain sequential server-authorized records so `F02` RBAC, `F28` search, and `F30` backup work uniformly; CRDTs, WebRTC voice/video, and E2EE are explicit non-goals.

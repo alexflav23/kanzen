@@ -5,11 +5,13 @@
 | **Feature ID** | F14 |
 | **Milestone** | M3 |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F12 (transactions), F13 (receipts); feeds F17 (expenses), F18 (ledger) |
 | **Spec references** | SPEC §9.3; `input/views/inbox.jsx → ReconciliationStream`, App. E.3/E.8 |
 
 > **Decisions (revisitable):** match **bank transactions ↔ receipts** with N:M support, partial payments, splits, refunds/reversals, **transfer detection**; **states** unmatched/suggested/matched/partially_matched/split/ignored/transfer/refund/superseded; suggestions carry **confidence** (amount+date+merchant proximity + rules; embeddings/Claude optional); **corrections are events, history never mutated**.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Heuristic candidate ranking (exact minor-unit amount, currency, merchant normalisation), one-click human confirmation, single-spend `409 Conflict` guard, and Finance → Reconcile UI are implemented. Partial/split settlements, N:M allocations, internal transfers, and refund reversals are tracked in [#19](https://github.com/alexflav23/kanzen/issues/19).
 
 ## 1. Purpose & user value
 Tie the money that left the account to the evidence of what it bought — so spend is provable, assets trace to receipts, and the ledger is trustworthy. The unmatched/suggested queue lives in the Inbox; confirmations are one click.
@@ -89,5 +91,8 @@ Backend (weaver+PG): cardinality + partial allocation math; transfer/refund dete
 ## 11. Observability & audit
 Audit: match create/confirm/reject/supersede, split, transfer/refund/ignore marks. Metrics: unmatched backlog, auto-suggest acceptance rate, time-to-reconcile, transfer/refund counts.
 
-## 12. Open questions
-1. Suggestion model depth — heuristic only vs add embeddings/Claude fuzzy matching. 2. Auto-match confidence threshold (financial → conservative). 3. Amount/date tolerance defaults.
+## 12. Open questions / decisions
+
+1. **Match-suggestion ranking model** ([`DEC-060`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #19`) — Deterministic amount + booking-date window + currency + normalized merchant heuristics (`ReconciliationRepo`), enriched by confirmed merchant history in [#19](https://github.com/alexflav23/kanzen/issues/19) without per-pair LLM calls.
+2. **Auto-match threshold** ([`DEC-061`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Zero silent auto-match: all candidate matches land in `suggested` and require explicit one-click human confirmation (`AC5`).
+3. **Amount & booking-date tolerances** ([`DEC-062`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Default to exact minor-unit amount in matching currency within ±5 booking days; cross-currency, split, and refund tolerances ship in [#19](https://github.com/alexflav23/kanzen/issues/19).

@@ -5,11 +5,13 @@
 | **Feature ID** | F33 |
 | **Milestone** | M1.5 (cross-cutting; usable as entities land) |
 | **Domain** | Platform |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Implemented (sandbox)** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F02 (authz); generalises F04 (asset attributes/tags/categories) + F22 (templates) across all entities |
 | **Spec references** | SPEC §8.3 (JSONB attributes), §8.1 (categories/tags), guiding principle "trunk + freehand"; user request (this turn) |
 
 > **Decisions (revisitable):** every extensible object has a **mandatory typed "trunk"** (its core columns, defined in its feature spec) **plus freehand extensibility**: an **`attributes jsonb`** for ad-hoc/custom fields, **polymorphic tags**, and attachment to **user-definable taxonomies** (multiple infinite category trees, not just the asset one). Optional **templates** add typing/validation per entity-type or taxonomy node; unknown keys are always allowed (flagged for data-quality). **Mechanism = JSONB + Postgres trees** (not EAV, not Avro). Applies to **assets, vendors, list items/products, people, properties, documents**.
+
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Typed `custom_field_definitions` (`sensitive` flag stripping), polymorphic `tags`/`entity_tags`, unbounded `taxonomies`/`taxonomy_nodes`, `/customization` management UI, and `<TagChips>` are implemented in sandbox. Enum-option editor, taxonomy node reorder/delete guards, freehand→template DQ nudges ([#29](https://github.com/alexflav23/kanzen/issues/29)), and long-tail tenant sweep ([#1](https://github.com/alexflav23/kanzen/issues/1)) remain open.
 
 ## 1. Purpose & user value
 "If we didn't think of it, you can still add it." A consistent way to extend any object — define a custom field on a vendor, tag anything, spin up a new taxonomy ("Wine", "Art movements", "Cleaning products") and categorise infinitely — without a schema change or an engineer. The trunk keeps the system coherent; the freehand keeps it from ever boxing you in.
@@ -108,5 +110,8 @@ Backend (weaver+PG): polymorphic tags + taxonomy links; infinite-tree CRUD + rep
 ## 11. Observability & audit
 Audit: taxonomy/node, template, custom-field-definition CRUD; tag/link changes. Metrics: taxonomies/nodes count, custom fields per entity-type, unknown-key rate (promotion candidates), tag usage.
 
-## 12. Open questions
-1. Which entities get `attributes`/tags/taxonomies in v1 (assets ✅ + vendors + products/list-items confirmed; people/properties/documents — confirm). 2. How aggressively to nudge "promote freehand → template field" (F23). 3. Whether non-Principal roles may create taxonomies/tags or only use them.
+## 12. Open questions / decisions
+
+1. **First-class extensible entity types** ([`DEC-120`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Support custom fields, tags, and taxonomy links across `asset`, `vendor`, `product`/`list_item`, `person`, `property`, and `document` (`V2_6_0`, `V2_43_0`, [#29](https://github.com/alexflav23/kanzen/issues/29)).
+2. **Freehand JSONB → template promotion nudge** ([`DEC-121`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #29`) — Surface a passive low-severity `F23` suggestion when an untemplated JSONB key appears on ≥3 records of the same entity type ([#29](https://github.com/alexflav23/kanzen/issues/29)).
+3. **Taxonomy & tag authorship permissions** ([`DEC-122`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `taxonomies` and `custom_field_definitions` require Principal (`admin`/`write`), while both Managers and Principals create operational `tags` and apply links.

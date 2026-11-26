@@ -5,11 +5,13 @@
 | **Feature ID** | F31 |
 | **Milestone** | M9 |
 | **Domain** | Mobile |
-| **Status** | **Partial / implemented sandbox client.** Six API-backed screens, dev/persona session flow, role-trimmed tabs, and approve/reject/confirm writes exist; 17 tests and clean analysis were verified locally on 2026-08-12. Hosted Cognito, camera/OCR capture, offline queue, APNs/FCM, deep links, device testing, and authoritative CI remain #11/#14/#15/#23/#8. |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F00 (shell/design), F01 (auth), and the read/confirm APIs of the domains it surfaces |
 | **Spec references** | SPEC §14 (one API, two clients), §16.8; `input/views/mobile.jsx`, App. E.18 |
 
 > **Decisions (revisitable):** a **capture-and-on-the-go** Flutter app (not the full management surface) sharing the one backend API; **hand-written service layer** (no generated client, per the Hyperstore-aligned decision); design-language parity (tokens mirrored, light/dark); bottom tab bar **Home · Triage · Bibles · Money · Search**; **push** via FCM/APNs.
+
+> **Implementation checkpoint (2026-11-26): Partial.** Handwritten Dart `ApiClient`/`KanzenApi` layer, session persistence, role-trimmed bottom navigation, six live API-backed screens, Triage/Money write actions, `CaptureSource` seam, and 17 widget/unit tests are implemented. Unified CI gate ([#8](https://github.com/alexflav23/kanzen/issues/8)), hosted Cognito sign-in ([#11](https://github.com/alexflav23/kanzen/issues/11)), native camera→S3→OCR capture ([#14](https://github.com/alexflav23/kanzen/issues/14), [#23](https://github.com/alexflav23/kanzen/issues/23)), APNs/FCM push ([#15](https://github.com/alexflav23/kanzen/issues/15), [#23](https://github.com/alexflav23/kanzen/issues/23)), and offline capture outbox + deep links ([#23](https://github.com/alexflav23/kanzen/issues/23)) remain open.
 
 ## 1. Purpose & user value
 The household on the move: snap a receipt or asset photo, log a quick event, check a Bible, confirm an agent proposal, approve an expense, search — all in seconds, in the same calm design language as the web.
@@ -96,5 +98,9 @@ Flutter widget/integration tests (capture, Triage confirm, approvals, offline qu
 ## 11. Observability & audit
 Backend audit covers actions (same path); mobile: crash/analytics (Sentry), push delivery/open, capture success, offline-sync metrics.
 
-## 12. Open questions
-1. **Mobile CI/device signing** within the GitHub workflow. 2. Offline scope (capture-only vs broader). 3. Android in v1 or iOS-first. 4. Generated-vs-handwritten Dart client (the current implementation is handwritten). Decisions are owned by #23/#38.
+## 12. Open questions / decisions
+
+1. **Mobile CI & iOS/Android code signing** ([`DEC-009`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #8`) — Gate PRs with `flutter analyze` + `flutter test` in the main GitHub Actions workflow ([#8](https://github.com/alexflav23/kanzen/issues/8)), adding macOS / Fastlane signing for TestFlight & Play distribution in [#23](https://github.com/alexflav23/kanzen/issues/23).
+2. **Offline capability scope** ([`DEC-113`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #23`) — Implement a durable local offline capture outbox (photos, receipts, quick notes with idempotency keys) + cached last-seen read views in [#23](https://github.com/alexflav23/kanzen/issues/23), avoiding full bidirectional DB sync.
+3. **OS rollout priority** ([`DEC-114`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #23`) — Single Flutter codebase in CI for both platforms, prioritizing iOS (TestFlight + APNs) first and Android (FCM) second within [#23](https://github.com/alexflav23/kanzen/issues/23).
+4. **Handwritten Dart client vs OpenAPI codegen** ([`DEC-115`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Keep the handwritten typed Dart `ApiClient` + `KanzenApi` + models (`mobile/lib/api/`).

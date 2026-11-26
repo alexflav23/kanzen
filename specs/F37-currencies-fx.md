@@ -5,11 +5,13 @@
 | **Feature ID** | F37 |
 | **Milestone** | M3 — **foundational**, lands **with F12** (bank ingestion) |
 | **Domain** | Finance |
-| **Status** | ✅ spec complete |
+| **Status** | ✅ Spec written — **Partial** (reconciled 2026-11-26; see [`00-implementation-checkpoint.md`](00-implementation-checkpoint.md)) |
 | **Depends on** | F12 (transactions), F17 (expenses/budgets), F20 (valuation), F29 (rollups); resolves SPEC §19 #8 |
 | **Spec references** | SPEC §13 (currency), §19 #8 (cross-currency rollups); user request (this turn) |
 
 > **Decisions (revisitable):** a **foundational** capability. **Native amounts stay the truth** (minor units + ISO currency, never mutated); a single **reporting/base currency** (default **GBP**, configurable) lets everything roll up coherently. The core requirement: **every transaction converts at the daily FX rate on its own transaction date** — so unified-currency reporting is **historically accurate**, not re-stated at today's rate. The **rate-at-date is captured at ingestion** (with F12) and stored permanently. Daily-granularity rates; weekends/holidays → nearest-prior. Conversions are **explicit + labelled** ("≈ £X at 22 May rate") with a per-currency breakdown always available. **Pluggable provider** (default **ECB daily reference rates** — free; triangulate non-EUR pairs via EUR). Approval **thresholds stay per-jurisdiction native** (£1,500 / S$2,500 — not converted). This **resolves §19 #8**.
+
+> **Implementation checkpoint (2026-11-26): Partial.** ISO `currencies`, `fx_rates`, ingestion-time rate capture (`fx_rate_to_base` never restated), EUR-triangulated conversion with inline rate labels, `FxRateSource` / `StubFxRates` refresh seam, and `tenant_preferences.display_currency` (`V4_13_0`) are implemented. Live daily ECB rate ingestion/backfill ([#16](https://github.com/alexflav23/kanzen/issues/16)) and the interactive display-currency selector + cross-surface wealth/insights rollups ([#37](https://github.com/alexflav23/kanzen/issues/37)) remain open.
 
 > **Foundational timing:** the base currency, the FX-rate source, the daily-snapshot job, and rate-at-date capture stand up **with F12** (bank ingestion) — not bolted on later — and the snapshot job **backfills history** so older transactions can be converted accurately too.
 
@@ -95,5 +97,9 @@ Backend (weaver+PG; FX provider mocked): rate snapshot fetch + storage; rate-at-
 ## 11. Observability & audit
 Audit: display-currency + active-currency changes. Metrics: rate-fetch success/lag, currencies in use, conversion volume, missing-rate incidents.
 
-## 12. Open questions
-1. **FX provider** (ECB free vs commercial) — a SETUP decision. 2. **Base currency** (GBP default?). 3. Latest-vs-as-of default for aggregate views. 4. Whether to ever show converted ledger figures (lean: no — ledger stays per-currency).
+## 12. Open questions / decisions
+
+1. **FX rate provider** ([`DEC-134`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #16`) — Use European Central Bank (ECB) daily reference rates as primary `FxRateSource` ([#16](https://github.com/alexflav23/kanzen/issues/16)), with commercial fallback only if non-ECB exotic currencies are added.
+2. **Household base & display currency defaults** ([`DEC-135`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Base currency defaults to `GBP` and `tenant_preferences.display_currency` defaults to `'native'` (`V4_13_0`), with interactive web selector wired in [#37](https://github.com/alexflav23/kanzen/issues/37).
+3. **Historical vs latest FX rate basis** ([`DEC-136`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #37`) — Convert historical flows (transactions, expenses) at their `booked_at` rate and point-in-time net-worth/balance-sheet views at the `as_of` / period-end rate, always labelled inline ([#37](https://github.com/alexflav23/kanzen/issues/37)).
+4. **Converted figures vs raw general ledger** ([`DEC-137`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `gl_accounts` and `gl_splits` remain strictly in native commodities (`ADR-001`); FX translation is a read-only presentation overlay ([#37](https://github.com/alexflav23/kanzen/issues/37)).

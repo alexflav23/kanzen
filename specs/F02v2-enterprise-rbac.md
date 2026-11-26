@@ -1,12 +1,6 @@
 # F02 v2 — Enterprise RBAC (cohesive)
 
-> **Implementation status (2026-08-12): implemented sandbox, not a production
-> guarantee.** The catalogue, composable grants, roles/teams, builder APIs/UI, and
-> compatibility path exist. Complete endpoint/row/tenant enforcement and the
-> no-leak matrix remain [#1](https://github.com/alexflav23/kanzen/issues/1) and
-> [#2](https://github.com/alexflav23/kanzen/issues/2); unresolved policy choices are
-> [#38](https://github.com/alexflav23/kanzen/issues/38). “Complete” headings below
-> describe the historical sandbox slices.
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Action catalogue (`authz.Actions`), `permission_sets`, `permission_set_grants`, role inheritance, nested `teams`, effective-permissions preview, and the Settings → Permissions Builder UI are implemented in sandbox (`V2_71_0`, `V2_72_0`, `V4_12_0`). Complete repository-level tenant scoping, the exhaustive cross-tenant no-leak matrix, and centralized mutation auditing are tracked in [#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), and [#4](https://github.com/alexflav23/kanzen/issues/4). “Complete” headings below describe the historical sandbox slices.
 
 Revises F02 from object-level RBAC into a HubSpot-grade authorization system, built **cohesively** (one
 feature, landed as coherent non-breaking increments — never a half-migrated state). Confirmed scope:
@@ -138,3 +132,8 @@ weaver: catalogue completeness (every gated action in the registry), Authorizer 
 inheritance + teams + scope), deny-paths per action, legacy-bridge equivalence, scope (own/property/team).
 web: builder unit + Playwright (create a set → role → team → assign → effective preview) + a11y; the
 regression gate (full suite + axe/audit light&dark) every slice.
+
+## Open questions / decisions
+
+1. **Multi-tenancy isolation & RBAC table ownership** ([`DEC-005`](03-decision-register.md), [`DEC-157`](03-decision-register.md), `2026-11-26 — Decided — Scheduled in #1`) — System starter roles/permission sets remain protected baseline templates while custom roles, teams, grants, and assignments are strictly tenant-isolated via parameterized `tenant_id` predicates ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2)).
+2. **Composable multi-role, property-scope & per-request evaluation** ([`DEC-013`](03-decision-register.md), [`DEC-014`](03-decision-register.md), [`DEC-015`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — `Authz.forUser` evaluates primary + `user_roles` + ancestor `team_roles` + `parent_role` inheritance + `permission_set_grants` + `permission_rules.property_ids` per request with explicit-deny precedence; mutation audit completeness closes in [#4](https://github.com/alexflav23/kanzen/issues/4).

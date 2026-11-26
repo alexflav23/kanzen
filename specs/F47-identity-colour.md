@@ -1,6 +1,6 @@
 # F47 — Identity colour (a person *is* their colour)
 
-**Status**: ✔️ Implemented (sandbox) — updated 2026-08-12. Persistence, self-service update API, web picker, shared palette, avatar rendering, and component tests exist. This status does not imply the application as a whole is production-ready.
+> **Implementation checkpoint (2026-11-26): Implemented (sandbox).** Implemented end to end (`V3_9_0` `users.colour`, deterministic 12-hue hash default, WCAG AA contrast validation on `PATCH /api/me/colour`, profile `ColourPicker`, and `<Avatar>` / `<PersonAvatar>` glow rings across `kanzen`, `light`, and `dark` StyleX themes). Tracked in checkpoint maintenance ([#5](https://github.com/alexflav23/kanzen/issues/5)).
 
 **Reads as**: each person picks a colour on their profile; that colour becomes a **rounded glow ring** around their avatar everywhere they appear; by looking at the glow you know who it is.
 
@@ -74,3 +74,8 @@ A "Profile → Colour" section on the People-detail page (the existing `/people/
 - Per-tenant *theme* customisation (different from per-user colour). Tenants get the warm-paper theme; identity colours overlay it.
 - Animated identity (pulse on @mention etc.). Could be added later if useful; not now.
 - Custom colour migration across themes — the same hex is reused with theme-specific alpha; OKLCH-based theme adaptation is overkill for ~12 users per tenant.
+
+## 8. Open questions / decisions
+
+1. **Identity colour persistence & contrast rules** ([`DEC-159`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Store colour on `users.colour` (`V3_9_0`) with 12-hue deterministic defaults and server-validated WCAG AA contrast.
+2. **Interaction with platform theme modes** ([`DEC-006`](03-decision-register.md), `2026-11-26 — Decided & Implemented`) — Per-user identity glow rings overlay the 3-mode platform theme system (`kanzen` obsidian/champagne-gold default, `light` warm paper, `dark` midnight slate).
