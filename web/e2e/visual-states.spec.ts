@@ -43,7 +43,7 @@ test.describe("Visual baselines, representative states, modal keyboard contract 
 
     // 2) Loading state + 3) Error state via a single stateful route interceptor on /api/vendors
     let vendorMode: "hold" | "error" | "pass" = "hold";
-    let releaseHold: (() => void) | null = null;
+    let releaseHold = (): void => {};
     await page.route("**/api/vendors*", async (route) => {
       if (vendorMode === "hold") {
         await new Promise<void>((resolve) => {
@@ -70,7 +70,7 @@ test.describe("Visual baselines, representative states, modal keyboard contract 
     await page.goto("/vendors");
     await expect(page.getByTestId("state-loading")).toBeVisible();
     await expect(page).toHaveScreenshot("state-loading-vendors.png", { fullPage: false });
-    releaseHold?.();
+    releaseHold();
     await expect(page.getByTestId("state-empty")).toBeVisible();
 
     vendorMode = "error";
