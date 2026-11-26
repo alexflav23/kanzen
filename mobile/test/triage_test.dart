@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'support.dart';
 
 /// F31 capture-first — Triage lists the agent's proposed actions (GET
 /// /api/agent/actions), marks financial/asset items for Review (F27), and
-/// confirm/reject hit the real endpoints. The Capture FAB opens the capture seam.
+/// confirm/reject hit the real endpoints. The Capture FAB opens CaptureScreen.
 void main() {
   testWidgets(
       'lists proposals, flags financial ones for Review, confirm removes one',
@@ -41,7 +41,9 @@ void main() {
     expect(find.text('Ocado · grocery delivery'), findsNothing);
   });
 
-  testWidgets('the Capture FAB opens the capture seam', (tester) async {
+  testWidgets(
+      'the Capture FAB opens CaptureScreen with Receipt/Document/Asset modes',
+      (tester) async {
     final session = mockSession(
         router: (req) =>
             req.url.path == '/api/agent/actions' ? <Object?>[] : null);
@@ -51,10 +53,13 @@ void main() {
     expect(find.text('All clear — nothing to triage.'), findsOneWidget);
     await tester.tap(find.widgetWithText(FloatingActionButton, 'Capture'));
     await tester.pumpAndSettle();
-    // The sandbox capture sheet explains the device flow.
-    expect(find.text('Got it'), findsOneWidget);
-    expect(
-        find.textContaining('camera uploads the photo to S3'), findsOneWidget);
+
+    expect(find.text('New Capture'), findsOneWidget);
+    expect(find.text('Receipt'), findsWidgets);
+    expect(find.text('Document'), findsOneWidget);
+    expect(find.text('Asset / Vehicle Photo'), findsOneWidget);
+    expect(find.text('Take Photo'), findsOneWidget);
+    expect(find.text('Choose File'), findsOneWidget);
   });
 }
 

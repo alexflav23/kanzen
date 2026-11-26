@@ -13,6 +13,10 @@ dependencies:
   http: ^1.2.0
   # Local persistence of the Cognito/dev JWT across launches.
   shared_preferences: ^2.2.0
+  # Deterministic SHA-256 content & PKCE S256 hashing.
+  crypto: ^3.0.3
+  # Pure-Dart AES-256-GCM authenticated encryption for offline capture queue.
+  cryptography: ^2.7.0
 
 dev_dependencies:
   flutter_test:

@@ -1,14 +1,21 @@
 import 'package:flutter/material.dart';
 import '../api/models.dart';
+import '../capture/capture_source.dart';
 import '../state/session.dart';
 import '../theme.dart';
 import '../widgets/async_view.dart';
 import '../widgets/pill.dart';
 
 /// Mirrors web Dashboard.tsx — the greeting + live foundation stats (GET /api/dashboard),
-/// scope-filtered server-side (Staff see no assets; Manager sees no registry assets).
+/// scope-filtered server-side (Staff see no assets; Manager sees no registry assets),
+/// plus a quick-capture entry point reachable directly from the app shell.
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  final CaptureSource capture;
+  const DashboardScreen({
+    super.key,
+    this.capture = const ScreenCaptureSource(),
+  });
+
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
@@ -26,11 +33,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
       child: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          Row(children: [
-            const Pill('Foundation', tone: PillTone.accent),
-            const SizedBox(width: 8),
-            if (me != null) Pill(me.role),
-          ]),
+          Row(
+            children: [
+              const Pill('Foundation', tone: PillTone.accent),
+              const SizedBox(width: 8),
+              if (me != null) Pill(me.role),
+              const Spacer(),
+              OutlinedButton.icon(
+                key: const Key('shell-quick-capture-button'),
+                onPressed: () => widget.capture.capture(context),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: K.accent,
+                  side: const BorderSide(color: K.line),
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.camera_alt_outlined, size: 16),
+                label: const Text('Capture'),
+              ),
+            ],
+          ),
           const SizedBox(height: 16),
           const Text('Good morning.',
               style: TextStyle(

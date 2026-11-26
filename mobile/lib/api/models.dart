@@ -84,7 +84,7 @@ class Summary {
       );
 }
 
-/// F03 — property list card (GET /api/properties).
+/// F03 — property list/detail card (GET /api/properties, GET /api/properties/:id).
 class Property {
   final String id;
   final String name;
@@ -98,16 +98,16 @@ class Property {
         j['id'] as String,
         j['name'] as String,
         _str(j['jurisdiction']),
-        j['currency'] as String,
-        j['status'] as String,
-        _int(j['rooms']),
-        _int(j['assets']),
-        _int(j['bills']),
-        _int(j['vendors']),
+        (j['currency'] as String?) ?? 'GBP',
+        (j['status'] as String?) ?? 'active',
+        _intN(j['rooms']) ?? 0,
+        _intN(j['assets']) ?? 0,
+        _intN(j['bills']) ?? 0,
+        _intN(j['vendors']) ?? 0,
       );
 }
 
-/// F04 — asset list card (GET /api/assets).
+/// F04 — asset list/detail card (GET /api/assets, GET /api/assets/:id).
 class Asset {
   final String id;
   final String title;
@@ -189,5 +189,115 @@ class AgentAction {
         _str(j['category']),
         _str(j['subject']),
         (j['locked'] as bool?) ?? false,
+      );
+}
+
+/// F05 — immutable document metadata returned by POST /api/documents.
+class DocumentRecord {
+  final String id;
+  final String name;
+  final String category;
+  final String? sha256;
+  final bool deduped;
+
+  const DocumentRecord({
+    required this.id,
+    required this.name,
+    required this.category,
+    required this.sha256,
+    required this.deduped,
+  });
+
+  factory DocumentRecord.fromUploadJson(Map<String, dynamic> j) {
+    final doc = j['document'] is Map<String, dynamic>
+        ? j['document'] as Map<String, dynamic>
+        : j;
+    return DocumentRecord(
+      id: doc['id'] as String,
+      name: (doc['name'] as String?) ?? '',
+      category: (doc['category'] as String?) ?? 'document',
+      sha256: _str(doc['sha256']),
+      deduped: (j['deduped'] as bool?) ?? false,
+    );
+  }
+}
+
+/// F13 — receipt creation result returned by POST /api/receipts.
+class ReceiptRecord {
+  final String id;
+  final String kind;
+  final String? merchant;
+  final int? totalMinor;
+  final String? currency;
+  final String status;
+
+  const ReceiptRecord({
+    required this.id,
+    required this.kind,
+    required this.merchant,
+    required this.totalMinor,
+    required this.currency,
+    required this.status,
+  });
+
+  factory ReceiptRecord.fromJson(Map<String, dynamic> j) {
+    final r = j['receipt'] is Map<String, dynamic>
+        ? j['receipt'] as Map<String, dynamic>
+        : j;
+    return ReceiptRecord(
+      id: r['id'] as String,
+      kind: (r['kind'] as String?) ?? 'receipt',
+      merchant: _str(r['merchant']),
+      totalMinor: _intN(r['totalMinor']),
+      currency: _str(r['currency']),
+      status: (r['status'] as String?) ?? 'proposed',
+    );
+  }
+}
+
+/// F06 — a household task surfaced via `/tasks` deep links.
+class TaskItem {
+  final String id;
+  final String title;
+  final String status;
+  final String? dueDate;
+  final String? propertyId;
+
+  const TaskItem({
+    required this.id,
+    required this.title,
+    required this.status,
+    this.dueDate,
+    this.propertyId,
+  });
+
+  factory TaskItem.fromJson(Map<String, dynamic> j) => TaskItem(
+        id: j['id'] as String,
+        title: (j['title'] as String?) ?? 'Task',
+        status: (j['status'] as String?) ?? 'open',
+        dueDate: _str(j['dueDate']),
+        propertyId: _str(j['propertyId']),
+      );
+}
+
+/// F34 — registered push notification device (`POST /api/notifications/devices`).
+class RegisteredDevice {
+  final String id;
+  final String platform;
+  final String token;
+  final String? lastSeenAt;
+
+  const RegisteredDevice({
+    required this.id,
+    required this.platform,
+    required this.token,
+    this.lastSeenAt,
+  });
+
+  factory RegisteredDevice.fromJson(Map<String, dynamic> j) => RegisteredDevice(
+        id: (j['id'] as String?) ?? (j['token'] as String),
+        platform: (j['platform'] as String?) ?? 'apns',
+        token: j['token'] as String,
+        lastSeenAt: _str(j['lastSeenAt']),
       );
 }

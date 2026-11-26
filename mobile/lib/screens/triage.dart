@@ -9,13 +9,14 @@ import '../widgets/async_view.dart';
 import '../widgets/pill.dart';
 
 /// F31 capture-first — the Triage screen is the mobile app's reason to exist:
-/// capture on the go (the prominent FAB → [CaptureSource]) and review the agent's
-/// proposed actions (GET /api/agent/actions). Financial/asset items are marked
-/// "Review" and require an explicit confirm — never auto-committed (F27).
+/// capture on the go (the prominent FAB → [CaptureSource] / [CaptureScreen]) and
+/// review the agent's proposed actions (GET /api/agent/actions). Financial/asset
+/// items are marked "Review" and require an explicit confirm — never
+/// auto-committed (F27).
 class TriageScreen extends StatefulWidget {
-  /// Injectable so widget tests can drive capture without a camera/sheet.
+  /// Injectable so widget tests can drive capture directly.
   final CaptureSource capture;
-  const TriageScreen({super.key, this.capture = const StubCaptureSource()});
+  const TriageScreen({super.key, this.capture = const ScreenCaptureSource()});
   @override
   State<TriageScreen> createState() => _TriageScreenState();
 }
