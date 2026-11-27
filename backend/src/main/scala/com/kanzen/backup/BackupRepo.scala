@@ -133,10 +133,13 @@ object BackupRepo {
     "receipt_line_items",
     "receipt_parse_runs",
     "merchant_category_hints",
+    "category_rules",
     "product_purchase_events",
     "replenishment_suggestions",
     "reconciliation_matches",
     "match_members",
+    "transaction_splits",
+    "transaction_links",
     "ledger_accounts",
     "ledger_posting_groups",
     "ledger_postings",
@@ -188,7 +191,26 @@ object BackupRepo {
     "drive_exports" -> List("document_id" -> "documents"),
     "email_classification_runs" -> List("thread_id" -> "email_threads", "message_id" -> "email_messages"),
     "bank_connections" -> List("account_id" -> "financial_accounts"),
-    "bank_transactions" -> List("account_id" -> "financial_accounts"),
+    "bank_transactions" -> List("account_id" -> "financial_accounts", "category_id" -> "categories"),
+    "category_rules" -> List(
+      "category_id" -> "categories",
+      "last_tx_id" -> "bank_transactions",
+      "updated_by" -> "users"
+    ),
+    "reconciliation_matches" -> List("counterparty_tx_id" -> "bank_transactions"),
+    "transaction_splits" -> List(
+      "bank_transaction_id" -> "bank_transactions",
+      "category_id" -> "categories",
+      "property_id" -> "properties",
+      "expense_id" -> "expenses",
+      "bill_payment_id" -> "bill_payments"
+    ),
+    "transaction_links" -> List(
+      "primary_tx_id" -> "bank_transactions",
+      "counterparty_tx_id" -> "bank_transactions",
+      "expense_id" -> "expenses",
+      "created_by" -> "users"
+    ),
     "bills" -> List("property_id" -> "properties"),
     "expenses" -> List("property_id" -> "properties", "category_id" -> "categories"),
     "tasks" -> List("project_id" -> "task_projects"),

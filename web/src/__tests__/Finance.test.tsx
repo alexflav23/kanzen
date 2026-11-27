@@ -21,8 +21,34 @@ const h = vi.hoisted(() => {
 
 vi.mock("../services/finance", () => ({
   listBills: async () => [
-    { id: "b1", payee: "Thames Water", amountMinor: 14500, currency: "GBP", varianceFlag: false, propertyId: "p1", category: "utilities" },
-    { id: "b2", payee: "British Gas", amountMinor: 22000, currency: "GBP", varianceFlag: true, propertyId: "p1", category: "utilities" },
+    {
+      id: "b1",
+      payee: "Thames Water",
+      amountMinor: 14500,
+      currency: "GBP",
+      varianceFlag: false,
+      propertyId: "p1",
+      category: "utilities",
+      frequency: "monthly",
+      nextDueOn: "2026-12-10",
+      reminderLeadDays: 5,
+      autoPay: false,
+      status: "active",
+    },
+    {
+      id: "b2",
+      payee: "British Gas",
+      amountMinor: 22000,
+      currency: "GBP",
+      varianceFlag: true,
+      propertyId: "p1",
+      category: "utilities",
+      frequency: "quarterly",
+      nextDueOn: "2026-12-20",
+      reminderLeadDays: 7,
+      autoPay: true,
+      status: "active",
+    },
   ],
   createBill: vi.fn(async (req: { payee: string; amountMinor: number; currency: string; propertyId: string | null; category: string | null }) => ({
     id: "bNew",
@@ -32,6 +58,67 @@ vi.mock("../services/finance", () => ({
     varianceFlag: false,
     propertyId: req.propertyId,
     category: req.category,
+  })),
+  updateBill: vi.fn(async (id: string, req: { payee?: string; expectedAmountMinor?: number; currency?: string; applyScope: string; status?: string }) => ({
+    bill: {
+      id,
+      payee: req.payee ?? "Thames Water",
+      amountMinor: req.expectedAmountMinor ?? 14500,
+      currency: req.currency ?? "GBP",
+      varianceFlag: false,
+      propertyId: "p1",
+      category: "utilities",
+      frequency: "monthly",
+      nextDueOn: "2026-12-10",
+      reminderLeadDays: 5,
+      autoPay: false,
+      status: req.status ?? "active",
+    },
+    applyScope: req.applyScope,
+    affectedPendingPayments: req.applyScope === "include_pending" ? 1 : 0,
+    baselineRecalibrated: true,
+  })),
+  skipBillCycle: vi.fn(async (id: string, applyScope: string) => ({
+    bill: {
+      id,
+      payee: "Thames Water",
+      amountMinor: 14500,
+      currency: "GBP",
+      varianceFlag: false,
+      propertyId: "p1",
+      category: "utilities",
+      frequency: "monthly",
+      nextDueOn: "2027-01-10",
+      reminderLeadDays: 5,
+      autoPay: false,
+      status: "active",
+    },
+    applyScope,
+    affectedPendingPayments: 0,
+    baselineRecalibrated: false,
+  })),
+  listFinanceReminders: vi.fn(async () => [
+    {
+      id: "rem1",
+      reminderKey: "bill:b1:due",
+      title: "Bill due: Thames Water (GBP 145.00)",
+      startOn: "2026-12-10",
+      timezone: "Europe/London",
+      category: "bill",
+      source: "bill",
+      linkedEntityType: "bill",
+      linkedEntityId: "b1",
+      propertyId: "p1",
+      isOverdueInPropertyTz: false,
+    },
+  ]),
+  syncFinanceReminders: vi.fn(async () => ({
+    billRemindersActive: 4,
+    billRemindersRemoved: 0,
+    assetRemindersActive: 3,
+    assetRemindersRemoved: 0,
+    deduplicatedMaintenanceCount: 1,
+    deduplicatedManualEventCount: 1,
   })),
   listPayments: async () => [],
   markPaid: vi.fn(),
@@ -186,6 +273,147 @@ vi.mock("../services/finance", () => ({
     parsed: rows.length,
     inserted: rows.length,
   })),
+  getRichSuggestions: vi.fn(async () => [
+    {
+      txn: {
+        id: "t1",
+        bookedOn: "2026-05-10",
+        amountMinor: 184000,
+        currency: "GBP",
+        description: "Hudson Sandler Ltd",
+        merchant: "Hudson Sandler",
+        direction: "debit",
+        reconciliationState: "unmatched",
+        classification: "standard",
+        allocatedMinor: 0,
+        remainingMinor: 184000,
+        categoryLabel: null,
+      },
+      candidates: [
+        {
+          receiptId: "r1",
+          merchant: "Hudson Sandler",
+          totalMinor: 184000,
+          currency: "GBP",
+          score: 100,
+          reasons: ["amount matches exactly", "merchant matches", "same currency"],
+        },
+      ],
+      categorySuggestion: {
+        categoryId: null,
+        categoryLabel: "Professional Services",
+        confidence: 86,
+        ruleKind: "learned_merchant_rule",
+        matchedPattern: "Hudson Sandler",
+        confirmationCount: 4,
+        explanation: "Matched 4 prior confirmed categorizations of 'HUDSON SANDLER' -> Professional Services in this workspace",
+      },
+      billCandidates: [],
+      transferCandidates: [],
+      refundCandidates: [],
+    },
+    {
+      txn: {
+        id: "t2",
+        bookedOn: "2026-05-12",
+        amountMinor: 9999,
+        currency: "GBP",
+        description: "Unknown",
+        merchant: null,
+        direction: "credit",
+        reconciliationState: "unmatched",
+        classification: "standard",
+        allocatedMinor: 0,
+        remainingMinor: 9999,
+        categoryLabel: null,
+      },
+      candidates: [],
+      categorySuggestion: null,
+      billCandidates: [],
+      transferCandidates: [],
+      refundCandidates: [],
+    },
+  ]),
+  getReconciliationOverview: vi.fn(async (_t: string | null, accountId: string) => ({
+    accountId,
+    transactions: [
+      {
+        id: "tSplit1",
+        accountId,
+        providerTxId: "sp1",
+        bookedOn: "2026-05-09",
+        amountMinor: 10000,
+        currency: "GBP",
+        direction: "debit",
+        description: "Fortnum & Mason",
+        merchant: "Fortnum & Mason",
+        reconciliationState: "reconciled",
+        classification: "split",
+        categoryId: null,
+        categoryLabel: null,
+        allocatedMinor: 10000,
+        remainingMinor: 0,
+      },
+    ],
+    splits: [],
+    links: [],
+    rules: [],
+    rollup: [
+      {
+        currency: "GBP",
+        grossInflowMinor: 610000,
+        grossOutflowMinor: 294000,
+        internalTransferInMinor: 100000,
+        internalTransferOutMinor: 100000,
+        refundOffsetMinor: 10000,
+        netIncomeMinor: 500000,
+        netSpendMinor: 184000,
+      },
+    ],
+  })),
+  splitTransaction: vi.fn(async (_t: string | null, txId: string, lines: unknown[]) => ({
+    txId,
+    reconciliationState: "reconciled",
+    classification: "split",
+    splits: lines,
+  })),
+  recombineTransaction: vi.fn(async (_t: string | null, txId: string) => ({
+    txId,
+    reconciliationState: "unmatched",
+    classification: "standard",
+    allocatedMinor: 0,
+    remainingMinor: 10000,
+  })),
+  createRefundLink: vi.fn(async () => ({ id: "lnkRef1" })),
+  createTransferLink: vi.fn(async () => ({ id: "lnkXfer1" })),
+  allocateReconciliationMatch: vi.fn(async () => ({
+    matchId: "mAlloc1",
+    matchKind: "many_to_one",
+    txnState: "reconciled",
+    txnAllocatedMinor: 184000,
+    txnRemainingMinor: 0,
+    targets: [],
+  })),
+  categorizeTransaction: vi.fn(async (_t: string | null, req: { txnId: string; categoryLabel: string }) => ({
+    txnId: req.txnId,
+    rule: {
+      id: "rule1",
+      tenantId: "ten1",
+      patternKind: "merchant",
+      normalizedPattern: "hudson sandler",
+      displayPattern: "Hudson Sandler",
+      categoryId: null,
+      categoryLabel: req.categoryLabel,
+      confirmationCount: 5,
+      correctionCount: 0,
+      lastTxId: req.txnId,
+      updatedBy: "u1",
+      updatedAt: "2026-11-26T18:00:00Z",
+    },
+    wasCorrection: false,
+    previousCategory: null,
+    explanation: `Matched 5 prior confirmed categorizations of 'HUDSON SANDLER' -> ${req.categoryLabel} in this workspace`,
+  })),
 }));
 
 vi.mock("../services/bank", () => ({
@@ -193,16 +421,7 @@ vi.mock("../services/bank", () => ({
   listTransactions: async () => [
     { id: "t1", providerTxId: "p1", bookedOn: "2026-05-10", amountMinor: 4200, currency: "GBP", direction: "debit", description: "Waitrose", merchant: "Waitrose", reconciliationState: "unmatched" },
   ],
-  getSuggestions: async () => [
-    {
-      txn: { id: "t1", bookedOn: "2026-05-10", amountMinor: 184000, currency: "GBP", description: "Hudson Sandler Ltd", merchant: "Hudson Sandler" },
-      candidates: [{ receiptId: "r1", merchant: "Hudson Sandler", totalMinor: 184000, currency: "GBP", score: 100, reasons: ["amount matches exactly", "merchant matches", "same currency"] }],
-    },
-    {
-      txn: { id: "t2", bookedOn: "2026-05-12", amountMinor: 9999, currency: "GBP", description: "Unknown", merchant: null },
-      candidates: [],
-    },
-  ],
+  getSuggestions: async () => [],
   matchTxn: vi.fn(async () => ({ matchId: "m1", state: "matched" })),
   syncAccount: vi.fn(async () => ({ parsed: 5, inserted: 5 })),
 }));
@@ -278,6 +497,9 @@ vi.mock("../services/fx", () => ({
 import { Finance } from "../pages/Finance";
 import {
   createBill,
+  updateBill,
+  skipBillCycle,
+  syncFinanceReminders,
   submitExpense,
   createMethod,
   schedulePayment,
@@ -286,6 +508,11 @@ import {
   disconnectBankAccount,
   previewBankCsv,
   commitBankCsv,
+  splitTransaction,
+  recombineTransaction,
+  createTransferLink,
+  createRefundLink,
+  categorizeTransaction,
 } from "../services/finance";
 import { updateReceipt, reparseReceipt, postReceiptExpense } from "../services/receipts";
 import { refreshFxRates, setFxOverride } from "../services/fx";
@@ -304,6 +531,7 @@ beforeEach(() => {
   ];
   h.connStatus = "disconnected";
   localStorage.setItem("kanzen.token", "t");
+  vi.clearAllMocks();
 });
 
 describe("Finance", () => {
@@ -321,6 +549,46 @@ describe("Finance", () => {
         "t",
       ),
     );
+  });
+
+  it("#31 — edits a recurring bill with include_pending scope, shows variance recalibration hint, skips cycle, and syncs reminders", async () => {
+    renderFinance();
+    await screen.findAllByTestId("bill-row");
+
+    // Sync bill & vehicle reminders
+    fireEvent.click(screen.getByTestId("sync-reminders-btn"));
+    await waitFor(() => expect(syncFinanceReminders).toHaveBeenCalledWith("t", 7));
+    expect(await screen.findByTestId("reminders-sync-summary")).toHaveTextContent(/4 bill \/ 3 vehicle & asset/);
+    expect(screen.getByTestId("view-calendar-link")).toHaveAttribute("href", "/calendar");
+
+    // Open BillEditorModal on Thames Water
+    fireEvent.click(screen.getByTestId("edit-bill-b1"));
+    const modal = await screen.findByTestId("bill-editor-modal");
+    expect(within(modal).getByTestId("bill-calendar-deeplink")).toHaveAttribute("href", "/calendar?category=bill&billId=b1");
+
+    fireEvent.change(within(modal).getByLabelText("Expected amount"), { target: { value: "165.00" } });
+    expect(within(modal).getByTestId("variance-recalibration-hint")).toHaveTextContent(/recalibrates the ±15% variance baseline/);
+
+    fireEvent.click(within(modal).getByDisplayValue("include_pending"));
+    fireEvent.click(within(modal).getByTestId("save-bill-edits-btn"));
+
+    await waitFor(() =>
+      expect(updateBill).toHaveBeenCalledWith(
+        "b1",
+        expect.objectContaining({
+          expectedAmountMinor: 16500,
+          applyScope: "include_pending",
+          status: "active",
+        }),
+        "t",
+      ),
+    );
+
+    // Reopen and skip next cycle
+    fireEvent.click(screen.getByTestId("edit-bill-b1"));
+    const modal2 = await screen.findByTestId("bill-editor-modal");
+    fireEvent.click(within(modal2).getByTestId("bill-skip-cycle-btn"));
+    await waitFor(() => expect(skipBillCycle).toHaveBeenCalledWith("b1", "future_only", "t"));
   });
 
   it("submits a manual expense; an over-threshold amount is flagged as routing to the Principal", async () => {
@@ -454,6 +722,91 @@ describe("Finance", () => {
     expect(screen.getByText(/amount matches exactly/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Confirm match/ })).toBeInTheDocument();
     expect(screen.getByText(/review and link a receipt manually/)).toBeInTheDocument();
+  });
+
+  it("#19 — ReconciliationPanel supports explainable category confirm/correct, conserved splits & recombine, transfers, and refunds", async () => {
+    renderFinance();
+    await screen.findByText("Recurring schedule · 2");
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile" }));
+
+    // Zero-double-counting rollup bar
+    const rollup = await screen.findByTestId("cashflow-rollup-bar");
+    expect(rollup).toHaveTextContent(/transfers excluded/);
+    expect(rollup).toHaveTextContent(/refunds offset/);
+
+    // Explainable category chip -> Confirm & Correct
+    const catChip = await screen.findByTestId("category-suggestion-chip");
+    expect(catChip).toHaveTextContent(/Matched 4 prior confirmed categorizations/);
+    fireEvent.click(screen.getByTestId("confirm-category-t1"));
+    await waitFor(() =>
+      expect(categorizeTransaction).toHaveBeenCalledWith(
+        "t",
+        expect.objectContaining({ txnId: "t1", categoryLabel: "Professional Services" }),
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("correct-category-t1"));
+    const corrBox = await screen.findByTestId("category-correction-box");
+    fireEvent.change(within(corrBox).getByLabelText("Corrected category"), { target: { value: "Travel" } });
+    fireEvent.click(within(corrBox).getByTestId("save-category-correction-btn"));
+    await waitFor(() =>
+      expect(categorizeTransaction).toHaveBeenCalledWith(
+        "t",
+        expect.objectContaining({ txnId: "t1", categoryLabel: "Travel" }),
+      ),
+    );
+
+    // Split modal enforces conservation before enabling submit
+    fireEvent.click(screen.getByTestId("split-btn-t1"));
+    const splitModal = await screen.findByTestId("split-tx-modal");
+    expect(within(splitModal).getByTestId("split-conservation-status")).toHaveTextContent(/Conserved/);
+    fireEvent.change(within(splitModal).getByLabelText("Split 1 amount"), { target: { value: "100.00" } });
+    expect(within(splitModal).getByTestId("confirm-split-btn")).toBeDisabled();
+    fireEvent.change(within(splitModal).getByLabelText("Split 2 amount"), { target: { value: "1740.00" } });
+    expect(within(splitModal).getByTestId("confirm-split-btn")).not.toBeDisabled();
+    fireEvent.click(within(splitModal).getByTestId("confirm-split-btn"));
+    await waitFor(() =>
+      expect(splitTransaction).toHaveBeenCalledWith(
+        "t",
+        "t1",
+        expect.arrayContaining([
+          expect.objectContaining({ amountMinor: 10000 }),
+          expect.objectContaining({ amountMinor: 174000 }),
+        ]),
+      ),
+    );
+
+    // Recombine existing split transaction
+    fireEvent.click(await screen.findByTestId("recombine-btn-tSplit1"));
+    await waitFor(() => expect(recombineTransaction).toHaveBeenCalledWith("t", "tSplit1"));
+
+    // Mark internal transfer
+    fireEvent.click(screen.getByTestId("transfer-btn-t1"));
+    const xferModal = await screen.findByTestId("transfer-link-modal");
+    fireEvent.change(within(xferModal).getByLabelText("Counterparty transaction ID"), {
+      target: { value: "tx-other-acct-1" },
+    });
+    fireEvent.click(within(xferModal).getByTestId("confirm-transfer-btn"));
+    await waitFor(() =>
+      expect(createTransferLink).toHaveBeenCalledWith(
+        "t",
+        expect.objectContaining({ outflowTxId: "t1", inflowTxId: "tx-other-acct-1" }),
+      ),
+    );
+
+    // Link refund on inflow credit transaction t2
+    fireEvent.click(screen.getByTestId("refund-btn-t2"));
+    const refModal = await screen.findByTestId("refund-link-modal");
+    fireEvent.change(within(refModal).getByLabelText("Original outflow transaction ID"), {
+      target: { value: "tx-orig-debit-1" },
+    });
+    fireEvent.click(within(refModal).getByTestId("confirm-refund-btn"));
+    await waitFor(() =>
+      expect(createRefundLink).toHaveBeenCalledWith(
+        "t",
+        expect.objectContaining({ refundTxId: "t2", counterpartyTxId: "tx-orig-debit-1", amountMinor: 9999 }),
+      ),
+    );
   });
 
   it("#14 — Receipts tab + ReceiptReviewDrawer surfaces low-confidence badges, parse-run history, edits, re-parse, and posts to Expense", async () => {

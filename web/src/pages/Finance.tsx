@@ -5,7 +5,7 @@ import { colors, radius } from "../styles/tokens.stylex";
 import { Card, CardHeader, CardTitle } from "../components/Card";
 import { Pill } from "../components/Pill";
 import { Bar } from "../components/Bar";
-import { Check, X, Plus, Trash } from "../components/icons";
+import { Calendar as CalendarIcon, Check, Edit, Plus, Refresh, Trash, X } from "../components/icons";
 import { fmtMoney } from "../data/money";
 import { useAuth } from "../state/AuthContext";
 import { Loading, EmptyState, ErrorState } from "../components/states";
@@ -28,6 +28,8 @@ import {
   listPayments,
   markPaid,
   rejectExpense,
+  type Bill,
+  type RichSuggestion,
 } from "../services/finance";
 import { listProperties } from "../services/properties";
 import { getSuggestions, listAccounts, listTransactions, matchTxn, syncAccount } from "../services/bank";
@@ -35,6 +37,8 @@ import { getReceipt, listReceipts, type ReceiptDetail } from "../services/receip
 import { BankCsvImportModal } from "../features/finance/BankCsvImportModal";
 import { ReceiptReviewDrawer, UploadReceiptModal } from "../features/finance/ReceiptReviewDrawer";
 import { FxRatesPanel } from "../features/finance/FxRatesPanel";
+import { BillEditorModal } from "../features/finance/BillEditorModal";
+import { ReconciliationPanel } from "../features/finance/ReconciliationPanel";
 
 type Tab = "bills" | "pay" | "transactions" | "reconcile" | "receipts" | "expenses" | "budgets" | "tax" | "fx";
 
@@ -55,18 +59,16 @@ const styles = stylex.create({
   row: { display: "flex", alignItems: "center", gap: "12px", padding: "14px 18px", borderBottom: `1px solid ${colors.line}` },
   connBar: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", padding: "12px 18px", borderBottom: `1px solid ${colors.line}`, backgroundColor: colors.bgSunken, flexWrap: "wrap" },
   connMeta: { display: "flex", alignItems: "center", gap: "8px", fontSize: "13px", color: colors.ink2, flexWrap: "wrap" },
+  calLink: { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12.5px", color: colors.accent, textDecoration: "none", fontWeight: 500 },
   grow: { flex: 1 },
-  actions: { display: "flex", gap: "8px", flexWrap: "wrap" },
+  actions: { display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" },
   btn: { display: "inline-flex", alignItems: "center", gap: "5px", padding: "6px 12px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, cursor: "pointer", fontSize: "13px", color: colors.ink },
   approve: { backgroundColor: colors.accent, color: colors.accentInk, borderColor: colors.accent },
   amount: { fontWeight: 600, fontVariantNumeric: "tabular-nums" },
   note: { padding: "16px 18px", fontSize: "13px", color: colors.ink3 },
+  subMeta: { fontSize: "12px", color: colors.ink3, marginTop: "2px" },
   spacer24: { height: "24px" },
   input: { width: "140px", padding: "7px 10px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink, fontSize: "13.5px", textAlign: "right", fontVariantNumeric: "tabular-nums" },
-  reconItem: { padding: "14px 18px", borderBottom: `1px solid ${colors.line}` },
-  reconTop: { display: "flex", alignItems: "center", gap: "12px" },
-  suggest: { display: "flex", alignItems: "center", gap: "10px", marginTop: "10px", padding: "8px 12px", borderRadius: radius.sm, backgroundColor: colors.accentSoft },
-  reasons: { fontSize: "11.5px", color: colors.ink3 },
   headBtn: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "7px 12px", borderRadius: radius.sm, border: 0, backgroundColor: colors.accent, color: colors.accentInk, cursor: "pointer", fontSize: "13px", fontWeight: 500 },
   catCell: { color: colors.ink3, textTransform: "capitalize" },
   // modal
@@ -88,7 +90,7 @@ const styles = stylex.create({
 });
 
 const statusTone = (s: string): "default" | "warn" | "danger" =>
-  s === "approved" || s === "paid" ? "default" : s === "rejected" ? "danger" : "warn";
+  s === "approved" || s === "paid" ? "default" : s === "rejected" || s === "cancelled" ? "danger" : "warn";
 
 const connTone = (s: string): "positive" | "warn" | "danger" | "default" =>
   s === "active" ? "positive" : s === "expired" ? "warn" : s === "error" ? "danger" : "default";
@@ -113,10 +115,27 @@ function AddBillModal({ token, onClose }: { token: string | null; onClose: () =>
   const [amount, setAmount] = useState("");
   const [currency, setCurrency] = useState("GBP");
   const [frequency, setFrequency] = useState("monthly");
+  const [nextDueOn, setNextDueOn] = useState("");
   const amountMinor = Math.round((parseFloat(amount) || 0) * 100);
   const mut = useMutation({
-    mutationFn: () => createBill({ payee: payee.trim(), propertyId: propertyId || null, category, amountMinor, currency, frequency }, token),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["bills"] }); onClose(); },
+    mutationFn: () =>
+      createBill(
+        {
+          payee: payee.trim(),
+          propertyId: propertyId || null,
+          category,
+          amountMinor,
+          currency,
+          frequency,
+          ...(nextDueOn ? { nextDueOn } : {}),
+        },
+        token,
+      ),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["bills"] });
+      qc.invalidateQueries({ queryKey: ["finance", "reminders"] });
+      onClose();
+    },
   });
   return (
     <div {...stylex.props(styles.overlay)} role="dialog" aria-modal="true" onClick={onClose}>
@@ -143,6 +162,8 @@ function AddBillModal({ token, onClose }: { token: string | null; onClose: () =>
           <select {...stylex.props(styles.control)} aria-label="Cadence" value={frequency} onChange={(e) => setFrequency(e.target.value)}>
             {CADENCES.map((c) => <option key={c} value={c}>{c}</option>)}
           </select></label>
+        <label {...stylex.props(styles.field)}><span {...stylex.props(styles.flabel)}>Next due date (optional)</span>
+          <input type="date" {...stylex.props(styles.control)} aria-label="Next due date" value={nextDueOn} onChange={(e) => setNextDueOn(e.target.value)} /></label>
         <div {...stylex.props(styles.modalActions)}>
           <button type="button" {...stylex.props(styles.ghost)} onClick={onClose}>Cancel</button>
           <button type="submit" {...stylex.props(styles.primary)} disabled={!payee.trim() || amountMinor <= 0 || mut.isPending}>{mut.isPending ? "Adding…" : "Add bill"}</button>
@@ -405,6 +426,7 @@ export function Finance() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<Tab>("bills");
   const [showAddBill, setShowAddBill] = useState(false);
+  const [editingBill, setEditingBill] = useState<Bill | null>(null);
   const [showAddExpense, setShowAddExpense] = useState(false);
   const [showAddMethod, setShowAddMethod] = useState(false);
   const [showSchedule, setShowSchedule] = useState(false);
@@ -413,6 +435,7 @@ export function Finance() {
   const [showCsvImport, setShowCsvImport] = useState(false);
   const [showUploadReceipt, setShowUploadReceipt] = useState(false);
   const [reviewingReceipt, setReviewingReceipt] = useState(false);
+  const [lastReminderSummary, setLastReminderSummary] = useState<financeApi.ReminderSyncSummary | null>(null);
 
   const bills    = useQuery({ queryKey: ["bills", token], queryFn: () => listBills(token) });
   const payments = useQuery({ queryKey: ["payments", token], queryFn: () => listPayments(token) });
@@ -426,7 +449,40 @@ export function Finance() {
   const selectedAcct = accounts.data?.find((a) => a.id === acct) ?? accounts.data?.[0] ?? null;
   const acctId = selectedAcct?.id ?? null;
   const txns = useQuery({ queryKey: ["bank", "txns", token, acctId], queryFn: () => listTransactions(token, acctId as string), enabled: !!acctId });
-  const suggestions = useQuery({ queryKey: ["bank", "suggest", token, acctId], queryFn: () => getSuggestions(token, acctId as string), enabled: !!acctId });
+
+  const hasRichSuggestions = typeof financeApi.getRichSuggestions === "function";
+  const suggestions = useQuery<RichSuggestion[]>({
+    queryKey: ["bank", "suggest", token, acctId],
+    queryFn: () =>
+      hasRichSuggestions
+        ? financeApi.getRichSuggestions(token, acctId as string)
+        : (getSuggestions(token, acctId as string) as Promise<RichSuggestion[]>),
+    enabled: !!acctId,
+  });
+
+  const hasOverviewFn = typeof financeApi.getReconciliationOverview === "function";
+  const reconOverview = useQuery({
+    queryKey: ["reconciliation", "overview", token, acctId],
+    queryFn: () => financeApi.getReconciliationOverview(token, acctId as string),
+    enabled: (tab === "reconcile" || tab === "transactions") && !!acctId && hasOverviewFn,
+    retry: false,
+  });
+
+  const hasListRemindersFn = typeof financeApi.listFinanceReminders === "function";
+  const reminders = useQuery({
+    queryKey: ["finance", "reminders", token],
+    queryFn: () => financeApi.listFinanceReminders(token),
+    enabled: tab === "bills" && hasListRemindersFn,
+    retry: false,
+  });
+
+  const syncRemindersMut = useMutation({
+    mutationFn: () => financeApi.syncFinanceReminders(token, 7),
+    onSuccess: (summary) => {
+      setLastReminderSummary(summary);
+      qc.invalidateQueries({ queryKey: ["finance", "reminders"] });
+    },
+  });
 
   const hasBankConnFn = typeof financeApi.getBankConnection === "function";
   const bankConn = useQuery({
@@ -446,12 +502,17 @@ export function Finance() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["bank", "txns"] });
       qc.invalidateQueries({ queryKey: ["bank", "suggest"] });
+      qc.invalidateQueries({ queryKey: ["reconciliation"] });
       qc.invalidateQueries({ queryKey: ["bank", "connection", token, acctId] });
     },
   });
   const confirmMatch = useMutation({
     mutationFn: ({ txnId, receiptId }: { txnId: string; receiptId: string }) => matchTxn(token, txnId, receiptId),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ["bank", "suggest"] }); qc.invalidateQueries({ queryKey: ["bank", "txns"] }); },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["bank", "suggest"] });
+      qc.invalidateQueries({ queryKey: ["bank", "txns"] });
+      qc.invalidateQueries({ queryKey: ["reconciliation"] });
+    },
   });
   const receipts = useQuery({ queryKey: ["receipts", token], queryFn: () => listReceipts(token) });
   const [rcpt, setRcpt] = useState<string | null>(null);
@@ -465,7 +526,14 @@ export function Finance() {
   const invalidateExpenses = () => qc.invalidateQueries({ queryKey: ["expenses"] });
   const approve = useMutation({ mutationFn: (id: string) => approveExpense(id, token), onSuccess: invalidateExpenses });
   const reject  = useMutation({ mutationFn: (id: string) => rejectExpense(id, token), onSuccess: invalidateExpenses });
-  const pay     = useMutation({ mutationFn: (id: string) => markPaid(id, token), onSuccess: () => qc.invalidateQueries({ queryKey: ["payments"] }) });
+  const pay     = useMutation({
+    mutationFn: (id: string) => markPaid(id, token),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["payments"] });
+      qc.invalidateQueries({ queryKey: ["bills"] });
+      qc.invalidateQueries({ queryKey: ["finance", "reminders"] });
+    },
+  });
 
   const activeReviewDetail = uploadedDetail && uploadedDetail.receipt.id === rcptId ? uploadedDetail : receiptDetail.data ?? null;
 
@@ -487,26 +555,101 @@ export function Finance() {
         <Card>
           <CardHeader>
             <CardTitle>Recurring schedule · {bills.data?.length ?? 0}</CardTitle>
-            <button type="button" {...stylex.props(styles.headBtn)} onClick={() => setShowAddBill(true)}><Plus size={14} /> Add bill</button>
+            <div {...stylex.props(styles.actions)}>
+              {typeof financeApi.syncFinanceReminders === "function" && (
+                <button
+                  type="button"
+                  {...stylex.props(styles.btn)}
+                  data-testid="sync-reminders-btn"
+                  disabled={syncRemindersMut.isPending}
+                  onClick={() => syncRemindersMut.mutate()}
+                >
+                  <Refresh size={13} />{" "}
+                  {syncRemindersMut.isPending ? "Syncing reminders…" : "Sync bill & vehicle reminders"}
+                </button>
+              )}
+              <button type="button" {...stylex.props(styles.headBtn)} onClick={() => setShowAddBill(true)}>
+                <Plus size={14} /> Add bill
+              </button>
+            </div>
           </CardHeader>
+
+          {(reminders.data || lastReminderSummary) && (
+            <div {...stylex.props(styles.connBar)} data-testid="reminders-sync-bar">
+              <div {...stylex.props(styles.connMeta)}>
+                <CalendarIcon size={14} />
+                <span>Calendar reminders:</span>
+                <Pill tone="positive">{reminders.data?.length ?? 0} active</Pill>
+                {lastReminderSummary && (
+                  <span data-testid="reminders-sync-summary">
+                    · {lastReminderSummary.billRemindersActive} bill / {lastReminderSummary.assetRemindersActive} vehicle
+                    &amp; asset ({lastReminderSummary.deduplicatedMaintenanceCount + lastReminderSummary.deduplicatedManualEventCount}{" "}
+                    deduplicated)
+                  </span>
+                )}
+              </div>
+              <a href="/calendar" {...stylex.props(styles.calLink)} data-testid="view-calendar-link">
+                View in Calendar
+              </a>
+            </div>
+          )}
+
           {bills.isPending ? <Loading /> : bills.isError ? <ErrorState error={bills.error} />
             : bills.data.length === 0 ? <EmptyState title="No bills">Add a recurring bill.</EmptyState>
             : (
               <table {...stylex.props(styles.table)}>
-                <thead><tr><th {...stylex.props(styles.th)}>Payee</th><th {...stylex.props(styles.th)}>Category</th><th {...stylex.props(styles.th)}>Status</th><th {...stylex.props(styles.th, styles.thR)}>Amount</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th {...stylex.props(styles.th)}>Payee</th>
+                    <th {...stylex.props(styles.th)}>Category</th>
+                    <th {...stylex.props(styles.th)}>Status</th>
+                    <th {...stylex.props(styles.th, styles.thR)}>Amount</th>
+                    <th {...stylex.props(styles.th, styles.thR)}>Actions</th>
+                  </tr>
+                </thead>
                 <tbody>
                   {bills.data.map((b) => (
                     <tr key={b.id} data-testid="bill-row">
-                      <td {...stylex.props(styles.td, styles.bold)}>{b.payee}</td>
+                      <td {...stylex.props(styles.td)}>
+                        <div {...stylex.props(styles.bold)}>{b.payee}</div>
+                        {(b.frequency || b.nextDueOn) && (
+                          <div {...stylex.props(styles.subMeta)}>
+                            {[b.frequency, b.nextDueOn ? `due ${b.nextDueOn}` : null]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                        )}
+                      </td>
                       <td {...stylex.props(styles.td, styles.catCell)}>{b.category ?? "—"}</td>
-                      <td {...stylex.props(styles.td)}>{b.varianceFlag ? <Pill tone="warn">variance</Pill> : <Pill>steady</Pill>}</td>
+                      <td {...stylex.props(styles.td)}>
+                        <div {...stylex.props(styles.actions)}>
+                          {b.status && b.status !== "active" && (
+                            <Pill tone={b.status === "paused" ? "warn" : "danger"}>{b.status}</Pill>
+                          )}
+                          {b.varianceFlag ? <Pill tone="warn">variance</Pill> : <Pill>steady</Pill>}
+                        </div>
+                      </td>
                       <td {...stylex.props(styles.td, styles.tdR)}>{fmtMoney(b.amountMinor, b.currency)}</td>
+                      <td {...stylex.props(styles.td, styles.tdR)}>
+                        <button
+                          type="button"
+                          {...stylex.props(styles.btn)}
+                          data-testid={`edit-bill-${b.id}`}
+                          aria-label={`Edit ${b.payee}`}
+                          onClick={() => setEditingBill(b)}
+                        >
+                          <Edit size={13} /> Edit
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             )}
           {showAddBill && <AddBillModal token={token} onClose={() => setShowAddBill(false)} />}
+          {editingBill && (
+            <BillEditorModal token={token} bill={editingBill} onClose={() => setEditingBill(null)} />
+          )}
         </Card>
       )}
 
@@ -612,6 +755,13 @@ export function Finance() {
                       <button
                         type="button"
                         {...stylex.props(styles.btn)}
+                        onClick={() => setTab("reconcile")}
+                      >
+                        Reconcile &amp; split
+                      </button>
+                      <button
+                        type="button"
+                        {...stylex.props(styles.btn)}
                         data-testid="open-csv-import"
                         disabled={!acctId}
                         onClick={() => setShowCsvImport(true)}
@@ -681,7 +831,11 @@ export function Finance() {
                             <tr key={t.id} data-testid="txn-row">
                               <td {...stylex.props(styles.td)}>{t.bookedOn ?? "—"}</td>
                               <td {...stylex.props(styles.td, styles.bold)}>{t.merchant ?? t.description ?? "—"}</td>
-                              <td {...stylex.props(styles.td)}><Pill tone={t.reconciliationState === "reconciled" ? "default" : "warn"}>{t.reconciliationState}</Pill></td>
+                              <td {...stylex.props(styles.td)}>
+                                <Pill tone={t.reconciliationState === "reconciled" || t.reconciliationState === "matched" ? "default" : "warn"}>
+                                  {t.reconciliationState}
+                                </Pill>
+                              </td>
                               <td {...stylex.props(styles.td, styles.tdR)}>{t.direction === "debit" ? "−" : "+"}{fmtMoney(t.amountMinor, t.currency)}</td>
                             </tr>
                           ))}
@@ -805,35 +959,18 @@ export function Finance() {
       )}
 
       {tab === "reconcile" && (
-        <Card>
-          <CardHeader><CardTitle>Auto-suggested reconciliations · {suggestions.data?.length ?? 0} unmatched</CardTitle></CardHeader>
-          {suggestions.isPending ? <Loading /> : suggestions.isError ? <ErrorState error={suggestions.error} />
-            : suggestions.data.length === 0 ? <EmptyState title="All reconciled">No unmatched transactions.</EmptyState>
-            : suggestions.data.map((s) => {
-                const c = s.candidates[0];
-                return (
-                  <div key={s.txn.id} {...stylex.props(styles.reconItem)} data-testid="recon-row">
-                    <div {...stylex.props(styles.reconTop)}>
-                      <span {...stylex.props(styles.grow, styles.bold)}>{s.txn.merchant ?? s.txn.description ?? "—"}</span>
-                      <span {...stylex.props(styles.note)}>{s.txn.bookedOn ?? ""}</span>
-                      <span {...stylex.props(styles.amount)}>{fmtMoney(s.txn.amountMinor, s.txn.currency)}</span>
-                    </div>
-                    {c ? (
-                      <div {...stylex.props(styles.suggest)} data-testid="suggestion">
-                        <Pill tone="accent">{c.score}% match</Pill>
-                        <div {...stylex.props(styles.grow)}>
-                          <div {...stylex.props(styles.bold)}>{c.merchant ?? "receipt"} · {fmtMoney(c.totalMinor, c.currency)}</div>
-                          <div {...stylex.props(styles.reasons)}>{c.reasons.join(" · ")}</div>
-                        </div>
-                        <button type="button" {...stylex.props(styles.btn, styles.approve)} onClick={() => confirmMatch.mutate({ txnId: s.txn.id, receiptId: c.receiptId })}>
-                          <Check size={13} /> Confirm match
-                        </button>
-                      </div>
-                    ) : <div {...stylex.props(styles.note)}>No suggestion — review and link a receipt manually.</div>}
-                  </div>
-                );
-              })}
-        </Card>
+        <ReconciliationPanel
+          token={token}
+          suggestions={suggestions.data}
+          isPending={suggestions.isPending}
+          isError={suggestions.isError}
+          error={suggestions.error}
+          overview={reconOverview.data}
+          bills={bills.data ?? []}
+          expenses={allExp.data ?? []}
+          receipts={receipts.data ?? []}
+          onConfirmReceiptMatch={(txnId, receiptId) => confirmMatch.mutate({ txnId, receiptId })}
+        />
       )}
 
       {tab === "tax" && (
