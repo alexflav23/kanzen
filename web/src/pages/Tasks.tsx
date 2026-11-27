@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Card } from "../components/Card";
+import { CollabPanel } from "../components/CollabPanel";
 import { PersonAvatar } from "../components/PersonAvatar";
 import { PRIORITIES } from "../components/PriorityPill";
 import { Plus, Check, Box, Home, X } from "../components/icons";
@@ -196,6 +197,15 @@ function TaskModal({ token, projects, people, task, onClose }: {
           )}
         </div>
         <div {...stylex.props(styles.label)}>A due date makes the task show on the Calendar (read-only overlay).</div>
+        {editing && task && (
+          <div {...stylex.props(styles.field)}>
+            <CollabPanel
+              entityType="task"
+              entityId={task.id}
+              helper="Task discussion, @mentions, and cross-record links stay inside Kanzen."
+            />
+          </div>
+        )}
         <div {...stylex.props(styles.actions)}>
           {editing && (
             <button type="button" {...stylex.props(styles.del)} data-testid="delete-task"

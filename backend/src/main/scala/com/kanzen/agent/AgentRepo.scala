@@ -60,14 +60,24 @@ object AgentRepo {
           where a.status = $status and a.tenant_id = $tenantId
           order by a.created_at desc""".query[AgentActionRow].to[List]
 
-  /** (category, current status) of the email behind an action within `tenantId` — drives F27 trust enforcement. */
+  /** (category, current status, actionType) behind an action within `tenantId` — drives F27 trust enforcement across
+    * both legacy `incoming_emails` and collaborative-inbox `email_classification_runs` proposals.
+    */
+  def actionCategoryAndType(
+      actionId: UUID,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[Option[(String, String, String)]] =
+    sql"""select coalesce(e.category, r.category, 'Other'), a.status, a.action_type
+          from agent_actions a
+          left join incoming_emails e on e.id = a.email_id and e.tenant_id = $tenantId
+          left join email_classification_runs r on r.id = a.classification_run_id and r.tenant_id = $tenantId
+          where a.id = $actionId and a.tenant_id = $tenantId""".query[(String, String, String)].option
+
   def actionCategory(
       actionId: UUID,
       tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[Option[(String, String)]] =
-    sql"""select coalesce(e.category, 'Other'), a.status from agent_actions a
-          join incoming_emails e on e.id = a.email_id and e.tenant_id = $tenantId
-          where a.id = $actionId and a.tenant_id = $tenantId""".query[(String, String)].option
+    actionCategoryAndType(actionId, tenantId).map(_.map { case (cat, st, _) => (cat, st) })
 }
 
 final case class AgentActionRow(

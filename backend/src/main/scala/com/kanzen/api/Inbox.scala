@@ -2,15 +2,18 @@ package com.kanzen.api
 
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.agent.{ClassificationRunRepo, ClassificationRunRow, EmailClassifier, FixtureEmailClassifier}
 import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authorizer, Authz}
 import com.kanzen.calendar.CalendarRepo
+import com.kanzen.docs.DocumentRepo
 import com.kanzen.events.{Actor, Envelope, EventRepo, Events, Subject}
 import com.kanzen.finance.ExpenseRepo
 import com.kanzen.inbox._
 import com.kanzen.lists.ListRepo
 import com.kanzen.people.{AssigneeScope, PeopleRepo}
+import com.kanzen.s3.ObjectStore
 import com.kanzen.tasks.TaskRepo
 import doobie.ConnectionIO
 import doobie.implicits._
@@ -74,7 +77,35 @@ object Inbox {
       confidence: Option[Double]
   )
   final case class CommentView(id: UUID, authorName: Option[String], body: String, createdAt: String)
-  final case class AttachmentView(id: UUID, filename: String, contentType: Option[String], sizeBytes: Option[Long])
+  final case class AttachmentView(
+      id: UUID,
+      filename: String,
+      contentType: Option[String],
+      sizeBytes: Option[Long],
+      quarantineStatus: String = "clean",
+      quarantineReason: Option[String] = None
+  )
+
+  final case class IngestEmlReq(
+      rawEmlBase64: Option[String] = None,
+      rawEmlText: Option[String] = None,
+      inboxId: Option[UUID] = None,
+      providerThreadId: Option[String] = None
+  )
+
+  final case class ClassificationRunView(
+      id: UUID,
+      messageId: Option[UUID],
+      modelVersion: String,
+      promptVersion: String,
+      schemaVersion: String,
+      category: Option[String],
+      confidence: Option[Double],
+      evidence: Json,
+      status: String,
+      errorReason: Option[String],
+      createdAt: String
+  )
   final case class ThreadDetail(
       thread: ThreadView,
       messages: List[MessageView],
@@ -169,22 +200,29 @@ object Inbox {
   private def pv(p: ProposalRow): ProposalView =
     ProposalView(p.id, p.actionType, p.status, p.title, p.summary, p.confidence.map(_.toDouble))
   private def mv(m: MessageRow): MessageView =
-    MessageView(m.id, m.direction, m.fromAddr, m.sentAt.toString, m.bodyText, m.bodyHtml)
-  private def dv(d: DraftRow): DraftView = DraftView(d.id, d.bodyHtml, d.authorName, d.updatedAt.toString)
+    MessageView(m.id, m.direction, m.fromAddr, m.sentAt.toString, m.bodyText, m.bodyHtml.map(HtmlSanitizer.sanitize))
+  private def dv(d: DraftRow): DraftView =
+    DraftView(d.id, HtmlSanitizer.sanitize(d.bodyHtml), d.authorName, d.updatedAt.toString)
 
-  /** Defence-in-depth scrub for reply HTML (the web also runs DOMPurify): drop script/style blocks, inline event
-    * handlers, and `javascript:` URLs. We only ever emit Lexical-generated markup, so this is a backstop.
-    */
-  private def sanitizeHtml(html: String): String =
-    html
-      .replaceAll("(?is)<\\s*(script|style|iframe|object|embed)[^>]*>.*?<\\s*/\\s*\\1\\s*>", "")
-      .replaceAll("(?is)\\son\\w+\\s*=\\s*\"[^\"]*\"", "")
-      .replaceAll("(?is)\\son\\w+\\s*=\\s*'[^']*'", "")
-      .replaceAll("(?is)javascript:", "")
-  private def htmlToText(html: String): String =
-    html.replaceAll("(?is)<br\\s*/?>", "\n").replaceAll("(?is)</p>", "\n").replaceAll("(?is)<[^>]+>", "").trim
+  private def sanitizeHtml(html: String): String = HtmlSanitizer.sanitize(html)
+  private def htmlToText(html: String): String = HtmlSanitizer.toPlainText(html)
   private def cv(c: CommentRow): CommentView = CommentView(c.id, c.authorName, c.body, c.createdAt.toString)
-  private def av(a: AttachmentRow): AttachmentView = AttachmentView(a.id, a.filename, a.contentType, a.sizeBytes)
+  private def av(a: AttachmentRow): AttachmentView =
+    AttachmentView(a.id, a.filename, a.contentType, a.sizeBytes, a.quarantineStatus, a.quarantineReason)
+  private def crv(r: ClassificationRunRow): ClassificationRunView =
+    ClassificationRunView(
+      r.id,
+      r.messageId,
+      r.modelVersion,
+      r.promptVersion,
+      r.schemaVersion,
+      r.category,
+      r.confidence.map(_.toDouble),
+      r.evidence,
+      r.status,
+      r.errorReason,
+      r.createdAt.toString
+    )
 
   // Staff are scoped to their own threads / property; Manager/Principal see all.
   private def staffScope(p: Principal): ConnectionIO[Option[AssigneeScope]] =
@@ -781,6 +819,156 @@ object Inbox {
     tx.transact(xa)
   }
 
+  /** Issue #39 — Download a clean attachment via short-lived ObjectStore capability URL; quarantined/blocked
+    * attachments are strictly rejected (403 `attachment_quarantined`) before any content is exposed.
+    */
+  def downloadAttachment(
+      xa: Transactor[IO],
+      storeOpt: Option[ObjectStore],
+      p: Principal,
+      attachmentId: UUID
+  ): IO[Out[Documents.PresignResult]] = {
+    val tx = for {
+      authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+      scope <- staffScope(p)
+      attOpt <- CollabInboxRepo.attachmentWithThread(attachmentId, p.tenantId)
+      res <- attOpt match {
+        case None =>
+          (Left((StatusCode.NotFound, ApiError(404, "not_found", "Attachment not found."))): Out[UUID])
+            .pure[ConnectionIO]
+        case Some((att, tid)) =>
+          CollabInboxRepo.visible(tid, p.tenantId, scope, p.role).flatMap { vis =>
+            if (!vis || !authz.can(viewA) || !authz.can(Actions.byKey("document:download")))
+              (Left(forbidden): Out[UUID]).pure[ConnectionIO]
+            else if (att.quarantineStatus != "clean")
+              (Left(
+                (
+                  StatusCode.Forbidden,
+                  ApiError(
+                    403,
+                    "attachment_quarantined",
+                    s"Attachment is ${att.quarantineStatus}${att.quarantineReason.fold("")(r => s": $r")}."
+                  )
+                )
+              ): Out[UUID]).pure[ConnectionIO]
+            else
+              att.documentId match {
+                case None =>
+                  (Left((StatusCode.NotFound, ApiError(404, "not_found", "Attachment blob not available."))): Out[UUID])
+                    .pure[ConnectionIO]
+                case Some(docId) =>
+                  (Right(docId): Out[UUID]).pure[ConnectionIO]
+              }
+          }
+      }
+    } yield res
+
+    tx.transact(xa).flatMap {
+      case Left(e) => IO.pure(Left(e))
+      case Right(docId) =>
+        storeOpt match {
+          case None =>
+            IO.pure(Left((StatusCode.NotFound, ApiError(404, "not_found", "Object store not configured."))))
+          case Some(store) =>
+            DocumentRepo.find(docId, p.tenantId).transact(xa).flatMap {
+              case Some(doc) if doc.s3Key.isDefined =>
+                store.presignGet(doc.s3Key.get, 300).map(url => Right(Documents.PresignResult(url, 300)))
+              case _ =>
+                IO.pure(Left((StatusCode.NotFound, ApiError(404, "not_found", "Document key missing."))))
+            }
+        }
+    }
+  }
+
+  /** Issue #39 — List recorded Bedrock/fixture classification runs on a thread for human review. */
+  def threadClassifications(
+      xa: Transactor[IO],
+      p: Principal,
+      threadId: UUID
+  ): IO[Out[List[ClassificationRunView]]] =
+    read(
+      p,
+      for {
+        scope <- staffScope(p)
+        vis <- CollabInboxRepo.visible(threadId, p.tenantId, scope, p.role)
+        runs <-
+          if (vis) ClassificationRunRepo.listForThread(p.tenantId, threadId)
+          else List.empty[ClassificationRunRow].pure[ConnectionIO]
+      } yield
+        if (!vis) Left(notFound): Out[List[ClassificationRunView]]
+        else Right(runs.map(crv)): Out[List[ClassificationRunView]]
+    ).transact(xa).map(_.flatten)
+
+  /** Issue #39 — Safe `.eml` / PubSub / MX catch-all ingestion endpoint. */
+  def ingestEml(
+      xa: Transactor[IO],
+      storeOpt: Option[ObjectStore],
+      classifier: EmailClassifier,
+      p: Principal,
+      req: IngestEmlReq,
+      maxAttachmentBytes: Long = AttachmentSafetyGate.DefaultMaxAttachmentBytes
+  ): IO[Out[EmlIngestOutcome]] = {
+    val decodedBytes: Either[String, Array[Byte]] = req.rawEmlBase64.filter(_.trim.nonEmpty) match {
+      case Some(b64) =>
+        Try(java.util.Base64.getDecoder.decode(b64.trim)).toEither.left.map(_ => "rawEmlBase64 is not valid base64")
+      case None =>
+        req.rawEmlText.filter(_.nonEmpty) match {
+          case Some(txt) => Right(txt.getBytes("UTF-8"))
+          case None => Left("either rawEmlBase64 or rawEmlText is required")
+        }
+    }
+
+    decodedBytes match {
+      case Left(msg) =>
+        IO.pure(Left((StatusCode.BadRequest, ApiError(400, "bad_request", msg))))
+      case Right(rawBytes) =>
+        Authz.forUser(p.userId, p.role, p.tenantId).transact(xa).flatMap { authz =>
+          if (!authz.can(Actions.byKey("agent:use")))
+            MutationBoundary
+              .deny[ApiError, EmlIngestOutcome](p, "inbox.ingest_eml", "email_thread", err = forbidden)
+              .transact(xa)
+          else {
+            val storeEff: IO[ObjectStore] = storeOpt.fold(ObjectStore.inMemory)(IO.pure)
+            storeEff.flatMap { store =>
+              EmlIngestService
+                .ingest(
+                  xa = xa,
+                  store = store,
+                  classifier = classifier,
+                  tenantId = p.tenantId,
+                  actorUserId = p.userId,
+                  rawEmlBytes = rawBytes,
+                  explicitInboxId = req.inboxId,
+                  providerThreadId = req.providerThreadId,
+                  maxAttachmentBytes = maxAttachmentBytes
+                )
+                .flatMap {
+                  case Left(errMsg) =>
+                    IO.pure(Left((StatusCode.BadRequest, ApiError(400, "invalid_eml", errMsg))))
+                  case Right(outcome) =>
+                    MutationBoundary
+                      .audited(
+                        p,
+                        "inbox.ingest_eml",
+                        "email_thread",
+                        Some(outcome.threadId),
+                        Json.obj(
+                          "messageId" -> outcome.messageId.asJson,
+                          "rawDocumentId" -> outcome.rawDocumentId.asJson,
+                          "deduped" -> outcome.deduped.asJson,
+                          "classificationStatus" -> outcome.classificationStatus.asJson,
+                          "attachmentCount" -> outcome.attachments.size.asJson
+                        )
+                      )(outcome.pure[ConnectionIO])
+                      .transact(xa)
+                      .map(Right(_))
+                }
+            }
+          }
+        }
+    }
+  }
+
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()
 
@@ -886,8 +1074,33 @@ object Inbox {
     .errorOut(err)
     .out(jsonBody[Unit])
     .summary("Dismiss a proposal")
+  val ingestEmlEndpoint = endpoint.post
+    .securityIn(bearer)
+    .in("api" / "inbox" / "ingest-eml")
+    .in(jsonBody[IngestEmlReq])
+    .errorOut(err)
+    .out(jsonBody[EmlIngestOutcome])
+    .summary("Ingest a raw RFC-5322 .eml message with attachment quarantine & constrained classification (#39)")
+  val attachmentDownloadEndpoint = endpoint.get
+    .securityIn(bearer)
+    .in("api" / "inbox" / "attachments" / path[UUID]("id") / "download")
+    .errorOut(err)
+    .out(jsonBody[Documents.PresignResult])
+    .summary("Download a clean email attachment (quarantined/blocked attachments return 403; #39)")
+  val threadClassificationsEndpoint = endpoint.get
+    .securityIn(bearer)
+    .in("api" / "inbox" / "threads" / path[UUID]("id") / "classifications")
+    .errorOut(err)
+    .out(jsonBody[List[ClassificationRunView]])
+    .summary("Classification runs recorded on a thread for human review (#39)")
 
-  def serverEndpoints(a: Auth, xa: Transactor[IO]): List[ServerEndpoint[Any, IO]] = List(
+  def serverEndpoints(
+      a: Auth,
+      xa: Transactor[IO],
+      store: Option[ObjectStore] = None,
+      classifier: EmailClassifier = FixtureEmailClassifier,
+      source: EmailSource = com.kanzen.inbox.StubEmailSource
+  ): List[ServerEndpoint[Any, IO]] = List(
     proposalDetailEndpoint
       .serverSecurityLogic(a.securityLogic)
       .serverLogic(p => (id: UUID) => proposalDetail(xa, p, id)),
@@ -896,7 +1109,7 @@ object Inbox {
     inboxesEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => inboxes(xa, p)),
     syncInboxEndpoint
       .serverSecurityLogic(a.securityLogic)
-      .serverLogic(p => (id: UUID) => syncInbox(xa, p, id, com.kanzen.inbox.StubEmailSource)),
+      .serverLogic(p => (id: UUID) => syncInbox(xa, p, id, source)),
     threadsEndpoint
       .serverSecurityLogic(a.securityLogic)
       .serverLogic(p => { case (i, s, asg) => threads(xa, p, i, s, asg) }),
@@ -912,7 +1125,16 @@ object Inbox {
     sendEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => { case (id, r) => send(xa, p, id, r) }),
     threadToTaskEndpoint
       .serverSecurityLogic(a.securityLogic)
-      .serverLogic(p => { case (id, r) => threadToTask(xa, p, id, r) })
+      .serverLogic(p => { case (id, r) => threadToTask(xa, p, id, r) }),
+    ingestEmlEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (r: IngestEmlReq) => ingestEml(xa, store, classifier, p, r)),
+    attachmentDownloadEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (id: UUID) => downloadAttachment(xa, store, p, id)),
+    threadClassificationsEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (id: UUID) => threadClassifications(xa, p, id))
   )
 
   val endpoints: List[AnyEndpoint] = List(
@@ -930,6 +1152,9 @@ object Inbox {
     sendEndpoint,
     threadToTaskEndpoint,
     confirmEndpoint,
-    rejectEndpoint
+    rejectEndpoint,
+    ingestEmlEndpoint,
+    attachmentDownloadEndpoint,
+    threadClassificationsEndpoint
   )
 }

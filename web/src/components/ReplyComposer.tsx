@@ -1,5 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { useEffect, useRef, useState } from "react";
+import DOMPurify from "dompurify";
 import { LexicalComposer } from "@lexical/react/LexicalComposer";
 import { RichTextPlugin } from "@lexical/react/LexicalRichTextPlugin";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable";
@@ -15,6 +16,13 @@ import { LinkNode, TOGGLE_LINK_COMMAND } from "@lexical/link";
 import { $getRoot, $insertNodes, FORMAT_TEXT_COMMAND, type LexicalEditor } from "lexical";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Mail } from "./icons";
+
+const sanitizeOutboundHtml = (raw: string) =>
+  DOMPurify.sanitize(raw, {
+    ALLOWED_TAGS: ["p", "br", "strong", "b", "em", "i", "u", "ul", "ol", "li", "a", "blockquote", "code", "pre", "span"],
+    ALLOWED_ATTR: ["href", "target", "rel"],
+    ALLOW_DATA_ATTR: false,
+  });
 
 const cx = (s: stylex.StyleXStyles) => stylex.props(s).className ?? "";
 
@@ -64,7 +72,7 @@ export function ReplyComposer(props: {
             // read with { editor } so $generateHtmlFromNodes has an active editor (Lexical 0.45)
             state.read(() => {
               setIsEmpty($getRoot().getTextContent().trim().length === 0);
-              const next = $generateHtmlFromNodes(editor);
+              const next = sanitizeOutboundHtml($generateHtmlFromNodes(editor));
               htmlRef.current = next;
               props.onSaveDraft(next);
             }, { editor });
@@ -80,7 +88,7 @@ export function ReplyComposer(props: {
           disabled={isEmpty || props.sending}
           data-testid="reply-send"
           onClick={() => {
-            props.onSend(htmlRef.current);
+            props.onSend(sanitizeOutboundHtml(htmlRef.current));
             editorRef.current?.update(() => $getRoot().clear());
           }}
         >
@@ -106,7 +114,7 @@ function LoadInitial({ html }: { html: string }) {
     if (done.current || !html.trim()) return;
     done.current = true;
     editor.update(() => {
-      const dom = new DOMParser().parseFromString(html, "text/html");
+      const dom = new DOMParser().parseFromString(sanitizeOutboundHtml(html), "text/html");
       const nodes = $generateNodesFromDOM(editor, dom);
       const root = $getRoot();
       root.clear();

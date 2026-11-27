@@ -113,17 +113,17 @@ object Agent {
   def autoExecute(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] = {
     val tx = for {
       a <- Authz.forUser(p.userId, p.role, p.tenantId)
-      cat <- AgentRepo.actionCategory(id, p.tenantId)
+      cat <- AgentRepo.actionCategoryAndType(id, p.tenantId)
       res <-
         if (!a.can(Actions.byKey("agent:use")))
           MutationBoundary.deny[ApiError, Ok](p, "agent.auto_execute", "agent_action", Some(id), err = forbidden)
         else
           cat match {
             case None => (Left(notFound): Out[Ok]).pure[ConnectionIO]
-            case Some((category, _)) =>
+            case Some((category, _, actType)) =>
               TrustRepo.get(category, p.tenantId).flatMap { routing =>
-                if (!TrustService.canAutoExecute(category, routing.getOrElse("review")))
-                  (Left(conflict(s"'$category' is locked to review — never auto-committed")): Out[Ok])
+                if (!TrustService.canAutoExecute(category, routing.getOrElse("review"), Some(actType)))
+                  (Left(conflict(s"'$category' / '$actType' is locked to review — never auto-committed")): Out[Ok])
                     .pure[ConnectionIO]
                 else
                   MutationBoundary

@@ -28,6 +28,14 @@ object Api {
   ): HttpRoutes[IO] = {
     val interp = Http4sServerInterpreter[IO]()
     val mailer = new com.kanzen.mail.StubMailer(xa) // SES swaps in here (operator-gated)
+    val wsAuth =
+      com.kanzen.workspace.HttpWorkspaceAuth.sync(xa, cryptoSecret = blobSecret, allowDemoFallback = dev.isDefined)
+    val driveClient: com.kanzen.drive.DriveClient =
+      if (dev.isDefined) new com.kanzen.drive.FixtureDriveClient(wsAuth)
+      else new com.kanzen.drive.HttpDriveClient(wsAuth)
+    val calSync: com.kanzen.calendar.CalendarSync =
+      if (dev.isDefined) new com.kanzen.calendar.StubCalendarSync(wsAuth)
+      else new com.kanzen.calendar.HttpCalendarSync(xa, wsAuth)
     val devEps = dev.map(Dev.serverEndpoint).toList ++ dev.map(_ => Dev.outboxServerEndpoint(xa)).toList
     val public = interp.toRoutes(
       Blobs.serverEndpoints(store, blobSecret) ++ Tenants.publicServerEndpoints(xa, mailer, blobSecret)
@@ -53,8 +61,9 @@ object Api {
         ++ Notifications.serverEndpoints(auth, xa) ++ Extensibility.serverEndpoints(auth, xa)
         ++ DataQuality.serverEndpoints(auth, xa) ++ Fx.serverEndpoints(auth, xa)
         ++ Restructure.serverEndpoints(auth, xa) ++ Calendar.serverEndpoints(auth, xa, blobSecret)
-        ++ Agent.serverEndpoints(auth, xa) ++ Inbox.serverEndpoints(auth, xa)
-        ++ Collab.serverEndpoints(auth, xa) ++ Search.serverEndpoints(
+        ++ Agent.serverEndpoints(auth, xa) ++ Inbox.serverEndpoints(auth, xa, Some(store))
+        ++ Collab.serverEndpoints(auth, xa) ++ Drive.serverEndpoints(auth, xa, store, driveClient)
+        ++ Search.serverEndpoints(
           auth,
           xa
         ) ++ NlQuery.serverEndpoints(auth, xa)
@@ -66,7 +75,7 @@ object Api {
         ++ Groups.serverEndpoints(auth, xa) ++ Brands.serverEndpoints(auth, xa)
         ++ Tenants.securedServerEndpoints(auth, xa) ++ Chat.serverEndpoints(auth, xa)
         ++ SystemStatus.serverEndpoints(auth, xa, cfg, dev.isDefined)
-        ++ Workspace.serverEndpoints(auth, xa, new com.kanzen.workspace.StubWorkspaceAuth(xa)) ++ devEps
+        ++ Workspace.serverEndpoints(auth, xa, wsAuth, Some(calSync)) ++ devEps
     )
     val swagger = List(
       Health.endpoint,
@@ -75,7 +84,7 @@ object Api {
       Me.photoEndpoint
     ) ++ Tenants.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
       Locations.endpoints ++ Defects.endpoints ++ Assets.endpoints ++ Valuations.endpoints ++
-      AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++
+      AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++ Drive.endpoints ++
       People.endpoints ++ Vendors.endpoints ++ Bank.endpoints ++ Receipts.endpoints ++ Reconciliation.endpoints ++
       Ledger.endpoints ++ Expenses.endpoints ++ Tax.endpoints ++ Finance.endpoints ++ Dashboard.endpoints ++ Tasks.endpoints ++ Lists.endpoints ++ Maintenance.endpoints ++ Products.endpoints ++ Notifications.endpoints ++ Extensibility.endpoints ++ DataQuality.endpoints ++ Fx.endpoints ++ Restructure.endpoints ++ Calendar.endpoints ++ Agent.endpoints ++ Inbox.endpoints ++ Collab.endpoints ++ Search.endpoints ++ NlQuery.endpoints ++ Backup.endpoints ++ Wealth.endpoints ++ Investments.endpoints ++ Insights.endpoints ++ Impersonate.endpoints ++ Roles.endpoints ++ RbacAdmin.endpoints ++ Audit.endpoints ++ Collections.endpoints ++ Groups.endpoints ++ Brands.endpoints ++ Workspace.endpoints ++ dev
         .map(_ => Dev.endpoint)

@@ -6,6 +6,7 @@ import { Card } from "../components/Card";
 import { Pill } from "../components/Pill";
 import { Plus, Search, Shield, Calendar as CalendarIcon, Documents as DocIcon, Image as ImageIcon, X, External, ChevronLeft, ChevronRight } from "../components/icons";
 import { documentDownloadUrl, fileToBase64, listDocuments, uploadDocument, type Document } from "../services/documents";
+import { DriveModal } from "../features/workspace/DriveModal";
 import { useAuth } from "../state/AuthContext";
 import { useTheme } from "../theme/ThemeContext";
 import { Loading, EmptyState, ErrorState } from "../components/states";
@@ -20,7 +21,9 @@ const styles = stylex.create({
   eyebrow: { fontSize: "11px", letterSpacing: "0.08em", textTransform: "uppercase", color: colors.ink3, marginBottom: "8px", fontWeight: 600 },
   title: { fontSize: "30px", fontWeight: 600, letterSpacing: "-0.02em", color: colors.ink },
   desc: { color: colors.ink3, marginTop: "6px", fontSize: "14px", maxWidth: "620px" },
+  headerActions: { display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 },
   btn: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "8px 14px", borderRadius: radius.sm, border: 0, backgroundColor: colors.accent, color: colors.accentInk, cursor: "pointer", fontSize: "13px", flexShrink: 0 },
+  driveBtn: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "8px 14px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink, cursor: "pointer", fontSize: "13px", flexShrink: 0 },
   kpis: { display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "14px", marginBottom: "20px" },
   kpi: { padding: "16px 18px" },
   kpiLabel: { fontSize: "11.5px", color: colors.ink3 },
@@ -98,7 +101,7 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleDateString("en-GB", { day
 const totalSize = (docs: Document[]) => docs.reduce((s, d) => s + (d.sizeBytes ?? 0), 0);
 
 /** Preview an immutable original in-app: PDF → iframe, image → img, anything else → open/download link. */
-function DocPreview({ doc, token, onClose }: { doc: Document; token: string | null; onClose: () => void }) {
+function DocPreview({ doc, token, onClose, onExportDrive }: { doc: Document; token: string | null; onClose: () => void; onExportDrive: (docId: string) => void }) {
   const urlQ = useQuery({ queryKey: ["doc-url", doc.id, token], queryFn: () => documentDownloadUrl(doc.id, token) });
   const url = urlQ.data?.url;
   return (
@@ -106,6 +109,9 @@ function DocPreview({ doc, token, onClose }: { doc: Document; token: string | nu
       <div {...stylex.props(styles.modal)} data-testid="doc-preview" onClick={(e) => e.stopPropagation()}>
         <div {...stylex.props(styles.mHead)}>
           <span {...stylex.props(styles.mName)}>{doc.name}</span>
+          <button type="button" {...stylex.props(styles.mAction)} data-testid="doc-preview-export-drive" onClick={() => onExportDrive(doc.id)}>
+            Export to Drive
+          </button>
           {url && <a {...stylex.props(styles.mAction)} href={url} target="_blank" rel="noreferrer">Open <External size={11} /></a>}
           <button type="button" {...stylex.props(styles.iconBtn)} aria-label="Close preview" onClick={onClose}><X size={16} /></button>
         </div>
@@ -130,6 +136,7 @@ export function Documents() {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
   const [preview, setPreview] = useState<Document | null>(null);
+  const [driveModal, setDriveModal] = useState<{ tab: "import" | "export"; docId?: string } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
   const [page, setPage] = useState(0);
@@ -174,7 +181,17 @@ export function Documents() {
           <h1 {...stylex.props(styles.title)}>Documents</h1>
           <div {...stylex.props(styles.desc)}>Originals are immutable; the agent files them to S3. Drag a PDF, photo or scan anywhere on this page to upload.</div>
         </div>
-        <button type="button" {...stylex.props(styles.btn)} onClick={() => fileRef.current?.click()}><Plus size={14} /> Upload</button>
+        <div {...stylex.props(styles.headerActions)}>
+          <button
+            type="button"
+            {...stylex.props(styles.driveBtn)}
+            data-testid="open-drive-modal"
+            onClick={() => setDriveModal({ tab: "import" })}
+          >
+            Google Drive
+          </button>
+          <button type="button" {...stylex.props(styles.btn)} onClick={() => fileRef.current?.click()}><Plus size={14} /> Upload</button>
+        </div>
         <input ref={fileRef} type="file" multiple accept="application/pdf,image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt" data-testid="doc-file" aria-label="Upload document" {...stylex.props(styles.hidden)}
           onChange={(e) => { uploadFiles(e.target.files); e.target.value = ""; }} />
       </header>
@@ -329,7 +346,26 @@ export function Documents() {
             );
           })()}
 
-      {preview && <DocPreview doc={preview} token={token} onClose={() => setPreview(null)} />}
+      {preview && (
+        <DocPreview
+          doc={preview}
+          token={token}
+          onClose={() => setPreview(null)}
+          onExportDrive={(docId) => {
+            setPreview(null);
+            setDriveModal({ tab: "export", docId });
+          }}
+        />
+      )}
+      {driveModal && (
+        <DriveModal
+          token={token}
+          documents={all}
+          initialTab={driveModal.tab}
+          initialDocumentId={driveModal.docId}
+          onClose={() => setDriveModal(null)}
+        />
+      )}
     </div>
   );
 }
