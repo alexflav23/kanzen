@@ -567,7 +567,7 @@ object WorkspaceUsers {
           req.idToken.map(_.trim).filter(_.nonEmpty) match {
             case None => IO.pure(Right(None))
             case Some(tok) =>
-              JwtVerifier.verify(tok, a.jwks, a.issuer, a.audience).map {
+              a.verifyToken(tok).map {
                 case Left(err) => Left(bad(s"Invalid sign-in token: $err"))
                 case Right(c) if c.subject.trim.isEmpty => Left(bad("Sign-in token is missing subject."))
                 case Right(c) => Right(Some(c))

@@ -112,9 +112,9 @@ export function AuthCallback() {
       }
 
       const isLink = ctx.mode === "link";
-      const idToken = await exchangeHostedAuthCode(code, { storeRefreshToken: !isLink });
+      const idToken = await exchangeHostedAuthCode(code, { storeRefreshToken: !isLink, flow: ctx });
       if (!idToken) {
-        setError("Could not exchange authorization code with AWS Cognito — please try again.");
+        setError("Could not exchange authorization code with the OAuth provider — check your client secret and redirect URI.");
         return;
       }
 

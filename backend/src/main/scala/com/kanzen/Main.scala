@@ -75,9 +75,10 @@ object Main extends IOApp.Simple {
             if (cfg.cognito.jwksUri.nonEmpty)
               log.info(s"Cognito JWKS: ${cfg.cognito.jwksUri}") *> HttpJwks.http(cfg.cognito.jwksUri).widen[Jwks]
             else IO.pure(Jwks.empty)
-          jwks = dev.fold(cognitoJwks)(d =>
-            if (cfg.cognito.jwksUri.nonEmpty) Jwks.orElse(cognitoJwks, d.jwks) else d.jwks
-          )
+          googleJwks <- HttpJwks.http("https://www.googleapis.com/oauth2/v3/certs").widen[Jwks]
+          appleJwks <- HttpJwks.http("https://appleid.apple.com/auth/keys").widen[Jwks]
+          federatedJwks = Jwks.orElse(cognitoJwks, Jwks.orElse(googleJwks, appleJwks))
+          jwks = dev.fold(federatedJwks)(d => Jwks.orElse(federatedJwks, d.jwks))
           p <- Port.fromInt(cfg.port).liftTo[IO](new RuntimeException(s"bad port ${cfg.port}"))
           a <- Port.fromInt(cfg.adminPort).liftTo[IO](new RuntimeException(s"bad admin port ${cfg.adminPort}"))
           m <- Port.fromInt(cfg.metricsPort).liftTo[IO](new RuntimeException(s"bad metrics port ${cfg.metricsPort}"))
@@ -102,7 +103,17 @@ object Main extends IOApp.Simple {
               Database.transactor(cfg.db.url, cfg.db.user, cfg.db.password).use { xa =>
                 Observability.enforceProdSafety(cfg.env, sys.env.get("KANZEN_DEMO_MODE"), Some(xa)) *>
                   RealtimeHub.create.flatMap { hub =>
-                    val auth = Auth(jwks, cfg.cognito.issuer, cfg.cognito.audience, Principals.resolver(xa))
+                    val effectiveIssuer =
+                      if (cfg.cognito.issuer.nonEmpty)
+                        s"${cfg.cognito.issuer},https://accounts.google.com,accounts.google.com,https://appleid.apple.com"
+                      else ""
+                    val auth = Auth(
+                      jwks,
+                      effectiveIssuer,
+                      cfg.cognito.audience,
+                      Principals.resolver(xa),
+                      com.kanzen.api.OAuthBroker.dynamicAudiences
+                    )
                     val servers = (
                       wsServer(host"0.0.0.0", p, wsb => primaryApp(auth, xa, store, blobSecret, dev, hub, wsb, cfg)),
                       server(host"0.0.0.0", a, Admin.routesWithDeps(Some(xa), Some(store)).orNotFound),

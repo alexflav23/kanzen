@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const getMyIdentities = vi.fn();
 const unlinkMyIdentity = vi.fn();
@@ -46,8 +46,9 @@ vi.mock("../services/workspaceUsers", () => ({
   acceptWorkspaceInvite: (...args: unknown[]) => acceptWorkspaceInvite(...args),
 }));
 
+const listProperties = vi.fn();
 vi.mock("../services/properties", () => ({
-  listProperties: vi.fn().mockResolvedValue([{ id: "prop-1", name: "Wardian" }]),
+  listProperties: (...args: unknown[]) => listProperties(...args),
 }));
 
 import { SignInMethodsCard } from "../features/account/SignInMethodsCard";
@@ -67,7 +68,27 @@ function renderWithProviders(node: React.ReactNode) {
   );
 }
 
-describe("Multi-login OAuth2 PKCE redirects, CSRF state guard, and workspace invitations", () => {
+let fetchSpy: { mockRestore: () => void } | null = null;
+
+function mockOAuthConfig(cfg: {
+  cognitoHostedDomain?: string | null;
+  cognitoClientId?: string | null;
+  googleClientId?: string | null;
+  appleClientId?: string | null;
+}) {
+  fetchSpy?.mockRestore();
+  fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      cognitoHostedDomain: cfg.cognitoHostedDomain ?? null,
+      cognitoClientId: cfg.cognitoClientId ?? null,
+      googleClientId: cfg.googleClientId ?? null,
+      appleClientId: cfg.appleClientId ?? null,
+    }),
+  } as Response);
+}
+
+describe("Multi-login real Google OAuth2 PKCE redirects, CSRF state guard, and workspace invitations", () => {
   beforeEach(() => {
     sessionStorage.clear();
     getMyIdentities.mockReset();
@@ -77,14 +98,24 @@ describe("Multi-login OAuth2 PKCE redirects, CSRF state guard, and workspace inv
     previewWorkspaceInvite.mockReset();
     acceptWorkspaceInvite.mockReset();
     setToken.mockReset();
+    listProperties.mockReset();
+    listProperties.mockResolvedValue([{ id: "prop-1", name: "Wardian" }]);
   });
 
-  it("buildHostedAuthorizeUrl includes PKCE S256, state, identity_provider=Google, and prompt=select_account", async () => {
+  afterEach(() => {
+    fetchSpy?.mockRestore();
+    fetchSpy = null;
+  });
+
+  it("buildHostedAuthorizeUrl redirects directly to https://accounts.google.com/o/oauth2/v2/auth with PKCE S256 and prompt=select_account when GOOGLE_OAUTH_CLIENT_ID is configured", async () => {
+    mockOAuthConfig({ googleClientId: "12345-test.apps.googleusercontent.com" });
+
     const urlStr = await buildHostedAuthorizeUrl("Google", { mode: "link", returnTo: "/onboard" });
     expect(urlStr).toBeTruthy();
     const u = new URL(urlStr!);
-    expect(u.pathname).toMatch(/\/oauth2\/authorize$/);
-    expect(u.searchParams.get("identity_provider")).toBe("Google");
+    expect(u.origin).toBe("https://accounts.google.com");
+    expect(u.pathname).toBe("/o/oauth2/v2/auth");
+    expect(u.searchParams.get("client_id")).toBe("12345-test.apps.googleusercontent.com");
     expect(u.searchParams.get("prompt")).toBe("select_account");
     expect(u.searchParams.get("code_challenge_method")).toBe("S256");
     const state = u.searchParams.get("state");
@@ -93,7 +124,43 @@ describe("Multi-login OAuth2 PKCE redirects, CSRF state guard, and workspace inv
     expect(consumeOAuthState("forged-state")).toBeNull();
   });
 
-  it("disables Remove when only one sign-in method exists, and Connect Google triggers immediate OAuth redirect without an email modal", async () => {
+  it("never redirects to a fake local page when OAuth credentials are unset, surfacing clear .env setup instructions instead", async () => {
+    mockOAuthConfig({});
+    const assignSpy = vi.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...window.location, origin: "http://localhost:23020", pathname: "/onboard", assign: assignSpy },
+    });
+
+    getMyIdentities.mockResolvedValue({
+      identities: [
+        {
+          id: "li-1",
+          provider: "cognito_native",
+          providerLabel: "Workspace email",
+          emailAtLink: "flavian@workspace.test",
+          displayLabel: null,
+          emailVerified: true,
+          createdAt: "2026-11-27T09:00:00Z",
+          lastUsedAt: "2026-11-27T09:00:00Z",
+          isCurrent: true,
+        },
+      ],
+      availableProviders: [],
+      canUnlink: false,
+    });
+
+    renderWithProviders(<SignInMethodsCard variant="glass" />);
+    await screen.findByTestId("unlink-identity-cognito_native");
+
+    fireEvent.click(screen.getByTestId("link-google"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("GOOGLE_OAUTH_CLIENT_ID");
+    expect(assignSpy).not.toHaveBeenCalled();
+  });
+
+  it("disables Remove when only one sign-in method exists, and Connect Google redirects directly to accounts.google.com without an email modal", async () => {
+    mockOAuthConfig({ googleClientId: "12345-test.apps.googleusercontent.com" });
     const assignSpy = vi.fn();
     Object.defineProperty(window, "location", {
       configurable: true,
@@ -126,8 +193,8 @@ describe("Multi-login OAuth2 PKCE redirects, CSRF state guard, and workspace inv
     fireEvent.click(screen.getByTestId("link-google"));
     await waitFor(() => expect(assignSpy).toHaveBeenCalledTimes(1));
     const redirectTarget = String(assignSpy.mock.calls[0][0]);
-    expect(redirectTarget).toContain("/oauth2/authorize?");
-    expect(redirectTarget).toContain("identity_provider=Google");
+    expect(redirectTarget).toMatch(/^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?/);
+    expect(redirectTarget).toContain("client_id=12345-test.apps.googleusercontent.com");
     expect(redirectTarget).toContain("prompt=select_account");
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
@@ -184,7 +251,8 @@ describe("Multi-login OAuth2 PKCE redirects, CSRF state guard, and workspace inv
     expect(await screen.findByTestId("latest-invite-path")).toHaveTextContent("/accept-invite?token=inv-tok-abc");
   });
 
-  it("previews an invitation and redirects to Google Account Chooser when clicking Accept with Google", async () => {
+  it("previews an invitation and redirects directly to https://accounts.google.com/o/oauth2/v2/auth when clicking Accept with Google", async () => {
+    mockOAuthConfig({ googleClientId: "12345-test.apps.googleusercontent.com" });
     const assignSpy = vi.fn();
     Object.defineProperty(window, "location", {
       configurable: true,
@@ -212,7 +280,7 @@ describe("Multi-login OAuth2 PKCE redirects, CSRF state guard, and workspace inv
 
     fireEvent.click(screen.getByTestId("accept-with-google"));
     await waitFor(() => expect(assignSpy).toHaveBeenCalledTimes(1));
-    expect(String(assignSpy.mock.calls[0][0])).toContain("identity_provider=Google");
+    expect(String(assignSpy.mock.calls[0][0])).toMatch(/^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?/);
     expect(String(assignSpy.mock.calls[0][0])).toContain("prompt=select_account");
   });
 });

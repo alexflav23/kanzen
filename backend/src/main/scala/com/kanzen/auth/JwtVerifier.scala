@@ -9,8 +9,9 @@ import scala.util.{Failure, Success, Try}
 
 /** Claims we trust after RS256 + issuer/audience/expiry validation.
   *
-  * `provider` is normalized (`cognito_native`, `google`, `apple`, `oidc:<name>`, `saml:<name>`, etc.) from AWS
-  * Cognito's `identities` array or `cognito:username` prefix so multi-login identities resolve accurately per provider.
+  * `provider` is normalized (`cognito_native`, `google`, `apple`, `oidc:<name>`, `saml:<name>`, etc.) from direct
+  * Google/Apple OIDC issuers (`https://accounts.google.com`, `https://appleid.apple.com`) or AWS Cognito's `identities`
+  * array / `cognito:username` prefix so multi-login identities resolve accurately per provider.
   */
 final case class Claims(
     subject: String,
@@ -22,10 +23,13 @@ final case class Claims(
     emailVerified: Boolean = true
 )
 
-/** Validates a Cognito RS256 JWT against the JWKS: pick the key by `kid`, verify signature + expiry (jwt-scala), then
-  * check issuer/audience. Pure of HTTP/DB — the key source is injected (`Jwks`), so CI runs against a local test-JWKS.
+/** Validates RS256 OIDC JWTs (AWS Cognito, Google OAuth 2.0, Apple Sign-In) against the injected `Jwks`: pick the key
+  * by `kid`, verify signature + expiry (`jwt-scala`), then check allowed issuers/audiences.
   */
 object JwtVerifier {
+  val GoogleIssuers: Set[String] = Set("https://accounts.google.com", "accounts.google.com")
+  val AppleIssuers: Set[String] = Set("https://appleid.apple.com")
+
   def normalizeProvider(rawName: String, rawType: Option[String] = None): String = {
     val clean = Option(rawName).map(_.trim).getOrElse("")
     val lower = clean.toLowerCase
@@ -60,7 +64,16 @@ object JwtVerifier {
         s"${other.headOption.map(_.toUpper).getOrElse("")}${other.drop(1)}"
     }
 
-  private def extractFederatedIdentity(c: HCursor): (String, Option[String]) = {
+  private def extractFederatedIdentity(
+      c: HCursor,
+      issuerOpt: Option[String],
+      subOpt: Option[String]
+  ): (String, Option[String]) = {
+    val fromDirectOidcIssuer = issuerOpt.map(_.trim).flatMap {
+      case iss if GoogleIssuers.contains(iss) => Some(("google", subOpt.filter(_.nonEmpty)))
+      case iss if AppleIssuers.contains(iss) => Some(("apple", subOpt.filter(_.nonEmpty)))
+      case _ => None
+    }
     val fromIdentities = {
       val idCursor = c.downField("identities").downArray
       val pName = idCursor.get[String]("providerName").toOption.map(_.trim).filter(_.nonEmpty)
@@ -78,7 +91,8 @@ object JwtVerifier {
         Some(("apple", Some(u.stripPrefix("SignInWithApple_")).filter(_.nonEmpty)))
       case _ => None
     }
-    fromIdentities
+    fromDirectOidcIssuer
+      .orElse(fromIdentities)
       .orElse(fromExplicit)
       .orElse(fromCognitoUsername)
       .getOrElse(("cognito_native", None))
@@ -108,8 +122,9 @@ object JwtVerifier {
             JwtCirce.decode(token, key, Seq(JwtAlgorithm.RS256)) match {
               case Failure(e) => Left(s"invalid token: ${e.getMessage}")
               case Success(claim) =>
+                val allowedIssuers = issuer.split(',').map(_.trim).filter(_.nonEmpty).toSet
                 val allowedAudiences = audience.split(',').map(_.trim).filter(_.nonEmpty).toSet
-                if (issuer.nonEmpty && !claim.issuer.contains(issuer)) Left("bad issuer")
+                if (allowedIssuers.nonEmpty && !claim.issuer.exists(allowedIssuers.contains)) Left("bad issuer")
                 else if (allowedAudiences.nonEmpty && !claim.audience.exists(_.exists(allowedAudiences.contains)))
                   Left("bad audience")
                 else
@@ -125,7 +140,7 @@ object JwtVerifier {
                           .orElse(c.get[String]("role").toOption)
                           .getOrElse("staff")
                         val impersonatedBy = c.get[String]("impersonated_by").toOption // act-as: the real admin
-                        val (provider, providerSub) = extractFederatedIdentity(c)
+                        val (provider, providerSub) = extractFederatedIdentity(c, claim.issuer, claim.subject)
                         val emailVerified = extractEmailVerified(c)
                         Claims(
                           subject = claim.subject.getOrElse(""),

@@ -284,7 +284,11 @@ export function SignInMethodsCard({
       return;
     }
     setRedirecting(null);
-    setErrMsg("Cognito Hosted UI domain is not configured yet (set VITE_COGNITO_HOSTED_DOMAIN).");
+    setErrMsg(
+      cognitoProvider === "Google"
+        ? "Google OAuth client is not set yet: add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET to .env (with Authorized Redirect URI http://localhost:23020/auth/callback in Google Cloud Console), or set COGNITO_HOSTED_DOMAIN + COGNITO_CLIENT_ID."
+        : "OAuth provider is not configured yet: set COGNITO_HOSTED_DOMAIN + COGNITO_CLIENT_ID (or APPLE_SERVICES_ID) in .env.",
+    );
   };
 
   const identities: IdentityView[] = idsQ.data?.identities ?? [];

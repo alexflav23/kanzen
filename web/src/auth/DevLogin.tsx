@@ -301,7 +301,11 @@ export function DevLogin() {
       return;
     }
     setBusy(null);
-    setError("Cognito Hosted UI domain is not configured yet (set VITE_COGNITO_HOSTED_DOMAIN).");
+    setError(
+      provider === "Google"
+        ? "Google OAuth client is not set yet: add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET to .env (with redirect URI http://localhost:23020/auth/callback), or set COGNITO_HOSTED_DOMAIN + COGNITO_CLIENT_ID."
+        : "OAuth provider is not configured yet: set COGNITO_HOSTED_DOMAIN + COGNITO_CLIENT_ID in .env.",
+    );
   };
 
   const handleCognitoStep = (s: SignInStep) => {

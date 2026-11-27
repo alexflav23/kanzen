@@ -37,12 +37,10 @@ object Api {
     val calSync: com.kanzen.calendar.CalendarSync =
       if (dev.isDefined) new com.kanzen.calendar.StubCalendarSync(wsAuth)
       else new com.kanzen.calendar.HttpCalendarSync(xa, wsAuth)
-    val devEps =
-      dev.map(Dev.serverEndpoint).toList ++
-        dev.map(_ => Dev.outboxServerEndpoint(xa)).toList ++
-        dev.toList.flatMap(d => Dev.oauthServerEndpoints(d, xa))
+    val devEps = dev.map(Dev.serverEndpoint).toList ++ dev.map(_ => Dev.outboxServerEndpoint(xa)).toList
     val public = interp.toRoutes(
       Blobs.serverEndpoints(store, blobSecret, Some(xa)) ++ Tenants.publicServerEndpoints(xa, mailer, blobSecret)
+        ++ OAuthBroker.publicServerEndpoints(auth.jwks)
         ++ WorkspaceUsers.publicServerEndpoints(auth, xa, dev)
         ++ Calendar.publicServerEndpoints(xa, blobSecret)
         ++ devEps
@@ -91,7 +89,7 @@ object Api {
     )
     val swagger = List(
       Health.endpoint
-    ) ++ Me.endpoints ++ Tenants.endpoints ++ WorkspaceUsers.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
+    ) ++ Me.endpoints ++ OAuthBroker.endpoints ++ Tenants.endpoints ++ WorkspaceUsers.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
       Locations.endpoints ++ Defects.endpoints ++ Assets.endpoints ++ Valuations.endpoints ++
       AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++ Drive.endpoints ++
       People.endpoints ++ Vendors.endpoints ++ Bank.endpoints ++ Receipts.endpoints ++ Reconciliation.endpoints ++

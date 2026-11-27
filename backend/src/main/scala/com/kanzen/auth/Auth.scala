@@ -9,9 +9,23 @@ import sttp.model.StatusCode
   * is bad; 403 if it's valid but maps to no active account. Wired into every secured endpoint via
   * `serverSecurityLogic`.
   */
-final case class Auth(jwks: Jwks, issuer: String, audience: String, resolve: Claims => IO[Option[Principal]]) {
+final case class Auth(
+    jwks: Jwks,
+    issuer: String,
+    audience: String,
+    resolve: Claims => IO[Option[Principal]],
+    extraAudiences: IO[List[String]] = IO.pure(Nil)
+) {
+  def verifyToken(token: String): IO[Either[String, Claims]] =
+    extraAudiences.flatMap { extras =>
+      val effectiveAudience =
+        if (audience.isEmpty) ""
+        else (audience :: extras.filter(_.nonEmpty)).distinct.mkString(",")
+      JwtVerifier.verify(token, jwks, issuer, effectiveAudience)
+    }
+
   def securityLogic(token: String): IO[Either[(StatusCode, ApiError), Principal]] =
-    JwtVerifier.verify(token, jwks, issuer, audience).flatMap {
+    verifyToken(token).flatMap {
       case Left(msg) => IO.pure(Left((StatusCode.Unauthorized, ApiError(401, "unauthorized", msg))))
       case Right(c) =>
         resolve(c).map {

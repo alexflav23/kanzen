@@ -21,11 +21,13 @@ object MultiLoginAndOnboardingIT extends IOSuite {
   override def sharedResource = TestDb.transactor
 
   test(
-    "JwtVerifier parses Cognito federated identities (Google, SignInWithApple, custom OIDC/SAML) accurately"
-  ) { _ =>
+    "JwtVerifier and Auth parse direct Google/Apple OIDC tokens (accounts.google.com) and Cognito federated tokens accurately"
+  ) { xa =>
     for {
       dev <- DevAuth.generate("https://cognito-idp.eu-west-1.amazonaws.com/pool-multi", "web-client")
+      directGoogleDev <- DevAuth.generate("https://accounts.google.com", "999888-direct.apps.googleusercontent.com")
       gTok = dev.mint("founder.personal@gmail.com", "principal", provider = Some("Google"), providerSub = Some("g-123"))
+      directGoogleTok = directGoogleDev.mint("direct.user@gmail.com", "staff", providerSub = Some("google-sub-777"))
       aTok = dev.mint(
         "relay99@privaterelay.appleid.com",
         "principal",
@@ -36,10 +38,23 @@ object MultiLoginAndOnboardingIT extends IOSuite {
       sTok = dev.mint("ad@enterprise.example", "staff", provider = Some("saml:AzureAD"), providerSub = Some("az-7"))
 
       cg <- JwtVerifier.verify(gTok, dev.jwks, "https://cognito-idp.eu-west-1.amazonaws.com/pool-multi", "web-client")
+      authWithDynamicGoogle = Auth(
+        directGoogleDev.jwks,
+        "https://cognito-idp.eu-west-1.amazonaws.com/pool-multi,https://accounts.google.com",
+        "web-client",
+        Principals.resolver(xa),
+        extraAudiences = IO.pure(List("999888-direct.apps.googleusercontent.com"))
+      )
+      cdg <- authWithDynamicGoogle.verifyToken(directGoogleTok)
       ca <- JwtVerifier.verify(aTok, dev.jwks, "https://cognito-idp.eu-west-1.amazonaws.com/pool-multi", "web-client")
       co <- JwtVerifier.verify(oTok, dev.jwks, "https://cognito-idp.eu-west-1.amazonaws.com/pool-multi", "web-client")
       cs <- JwtVerifier.verify(sTok, dev.jwks, "https://cognito-idp.eu-west-1.amazonaws.com/pool-multi", "web-client")
     } yield expect(cg.exists(c => c.provider == "google" && c.providerSubject.contains("g-123"))) and
+      expect(
+        cdg.exists(c =>
+          c.provider == "google" && c.providerSubject.contains("google-sub-777") && c.email == "direct.user@gmail.com"
+        )
+      ) and
       expect(ca.exists(c => c.provider == "apple" && c.providerSubject.contains("apple-999"))) and
       expect(co.exists(c => c.provider == "oidc:okta" && c.providerSubject.contains("okta-42"))) and
       expect(cs.exists(c => c.provider == "saml:azuread" && c.providerSubject.contains("az-7")))

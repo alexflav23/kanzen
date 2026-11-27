@@ -257,7 +257,7 @@ object Me {
         )
       )
     else
-      JwtVerifier.verify(req.idToken.trim, a.jwks, a.issuer, a.audience).flatMap {
+      a.verifyToken(req.idToken.trim).flatMap {
         case Left(err) =>
           IO.pure(
             Left((StatusCode.BadRequest, ApiError(400, "invalid_identity_token", s"Invalid identity token: $err")))
