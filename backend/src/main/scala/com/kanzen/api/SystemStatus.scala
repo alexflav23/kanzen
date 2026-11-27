@@ -72,7 +72,7 @@ object SystemStatus {
   private def badReq(m: String): (StatusCode, ApiError) =
     (StatusCode.BadRequest, ApiError(400, "bad_request", m))
 
-  private val ALLOWED_CURRENCIES = Set("native", "GBP", "SGD", "USD", "EUR")
+  private val ALLOWED_CURRENCIES = Set("native", "GBP", "SGD", "USD", "EUR", "CHF")
 
   def getStatus(xa: Transactor[IO], cfg: Option[AppConfig], devEnabled: Boolean, p: Principal): IO[Out[StatusResp]] = {
     val tid = p.tenantId

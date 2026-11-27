@@ -6,6 +6,9 @@ import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
+import doobie.postgres.circe.jsonb.implicits._
+import io.circe.Json
+import io.circe.syntax._
 
 import java.time.{Instant, LocalDate}
 import java.util.UUID
@@ -50,12 +53,76 @@ final case class Holding(
     priceObservedAt: Option[Instant] = None,
     priceProvider: Option[String] = None,
     freshness: String = MarketCalendar.Unavailable,
-    isOverride: Boolean = false
+    isOverride: Boolean = false,
+    currency: String = "GBP"
 )
 
 final case class OpenLot(id: UUID, quantity: Double, costBasisMinor: Long, acquiredOn: LocalDate)
 
-/** F40 / #16 — cost-basis lot accounting, FIFO closes, time-series security prices with provenance + calendar-aware
+final case class InvestmentDistribution(
+    id: UUID,
+    tenantId: UUID,
+    ownerId: Option[UUID],
+    entityId: UUID,
+    securityId: UUID,
+    symbol: String,
+    kind: String,
+    grossAmountMinor: Long,
+    withholdingTaxMinor: Long,
+    netAmountMinor: Long,
+    currency: String,
+    reinvestedQuantity: Option[Double],
+    reinvestedLotId: Option[UUID],
+    exDate: Option[LocalDate],
+    paidOn: LocalDate,
+    notes: Option[String],
+    createdAt: Instant
+)
+
+final case class LotAdjustmentAudit(
+    lotId: UUID,
+    acquiredOn: LocalDate,
+    oldQuantity: Double,
+    newQuantity: Double,
+    oldCostBasisMinor: Long,
+    newCostBasisMinor: Long,
+    spawnedChildLotId: Option[UUID]
+)
+
+final case class CorporateActionRecord(
+    id: UUID,
+    tenantId: UUID,
+    ownerId: Option[UUID],
+    entityId: UUID,
+    securityId: UUID,
+    symbol: String,
+    targetSecurityId: Option[UUID],
+    actionType: String,
+    effectiveDate: LocalDate,
+    ratioNumerator: Double,
+    ratioDenominator: Double,
+    cashAmountMinor: Long,
+    basisAllocationPct: Option[Double],
+    lotAdjustments: Json,
+    notes: Option[String],
+    createdAt: Instant
+)
+
+final case class RealizedLotDisposal(
+    lotId: UUID,
+    entityId: Option[UUID],
+    securityId: UUID,
+    symbol: String,
+    currency: String,
+    acquiredOn: LocalDate,
+    closedOn: LocalDate,
+    costBasisClosedMinor: Long,
+    proceedsMinor: Long,
+    realizedGainMinor: Long
+)
+
+/** F40 / #16 / #21 — cost-basis lot accounting, FIFO closes, dividends/DRIP, corporate actions (`stock_split`,
+  * `reverse_split`, `return_of_capital`, `spin_off`), time-series security prices with provenance + calendar-aware
   * staleness, and Principal-only tenant-scoped price overrides. Records investments; never executes trades.
   */
 object InvestmentService {
@@ -71,6 +138,57 @@ object InvestmentService {
         go(remaining - take, ls.tail, (lot.id, take, cost) :: acc)
       }
     go(sellQty, lots.sortBy(_.acquiredOn.toEpochDay), Nil)
+  }
+
+  /** Pure calculation of lot quantity & cost-basis adjustments for a corporate action (#21). */
+  def computeLotAdjustments(
+      lots: List[OpenLot],
+      actionType: String,
+      ratioNumerator: Double,
+      ratioDenominator: Double,
+      cashAmountMinor: Long,
+      basisAllocationPct: Option[Double]
+  ): Either[String, List[(OpenLot, Double, Long, Option[(Double, Long)])]] = {
+    if (ratioNumerator <= 0.0 || ratioDenominator <= 0.0)
+      Left("ratioNumerator and ratioDenominator must be > 0")
+    else if (lots.isEmpty)
+      Right(Nil)
+    else {
+      val totalQty = lots.map(_.quantity).sum
+      val factor = ratioNumerator / ratioDenominator
+      actionType match {
+        case "stock_split" | "reverse_split" =>
+          Right(lots.map { l =>
+            val cashShare =
+              if (totalQty > 0 && cashAmountMinor > 0) math.round(cashAmountMinor * (l.quantity / totalQty)) else 0L
+            val newQty = l.quantity * factor
+            val newBasis = math.max(0L, l.costBasisMinor - cashShare)
+            (l, newQty, newBasis, None)
+          })
+        case "return_of_capital" =>
+          if (cashAmountMinor <= 0L) Left("return_of_capital requires positive cashAmountMinor")
+          else
+            Right(lots.map { l =>
+              val rocShare = if (totalQty > 0) math.round(cashAmountMinor * (l.quantity / totalQty)) else 0L
+              val newBasis = math.max(0L, l.costBasisMinor - rocShare)
+              (l, l.quantity, newBasis, None)
+            })
+        case "spin_off" =>
+          basisAllocationPct match {
+            case Some(pct) if pct > 0.0 && pct <= 100.0 =>
+              Right(lots.map { l =>
+                val childBasis = math.round(l.costBasisMinor * (pct / 100.0))
+                val parentBasis = math.max(0L, l.costBasisMinor - childBasis)
+                val childQty = l.quantity * factor
+                (l, l.quantity, parentBasis, Some((childQty, childBasis)))
+              })
+            case _ =>
+              Left("spin_off requires basisAllocationPct in (0, 100]")
+          }
+        case other =>
+          Left(s"unsupported corporate actionType '$other'")
+      }
+    }
   }
 }
 
@@ -90,22 +208,26 @@ object InvestmentRepo {
       .query[UUID]
       .unique
 
-  /** Securities visible to `tenantId`: shared market tickers (`tenant_id is null`) plus custom securities created in
-    * `tenantId`.
-    */
   def securities(tenantId: UUID): ConnectionIO[List[Security]] =
     sql"""select id, symbol, name, currency, asset_class from securities
           where tenant_id is null or tenant_id = $tenantId order by symbol"""
       .query[Security]
       .to[List]
 
-  /** Background quote-refresh worker iterates all registered tickers. */
   def securities: ConnectionIO[List[Security]] =
     sql"select id, symbol, name, currency, asset_class from securities order by symbol".query[Security].to[List]
 
   def findSecurity(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[Security]] =
     sql"""select id, symbol, name, currency, asset_class from securities
           where id = $id and (tenant_id is null or tenant_id = $tenantId)"""
+      .query[Security]
+      .option
+
+  def findSecurityBySymbol(symbol: String, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[Security]] =
+    sql"""select id, symbol, name, currency, asset_class from securities
+          where upper(symbol) = ${symbol.trim.toUpperCase}
+            and (tenant_id = $tenantId or tenant_id is null)
+          order by tenant_id nulls last limit 1"""
       .query[Security]
       .option
 
@@ -243,18 +365,26 @@ object InvestmentRepo {
       acquiredOn: LocalDate,
       tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[UUID] =
-    sql"""insert into investment_lots (tenant_id, owner_id, entity_id, security_id, quantity, cost_basis_minor, acquired_on)
-          values ($tenantId, $ownerId, $entityId, $securityId, $quantity, $costBasisMinor, $acquiredOn) returning id"""
+    sql"""insert into investment_lots (
+            tenant_id, owner_id, entity_id, security_id, quantity, cost_basis_minor,
+            initial_quantity, initial_cost_basis_minor, acquired_on
+          )
+          values (
+            $tenantId, $ownerId, $entityId, $securityId, $quantity, $costBasisMinor,
+            $quantity, $costBasisMinor, $acquiredOn
+          )
+          returning id"""
       .query[UUID]
       .unique
 
   def openLots(entityId: UUID, securityId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[OpenLot]] =
-    sql"""select id, quantity, cost_basis_minor, acquired_on from investment_lots
+    sql"""select id, quantity::double precision, cost_basis_minor, acquired_on from investment_lots
           where entity_id = $entityId and security_id = $securityId and tenant_id = $tenantId and status = 'open'
-          order by acquired_on"""
+          order by acquired_on, created_at"""
       .query[OpenLot]
       .to[List]
 
+  /** Close (or partially close!) a FIFO lot while preserving remaining open shares & cost basis accurately! */
   def closeLot(
       lotId: UUID,
       qtyClosed: Double,
@@ -263,10 +393,266 @@ object InvestmentRepo {
       on: LocalDate,
       tenantId: UUID = Tenant.DefaultId
   ): ConnectionIO[Int] =
-    sql"""update investment_lots set status = 'closed', closed_on = $on, quantity = quantity - $qtyClosed,
-            proceeds_minor = coalesce(proceeds_minor,0) + $proceedsMinor,
-            realized_gain_minor = coalesce(realized_gain_minor,0) + $realizedGainMinor
-          where id = $lotId and tenant_id = $tenantId""".update.run
+    sql"""select quantity::double precision, cost_basis_minor from investment_lots
+          where id = $lotId and tenant_id = $tenantId"""
+      .query[(Double, Long)]
+      .option
+      .flatMap {
+        case None => 0.pure[ConnectionIO]
+        case Some((curQty, curBasis)) =>
+          val remQty = curQty - qtyClosed
+          val closedCost = proceedsMinor - realizedGainMinor
+          if (remQty <= 1e-9) {
+            sql"""update investment_lots
+                  set status = 'closed',
+                      closed_on = $on,
+                      quantity = 0,
+                      proceeds_minor = coalesce(proceeds_minor, 0) + $proceedsMinor,
+                      realized_gain_minor = coalesce(realized_gain_minor, 0) + $realizedGainMinor
+                  where id = $lotId and tenant_id = $tenantId""".update.run
+          } else {
+            // Partial FIFO close: reduce open lot's quantity & cost basis, and insert an immutable closed lot record for the sold slice!
+            val remBasis = math.max(0L, curBasis - closedCost)
+            for {
+              n <- sql"""update investment_lots
+                         set quantity = $remQty,
+                             cost_basis_minor = $remBasis
+                         where id = $lotId and tenant_id = $tenantId""".update.run
+              _ <- sql"""insert into investment_lots (
+                           tenant_id, owner_id, entity_id, security_id, quantity, cost_basis_minor,
+                           initial_quantity, initial_cost_basis_minor, acquired_on, status, closed_on,
+                           proceeds_minor, realized_gain_minor
+                         )
+                         select tenant_id, owner_id, entity_id, security_id, 0, $closedCost,
+                                $qtyClosed, $closedCost, acquired_on, 'closed', $on,
+                                $proceedsMinor, $realizedGainMinor
+                         from investment_lots
+                         where id = $lotId and tenant_id = $tenantId""".update.run
+            } yield n
+          }
+      }
+
+  /** Record a cash dividend, DRIP reinvested dividend, interest distribution, or return of capital (#21, #33). */
+  def recordDistribution(
+      ownerId: UUID,
+      entityId: UUID,
+      securityId: UUID,
+      kind: String,
+      grossAmountMinor: Long,
+      withholdingTaxMinor: Long,
+      currency: String,
+      reinvestedQuantity: Option[Double],
+      exDate: Option[LocalDate],
+      paidOn: LocalDate,
+      notes: Option[String],
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[InvestmentDistribution] = {
+    val net = math.max(0L, grossAmountMinor - withholdingTaxMinor)
+    val ccy = currency.trim.toUpperCase
+    for {
+      dripLotOpt <-
+        if (kind == "reinvested_dividend" && reinvestedQuantity.exists(_ > 0.0))
+          buy(ownerId, entityId, securityId, reinvestedQuantity.get, net, paidOn, tenantId).map(Option(_))
+        else Option.empty[UUID].pure[ConnectionIO]
+      _ <-
+        if (kind == "return_of_capital" && net > 0L)
+          openLots(entityId, securityId, tenantId).flatMap { lots =>
+            val totalQty = lots.map(_.quantity).sum
+            if (totalQty <= 0.0) ().pure[ConnectionIO]
+            else
+              lots.traverse_ { l =>
+                val shareRoc = math.round(net * (l.quantity / totalQty))
+                val nextBasis = math.max(0L, l.costBasisMinor - shareRoc)
+                sql"update investment_lots set cost_basis_minor = $nextBasis where id = ${l.id} and tenant_id = $tenantId".update.run
+              }
+          }
+        else ().pure[ConnectionIO]
+      distId <- sql"""insert into investment_distributions (
+                        tenant_id, owner_id, entity_id, security_id, kind, gross_amount_minor,
+                        withholding_tax_minor, net_amount_minor, currency, reinvested_quantity,
+                        reinvested_lot_id, ex_date, paid_on, notes
+                      )
+                      values (
+                        $tenantId, $ownerId, $entityId, $securityId, $kind, $grossAmountMinor,
+                        $withholdingTaxMinor, $net, $ccy, $reinvestedQuantity,
+                        $dripLotOpt, $exDate, $paidOn, $notes
+                      )
+                      returning id""".query[UUID].unique
+      created <- findDistribution(distId, tenantId)
+    } yield created
+  }
+
+  private def findDistribution(id: UUID, tenantId: UUID): ConnectionIO[InvestmentDistribution] =
+    sql"""select d.id, d.tenant_id, d.owner_id, d.entity_id, d.security_id, s.symbol, d.kind,
+                 d.gross_amount_minor, d.withholding_tax_minor, d.net_amount_minor, d.currency,
+                 d.reinvested_quantity::double precision, d.reinvested_lot_id, d.ex_date, d.paid_on,
+                 d.notes, d.created_at
+          from investment_distributions d
+          join securities s on s.id = d.security_id
+          where d.id = $id and d.tenant_id = $tenantId"""
+      .query[InvestmentDistribution]
+      .unique
+
+  def listDistributions(
+      ownerId: UUID,
+      entityId: Option[UUID],
+      securityId: Option[UUID] = None,
+      fromOpt: Option[LocalDate] = None,
+      toOpt: Option[LocalDate] = None,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[List[InvestmentDistribution]] = {
+    val eCond = entityId.fold(Fragment.empty)(e => fr"and d.entity_id = $e")
+    val sCond = securityId.fold(Fragment.empty)(s => fr"and d.security_id = $s")
+    val fCond = fromOpt.fold(Fragment.empty)(f => fr"and d.paid_on >= $f")
+    val tCond = toOpt.fold(Fragment.empty)(t => fr"and d.paid_on <= $t")
+    (fr"""select d.id, d.tenant_id, d.owner_id, d.entity_id, d.security_id, s.symbol, d.kind,
+                 d.gross_amount_minor, d.withholding_tax_minor, d.net_amount_minor, d.currency,
+                 d.reinvested_quantity::double precision, d.reinvested_lot_id, d.ex_date, d.paid_on,
+                 d.notes, d.created_at
+          from investment_distributions d
+          join securities s on s.id = d.security_id
+          where d.owner_id = $ownerId and d.tenant_id = $tenantId""" ++ eCond ++ sCond ++ fCond ++ tCond ++
+      fr"order by d.paid_on desc, d.created_at desc")
+      .query[InvestmentDistribution]
+      .to[List]
+  }
+
+  /** Apply a corporate action (`stock_split`, `reverse_split`, `return_of_capital`, `spin_off`) deterministically to
+    * open FIFO lots held on or before `effectiveDate`, preserving audit history (#21).
+    */
+  def applyCorporateAction(
+      ownerId: UUID,
+      entityId: UUID,
+      securityId: UUID,
+      targetSecurityId: Option[UUID],
+      actionType: String,
+      effectiveDate: LocalDate,
+      ratioNumerator: Double,
+      ratioDenominator: Double,
+      cashAmountMinor: Long,
+      basisAllocationPct: Option[Double],
+      notes: Option[String],
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[Either[String, CorporateActionRecord]] = {
+    val openOnDateQ =
+      sql"""select id, quantity::double precision, cost_basis_minor, acquired_on
+            from investment_lots
+            where entity_id = $entityId and security_id = $securityId and tenant_id = $tenantId
+              and status = 'open' and acquired_on <= $effectiveDate
+            order by acquired_on, created_at"""
+        .query[OpenLot]
+        .to[List]
+
+    openOnDateQ.flatMap { lots =>
+      if (actionType == "spin_off" && targetSecurityId.isEmpty)
+        "spin_off requires targetSecurityId".asLeft[CorporateActionRecord].pure[ConnectionIO]
+      else
+        InvestmentService.computeLotAdjustments(
+          lots,
+          actionType,
+          ratioNumerator,
+          ratioDenominator,
+          cashAmountMinor,
+          basisAllocationPct
+        ) match {
+          case Left(err) => err.asLeft[CorporateActionRecord].pure[ConnectionIO]
+          case Right(plan) =>
+            for {
+              audits <- plan.traverse { case (lot, newQty, newBasis, childSpecOpt) =>
+                for {
+                  _ <- sql"""update investment_lots
+                             set quantity = $newQty,
+                                 cost_basis_minor = $newBasis
+                             where id = ${lot.id} and tenant_id = $tenantId""".update.run
+                  childLotIdOpt <- childSpecOpt match {
+                    case Some((childQty, childBasis)) if targetSecurityId.isDefined =>
+                      buy(ownerId, entityId, targetSecurityId.get, childQty, childBasis, lot.acquiredOn, tenantId)
+                        .map(Option(_))
+                    case _ => Option.empty[UUID].pure[ConnectionIO]
+                  }
+                } yield Json.obj(
+                  "lotId" -> lot.id.asJson,
+                  "acquiredOn" -> lot.acquiredOn.toString.asJson,
+                  "oldQuantity" -> lot.quantity.asJson,
+                  "newQuantity" -> newQty.asJson,
+                  "oldCostBasisMinor" -> lot.costBasisMinor.asJson,
+                  "newCostBasisMinor" -> newBasis.asJson,
+                  "spawnedChildLotId" -> childLotIdOpt.asJson
+                )
+              }
+              auditJson = Json.fromValues(audits)
+              caId <- sql"""insert into corporate_actions (
+                              tenant_id, owner_id, entity_id, security_id, target_security_id,
+                              action_type, effective_date, ratio_numerator, ratio_denominator,
+                              cash_amount_minor, basis_allocation_pct, lot_adjustments, notes
+                            )
+                            values (
+                              $tenantId, $ownerId, $entityId, $securityId, $targetSecurityId,
+                              $actionType, $effectiveDate, $ratioNumerator, $ratioDenominator,
+                              $cashAmountMinor, $basisAllocationPct, $auditJson, $notes
+                            )
+                            returning id""".query[UUID].unique
+              rec <- findCorporateAction(caId, tenantId)
+            } yield rec.asRight[String]
+        }
+    }
+  }
+
+  private def findCorporateAction(id: UUID, tenantId: UUID): ConnectionIO[CorporateActionRecord] =
+    sql"""select ca.id, ca.tenant_id, ca.owner_id, ca.entity_id, ca.security_id, s.symbol,
+                 ca.target_security_id, ca.action_type, ca.effective_date,
+                 ca.ratio_numerator::double precision, ca.ratio_denominator::double precision,
+                 ca.cash_amount_minor, ca.basis_allocation_pct::double precision,
+                 ca.lot_adjustments, ca.notes, ca.created_at
+          from corporate_actions ca
+          join securities s on s.id = ca.security_id
+          where ca.id = $id and ca.tenant_id = $tenantId"""
+      .query[CorporateActionRecord]
+      .unique
+
+  def listCorporateActions(
+      ownerId: UUID,
+      entityId: Option[UUID],
+      securityId: Option[UUID] = None,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[List[CorporateActionRecord]] = {
+    val eCond = entityId.fold(Fragment.empty)(e => fr"and ca.entity_id = $e")
+    val sCond = securityId.fold(Fragment.empty)(s => fr"and ca.security_id = $s")
+    (fr"""select ca.id, ca.tenant_id, ca.owner_id, ca.entity_id, ca.security_id, s.symbol,
+                 ca.target_security_id, ca.action_type, ca.effective_date,
+                 ca.ratio_numerator::double precision, ca.ratio_denominator::double precision,
+                 ca.cash_amount_minor, ca.basis_allocation_pct::double precision,
+                 ca.lot_adjustments, ca.notes, ca.created_at
+          from corporate_actions ca
+          join securities s on s.id = ca.security_id
+          where ca.owner_id = $ownerId and ca.tenant_id = $tenantId""" ++ eCond ++ sCond ++
+      fr"order by ca.effective_date desc, ca.created_at desc")
+      .query[CorporateActionRecord]
+      .to[List]
+  }
+
+  /** Closed FIFO lot disposals within `[from, to]` for CGT & TWR reporting (#21, #33). */
+  def realizedDisposalsInPeriod(
+      ownerId: UUID,
+      entityId: Option[UUID],
+      from: LocalDate,
+      to: LocalDate,
+      tenantId: UUID = Tenant.DefaultId
+  ): ConnectionIO[List[RealizedLotDisposal]] = {
+    val eCond = entityId.fold(Fragment.empty)(e => fr"and l.entity_id = $e")
+    (fr"""select l.id, l.entity_id, l.security_id, s.symbol, s.currency,
+                 l.acquired_on, l.closed_on,
+                 coalesce(l.proceeds_minor, 0) - coalesce(l.realized_gain_minor, 0),
+                 coalesce(l.proceeds_minor, 0),
+                 coalesce(l.realized_gain_minor, 0)
+          from investment_lots l
+          join securities s on s.id = l.security_id
+          where l.owner_id = $ownerId and l.tenant_id = $tenantId
+            and l.status = 'closed' and l.closed_on between $from and $to""" ++ eCond ++
+      fr"order by l.closed_on asc, l.created_at asc")
+      .query[RealizedLotDisposal]
+      .to[List]
+  }
 
   /** Open holdings per security for an entity within `tenantId`, valued at the resolved observation `<= asOf`
     * (preferring tenant-scoped Principal override when present; never fabricating a quote when unavailable).
@@ -303,7 +689,49 @@ object InvestmentRepo {
             priceObservedAt = q.observedAt,
             priceProvider = q.provider,
             freshness = q.freshness,
-            isOverride = q.isOverride
+            isOverride = q.isOverride,
+            currency = ccy
+          )
+        }
+      }
+    }
+  }
+
+  /** Open holdings grouped by `(entityId, security)` for ownership-weighted consolidated reporting (#21, #37). */
+  def holdingsWithEntity(
+      ownerId: UUID,
+      entityId: Option[UUID],
+      tenantId: UUID = Tenant.DefaultId,
+      asOf: LocalDate = LocalDate.now()
+  ): ConnectionIO[List[(Option[UUID], Holding)]] = {
+    val ent = entityId.map(e => fr"and l.entity_id = $e").getOrElse(Fragment.empty)
+    val baseQ =
+      (fr"""select l.entity_id, l.security_id, sec.symbol, sec.name, sec.currency, sec.asset_class,
+                   sum(l.quantity)::double precision, sum(l.cost_basis_minor)::bigint
+            from investment_lots l join securities sec on sec.id = l.security_id
+            where l.status = 'open' and l.owner_id = $ownerId and l.tenant_id = $tenantId""" ++ ent ++
+        fr"group by l.entity_id, l.security_id, sec.symbol, sec.name, sec.currency, sec.asset_class order by sec.symbol")
+        .query[(Option[UUID], UUID, String, String, String, String, Double, Long)]
+        .to[List]
+
+    baseQ.flatMap { rows =>
+      rows.traverse { case (eidOpt, sid, sym, nm, ccy, ac, qty, cost) =>
+        resolveQuoteForSecurity(Security(sid, sym, nm, ccy, ac), tenantId, asOf).map { q =>
+          val mkt = q.priceMinor.map(p => math.round(qty * p)).getOrElse(0L)
+          eidOpt -> Holding(
+            securityId = sid,
+            symbol = sym,
+            quantity = qty,
+            costBasisMinor = cost,
+            marketValueMinor = mkt,
+            unrealizedGainMinor = mkt - cost,
+            priceMinor = q.priceMinor,
+            priceEffectiveDate = q.effectiveDate,
+            priceObservedAt = q.observedAt,
+            priceProvider = q.provider,
+            freshness = q.freshness,
+            isOverride = q.isOverride,
+            currency = ccy
           )
         }
       }
