@@ -20,23 +20,54 @@ final case class BudgetRow(
     categoryName: Option[String]
 )
 
-/** F17 — per-property/category budgets with budget-vs-actual. Actual = SUM(approved expenses) in the current period
-  * window (monthly/quarterly/annually) matching the budget's property + category scope; same-currency (no FX).
+/** F17 / #19 — per-property/category budgets with budget-vs-actual. Actual = SUM(net approved expenses) in the current
+  * period window matching the budget's property + category scope; same-currency (no FX). Explicit refund links reduce
+  * net spend and internal transfers are never counted as spend.
   */
 object BudgetRepo {
   private val PERIODS = Set("monthly", "quarterly", "annually")
   def validPeriod(p: String): Boolean = PERIODS.contains(p)
 
-  /** All budgets in `tenantId` with their tenant-scoped actuals. */
+  /** All budgets in `tenantId` with their tenant-scoped net actuals (excluding internal transfers & subtracting
+    * refunds).
+    */
   def list(tenantId: UUID): ConnectionIO[List[BudgetRow]] =
     sql"""
       select b.id, b.property_id, b.category_id, b.period, b.amount_minor, b.currency,
         coalesce((
-          select sum(e.amount_minor) from expenses e
+          select sum(
+            greatest(
+              e.amount_minor - coalesce((
+                select sum(tl.amount_minor)
+                from transaction_links tl
+                where tl.tenant_id = $tenantId
+                  and tl.link_kind = 'refund_reversal'
+                  and tl.expense_id = e.id
+                  and upper(tl.currency) = upper(e.currency)
+              ), 0),
+              0
+            )
+          )
+          from expenses e
           where e.deleted_at is null and e.tenant_id = $tenantId
             and e.status = 'approved' and e.currency = b.currency
             and (b.property_id is null or e.property_id = b.property_id)
             and (b.category_id is null or e.category_id = b.category_id)
+            and not exists (
+              select 1
+              from match_members mmExp
+              join match_members mmTx
+                on mmTx.match_id = mmExp.match_id
+               and mmTx.tenant_id = $tenantId
+               and mmTx.member_type = 'transaction'
+              join bank_transactions bt
+                on bt.id = mmTx.member_id
+               and bt.tenant_id = $tenantId
+               and bt.classification = 'internal_transfer'
+              where mmExp.tenant_id = $tenantId
+                and mmExp.member_type = 'expense'
+                and mmExp.member_id = e.id
+            )
             and coalesce(e.incurred_on, e.created_at::date) >= date_trunc(
               case b.period when 'annually' then 'year' when 'quarterly' then 'quarter' else 'month' end,
               current_date)::date
