@@ -32,10 +32,12 @@ const styles = stylex.create({
   // Compact 3-segment switcher for sidebar + sign-in screen
   quickBar: {
     display: "grid",
-    gridTemplateColumns: "repeat(3, 1fr)",
+    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
     gap: "3px",
     padding: "3px",
-    borderRadius: radius.sm,
+    width: "100%",
+    boxSizing: "border-box",
+    borderRadius: radius.md,
     backgroundColor: colors.bgSunken,
     borderWidth: "1px",
     borderStyle: "solid",
@@ -46,9 +48,13 @@ const styles = stylex.create({
     alignItems: "center",
     justifyContent: "center",
     gap: "5px",
-    padding: "5px 8px",
+    height: "28px",
+    padding: "0 6px",
+    minWidth: 0,
+    whiteSpace: "nowrap",
+    lineHeight: 1,
     borderWidth: 0,
-    borderRadius: "5px",
+    borderRadius: "6px",
     backgroundColor: "transparent",
     color: colors.ink3,
     fontSize: "11.5px",
@@ -250,7 +256,7 @@ export function ThemeQuickBar() {
                 m === "dark" && styles.dotDark,
               )}
             />
-            {m === "kanzen" ? "✦ Kanzen" : THEME_META[m].label}
+            <span>{THEME_META[m].label}</span>
           </button>
         );
       })}

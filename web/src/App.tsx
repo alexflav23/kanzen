@@ -232,13 +232,13 @@ const styles = stylex.create({
   ext: { marginLeft: "auto", color: colors.ink4, display: "inline-flex" },
   spacer: { flex: 1 },
   // account card
-  account: { backgroundColor: colors.bgElev, borderRadius: radius.md, padding: "12px 14px", border: `1px solid ${colors.line}`, display: "flex", alignItems: "center", gap: "10px" },
+  account: { backgroundColor: colors.bgElev, borderRadius: radius.md, padding: "10px 12px", border: `1px solid ${colors.line}`, display: "flex", alignItems: "center", gap: "10px", minWidth: 0 },
   avatar: { width: "28px", height: "28px", borderRadius: "999px", backgroundColor: colors.accent, color: colors.accentInk, display: "grid", placeItems: "center", fontSize: "11px", fontWeight: 600, flexShrink: 0 },
-  who: { flex: 1, minWidth: 0 },
-  whoName: { fontSize: "13px", fontWeight: 500, color: colors.ink },
-  whoRole: { fontSize: "11px", color: colors.ink3, textTransform: "capitalize" },
-  iconBtn: { width: "30px", height: "30px", display: "inline-grid", placeItems: "center", borderRadius: "8px", border: 0, backgroundColor: "transparent", color: colors.ink3, cursor: "pointer" },
-  signout: { padding: "5px 9px", borderRadius: "7px", border: `1px solid ${colors.line}`, backgroundColor: colors.bg, cursor: "pointer", fontSize: "12px", color: colors.ink2 },
+  who: { flex: 1, minWidth: 0, overflow: "hidden" },
+  whoName: { fontSize: "13px", fontWeight: 500, color: colors.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  whoRole: { fontSize: "11px", color: colors.ink3, textTransform: "capitalize", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  iconBtn: { width: "30px", height: "30px", display: "inline-grid", placeItems: "center", borderRadius: radius.pill, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", flexShrink: 0, ":hover": { borderColor: colors.lineStrong, color: colors.ink } },
+  signout: { padding: "5px 10px", borderRadius: "7px", border: `1px solid ${colors.line}`, backgroundColor: colors.bg, cursor: "pointer", fontSize: "12px", color: colors.ink2, flexShrink: 0, whiteSpace: "nowrap" },
   impersonate: { display: "flex", flexDirection: "column", gap: "6px" },
   impersonateLabel: { fontSize: "10.5px", letterSpacing: "0.08em", textTransform: "uppercase", color: colors.ink3, fontWeight: 600 },
   impersonateSelect: { width: "100%", padding: "6px 8px", borderRadius: "7px", border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, fontSize: "12.5px", cursor: "pointer" },
@@ -412,9 +412,6 @@ function Shell() {
               <div {...stylex.props(styles.whoName)}>{persona?.name ?? me?.name ?? "Signed in"}</div>
               <div {...stylex.props(styles.whoRole)}>{role ?? persona?.role}</div>
             </div>
-            <button type="button" onClick={toggle} {...stylex.props(styles.iconBtn)} data-testid="theme-toggle" aria-label="Cycle theme (Kanzen, Light, Dark)" title={`Theme: ${theme} (⌘D)`}>
-              {theme === "kanzen" ? <I.Star size={15} /> : theme === "light" ? <I.Sun size={15} /> : <I.Moon size={15} />}
-            </button>
             <button type="button" onClick={handleSignOut} {...stylex.props(styles.signout)}>Sign out</button>
           </div>
 
@@ -475,6 +472,16 @@ function Shell() {
                 title={mobilePreview ? "Exit mobile preview" : "Preview mobile viewport (390px)"}
               >
                 <span>{mobilePreview ? "Desktop view" : "Mobile"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={toggle}
+                {...stylex.props(styles.iconBtn)}
+                data-testid="theme-toggle"
+                aria-label="Cycle theme (Kanzen, Light, Dark)"
+                title={`Theme: ${theme} (⌘D)`}
+              >
+                {theme === "kanzen" ? <I.Star size={14} /> : theme === "light" ? <I.Sun size={14} /> : <I.Moon size={14} />}
               </button>
               <NotificationsBell />
             </span>

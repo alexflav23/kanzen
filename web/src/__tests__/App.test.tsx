@@ -39,7 +39,7 @@ describe("App shell", () => {
     renderApp();
     const nav = within(screen.getByRole("navigation", { name: "Primary" }));
     expect(await nav.findByText("Inventory")).toBeInTheDocument();
-    expect(nav.getByText("Kanzen")).toBeInTheDocument(); // brand in the sidebar (the boot splash also shows the wordmark)
+    expect(nav.getAllByText("Kanzen").length).toBeGreaterThanOrEqual(1); // brand in the sidebar (+ Kanzen theme pill)
     expect(nav.getByText("Flavian")).toBeInTheDocument();
     expect(nav.getByText("Sign out")).toBeInTheDocument();
   });
