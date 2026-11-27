@@ -61,7 +61,8 @@ object Api {
         ++ Maintenance.serverEndpoints(auth, xa) ++ Products.serverEndpoints(auth, xa)
         ++ Notifications.serverEndpoints(auth, xa) ++ Extensibility.serverEndpoints(auth, xa)
         ++ DataQuality.serverEndpoints(auth, xa) ++ Fx.serverEndpoints(auth, xa)
-        ++ Restructure.serverEndpoints(auth, xa) ++ Calendar.serverEndpoints(auth, xa, blobSecret)
+        ++ Restructure.serverEndpoints(auth, xa) ++ Onboarding.serverEndpoints(auth, xa)
+        ++ Calendar.serverEndpoints(auth, xa, blobSecret)
         ++ Agent.serverEndpoints(auth, xa) ++ Inbox.serverEndpoints(auth, xa, Some(store))
         ++ Collab.serverEndpoints(auth, xa) ++ Drive.serverEndpoints(auth, xa, store, driveClient)
         ++ Search.serverEndpoints(
@@ -84,7 +85,7 @@ object Api {
       Locations.endpoints ++ Defects.endpoints ++ Assets.endpoints ++ Valuations.endpoints ++
       AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++ Drive.endpoints ++
       People.endpoints ++ Vendors.endpoints ++ Bank.endpoints ++ Receipts.endpoints ++ Reconciliation.endpoints ++
-      Ledger.endpoints ++ Expenses.endpoints ++ Tax.endpoints ++ Finance.endpoints ++ Dashboard.endpoints ++ Tasks.endpoints ++ Lists.endpoints ++ Maintenance.endpoints ++ Products.endpoints ++ Notifications.endpoints ++ Extensibility.endpoints ++ DataQuality.endpoints ++ Fx.endpoints ++ Restructure.endpoints ++ Calendar.endpoints ++ Agent.endpoints ++ Inbox.endpoints ++ Collab.endpoints ++ Search.endpoints ++ NlQuery.endpoints ++ Backup.endpoints ++ Wealth.endpoints ++ Investments.endpoints ++ Insights.endpoints ++ Impersonate.endpoints ++ Roles.endpoints ++ RbacAdmin.endpoints ++ Audit.endpoints ++ Collections.endpoints ++ Groups.endpoints ++ Brands.endpoints ++ Workspace.endpoints ++ dev
+      Ledger.endpoints ++ Expenses.endpoints ++ Tax.endpoints ++ Finance.endpoints ++ Dashboard.endpoints ++ Tasks.endpoints ++ Lists.endpoints ++ Maintenance.endpoints ++ Products.endpoints ++ Notifications.endpoints ++ Extensibility.endpoints ++ DataQuality.endpoints ++ Fx.endpoints ++ Restructure.endpoints ++ Onboarding.endpoints ++ Calendar.endpoints ++ Agent.endpoints ++ Inbox.endpoints ++ Collab.endpoints ++ Search.endpoints ++ NlQuery.endpoints ++ Backup.endpoints ++ Wealth.endpoints ++ Investments.endpoints ++ Insights.endpoints ++ Impersonate.endpoints ++ Roles.endpoints ++ RbacAdmin.endpoints ++ Audit.endpoints ++ Collections.endpoints ++ Groups.endpoints ++ Brands.endpoints ++ Workspace.endpoints ++ dev
         .map(_ => Dev.endpoint)
         .toList
     val docs = interp.toRoutes(SwaggerInterpreter().fromEndpoints[IO](swagger, "Kanzen API", "0.1.0"))

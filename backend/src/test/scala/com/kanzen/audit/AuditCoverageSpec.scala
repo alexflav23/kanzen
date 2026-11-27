@@ -49,6 +49,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
       DataQuality.endpoints ++
       Fx.endpoints ++
       Restructure.endpoints ++
+      Onboarding.endpoints ++
       Calendar.endpoints ++
       Agent.endpoints ++
       Inbox.endpoints ++
@@ -133,16 +134,28 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/assets/{id}/parties",
     "DELETE /api/assets/{id}/parties/{partyId}",
     "POST /api/templates",
+    "POST /api/templates/{vertical}/migrate-key",
+    "POST /api/templates/{vertical}/migrate-option",
     "POST /api/assets/legacy",
     "POST /api/assets/merge",
     "POST /api/assets/split",
+    "POST /api/assets/regroup",
+    "POST /api/assets/convert",
+    "POST /api/assets/reallocate",
     "POST /api/restructure/{opId}/reverse",
+    "POST /api/onboarding/imports",
+    "PATCH /api/onboarding/imports/{id}/mapping",
+    "PATCH /api/onboarding/imports/{id}/rows/{rowId}",
+    "POST /api/onboarding/imports/{id}/commit",
+    "POST /api/onboarding/imports/{id}/undo",
     "POST /api/collections",
     "POST /api/collections/{id}/members",
     "POST /api/asset-groups",
     "POST /api/assets/{id}/groups",
     "DELETE /api/assets/{id}/groups/{groupId}",
     "POST /api/data-quality/scan",
+    "POST /api/quality/scan",
+    "PATCH /api/quality/flags/{id}",
     "POST /api/data-quality/{flagId}/resolve",
     "POST /api/data-quality/{flagId}/dismiss",
     // Documents & Drive
@@ -243,12 +256,19 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/nl/proposals/{id}/confirm",
     "POST /api/nl/proposals/{id}/dismiss",
     "POST /api/tags",
+    "DELETE /api/extensibility/tags/{id}",
+    "POST /api/extensibility/tags/{id}/merge",
     "POST /api/tag-links",
     "DELETE /api/tag-links/{tagId}/{entityType}/{entityId}",
     "POST /api/taxonomies",
     "POST /api/taxonomies/{id}/nodes",
+    "PATCH /api/extensibility/taxonomies/{id}/nodes/{nodeId}",
+    "DELETE /api/extensibility/taxonomies/{id}/nodes/{nodeId}",
     "POST /api/taxonomy-links",
     "POST /api/custom-fields",
+    "PATCH /api/custom-fields/{id}",
+    "POST /api/extensibility/fields/{id}/migrate-option",
+    "POST /api/extensibility/fields/{id}/rename-key",
     "DELETE /api/custom-fields/{id}",
     // Calendar, Agent, Inbox, Collab, Chat
     "POST /api/calendar/events",
