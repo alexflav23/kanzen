@@ -59,7 +59,9 @@ const styles = stylex.create({
   acard: { border: `1px solid ${colors.line}`, borderRadius: radius.lg, backgroundColor: colors.bgElev, padding: "12px", textAlign: "left", cursor: "pointer", color: colors.ink, display: "flex", flexDirection: "column", gap: "8px" },
   aphoto: { width: "100%", aspectRatio: "4 / 3", borderRadius: radius.md, overflow: "hidden", backgroundColor: colors.bgSunken, display: "block" },
   aphotoImg: { width: "100%", height: "100%", objectFit: "cover", display: "block" },
-  aphotoEmpty: { width: "100%", height: "100%", display: "grid", placeItems: "center", color: colors.ink4, fontSize: "22px", fontWeight: 600 },
+  aphotoEmpty: { width: "100%", height: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "4px", color: colors.ink4, fontSize: "22px", fontWeight: 600 },
+  aphotoCat: { fontSize: "10px", letterSpacing: "0.06em", textTransform: "uppercase", color: colors.ink3, fontWeight: 600 },
+  tagRow: { display: "flex", flexWrap: "wrap", gap: "4px", marginTop: "2px" },
   abody: { display: "flex", flexDirection: "column", gap: "6px", padding: "0 4px 2px" },
   amaker: { fontSize: "11.5px", letterSpacing: "0.04em", textTransform: "uppercase", color: colors.ink3 },
   atitle: { fontSize: "15px", fontWeight: 600, letterSpacing: "-0.01em" },
@@ -336,11 +338,12 @@ export function Inventory({ vertical, label }: { vertical?: string; label?: stri
   const [property, setProperty] = useState<string | null>(searchParams.get("property"));
   const [collection, setCollection] = useState<string | null>(null);
   const [tag, setTag] = useState<string | null>(null);
+  const [withPhoto, setWithPhoto] = useState(false);
   const [adding, setAdding] = useState(false);
 
   const assetsQ = useQuery({
-    queryKey: ["assets", { category, q: search, vertical: vertical ?? null, property, collection, status, tag }, token],
-    queryFn: () => listAssets(token, { category, q: search, vertical, property, collection, status, tag }),
+    queryKey: ["assets", { category, q: search, vertical: vertical ?? null, property, collection, status, tag, ...(withPhoto ? { withPhoto: true } : {}) }, token],
+    queryFn: () => listAssets(token, { category, q: search, vertical, property, collection, status, tag, ...(withPhoto ? { withPhoto: true } : {}) }),
   });
   const catsQ = useQuery({ queryKey: ["categories", token], queryFn: () => listCategories(token) });
   const propsQ = useQuery({ queryKey: ["properties", token], queryFn: () => listProperties(token) });
@@ -368,8 +371,8 @@ export function Inventory({ vertical, label }: { vertical?: string; label?: stri
     return m;
   }, {});
   const valueLabel = Object.entries(valueByCcy).map(([c, v]) => fmtMoney(v, c)).join(" · ") || "—";
-  const active = [category, status, search, property, collection, tag].filter(Boolean).length;
-  const clearAll = () => { setCategory(null); setStatus(null); setSearch(""); setProperty(null); setCollection(null); setTag(null); };
+  const active = [category, status, search, property, collection, tag, withPhoto].filter(Boolean).length;
+  const clearAll = () => { setCategory(null); setStatus(null); setSearch(""); setProperty(null); setCollection(null); setTag(null); setWithPhoto(false); };
   const topCats = categories.filter((c) => !c.parentId);
 
   if (vertical === "vehicle") {
@@ -485,6 +488,11 @@ export function Inventory({ vertical, label }: { vertical?: string; label?: stri
                 ))}
               </FilterGroup>
             )}
+            <FilterGroup label="Photos" defaultOpen>
+              <FilterRow active={withPhoto} onClick={() => setWithPhoto((w) => !w)}>
+                <span data-testid="filter-with-photo">With photo</span>
+              </FilterRow>
+            </FilterGroup>
           </Card>
 
           {h && (
@@ -520,6 +528,7 @@ export function Inventory({ vertical, label }: { vertical?: string; label?: stri
               {collection && <FilterChip onClear={() => setCollection(null)}>Collection · {collName(collection)}</FilterChip>}
               {tag && <FilterChip onClear={() => setTag(null)}>Tag · {tagName(tag)}</FilterChip>}
               {status && <FilterChip onClear={() => setStatus(null)}>Status · {status}</FilterChip>}
+              {withPhoto && <FilterChip onClear={() => setWithPhoto(false)}>Photos · With photo</FilterChip>}
               {search && <FilterChip onClear={() => setSearch("")}>Search · "{search}"</FilterChip>}
             </div>
           )}
@@ -534,7 +543,12 @@ export function Inventory({ vertical, label }: { vertical?: string; label?: stri
                     <span {...stylex.props(styles.aphoto)} data-testid="asset-photo-cell">
                       {a.heroUrl
                         ? <img {...stylex.props(styles.aphotoImg)} src={a.heroUrl} alt="" loading="lazy" data-testid="asset-photo" />
-                        : <span {...stylex.props(styles.aphotoEmpty)} aria-hidden="true">{a.title.charAt(0).toUpperCase()}</span>}
+                        : (
+                          <span {...stylex.props(styles.aphotoEmpty)} aria-hidden="true" data-testid="asset-photo-placeholder">
+                            <span>{a.title.charAt(0).toUpperCase()}</span>
+                            <span {...stylex.props(styles.aphotoCat)}>{categoryName(a.categoryId)}</span>
+                          </span>
+                        )}
                     </span>
                     <div {...stylex.props(styles.abody)}>
                       {a.maker && <div {...stylex.props(styles.amaker)}>{a.maker}</div>}
@@ -543,6 +557,15 @@ export function Inventory({ vertical, label }: { vertical?: string; label?: stri
                         <Pill>{categoryName(a.categoryId)}</Pill>
                         {modeBadge(a) && <Pill tone="accent">{modeBadge(a)}</Pill>}
                       </div>
+                      {(a.tags?.length ?? 0) > 0 && (
+                        <div {...stylex.props(styles.tagRow)}>
+                          {a.tags!.map((tg) => (
+                            <Pill key={tg.id} tone="outline">
+                              <span data-testid="asset-tag-pill">{tg.name}</span>
+                            </Pill>
+                          ))}
+                        </div>
+                      )}
                       <div {...stylex.props(styles.afoot)}>
                         <span {...stylex.props(styles.avalue)}>{a.acquisitionCostMinor != null ? fmtMoney(a.acquisitionCostMinor, a.acquisitionCurrency ?? "GBP") : "—"}</span>
                         {a.propertyId && <span {...stylex.props(styles.aloc)}>{propName(a.propertyId)}</span>}

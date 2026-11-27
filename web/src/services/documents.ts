@@ -1,7 +1,18 @@
 import { z } from "zod";
 import { api } from "./http";
 
-/** F05 — a document (mirrors api.Documents.DocumentView). */
+/** Issue #28 — resolved attachment backlink on a document (`accessible` | `restricted` | `deleted`). */
+export const DocumentAttachmentSchema = z.object({
+  targetType: z.string(),
+  targetId: z.string(),
+  role: z.string().nullable().optional(),
+  status: z.enum(["accessible", "restricted", "deleted"]).or(z.string()),
+  label: z.string().nullable().optional(),
+  href: z.string().nullable().optional(),
+});
+export type DocumentAttachment = z.infer<typeof DocumentAttachmentSchema>;
+
+/** F05 / Issue #28 — a document (mirrors api.Documents.DocumentView). */
 export const DocumentSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -14,13 +25,30 @@ export const DocumentSchema = z.object({
   propertyId: z.string().nullable(),
   immutable: z.boolean(),
   createdAt: z.string(),
+  thumbStatus: z.string().optional(),
+  thumbError: z.string().nullable().optional(),
+  thumbAttempts: z.number().optional(),
+  thumbnailUrl: z.string().nullable().optional(),
+  attachments: z.array(DocumentAttachmentSchema).optional(),
 });
 export type Document = z.infer<typeof DocumentSchema>;
 
 const PresignSchema = z.object({ url: z.string(), expiresInSeconds: z.number() });
-/** A short-lived presigned URL to open/preview/download a document's immutable original. */
-export const documentDownloadUrl = (id: string, token: string | null) =>
-  api(`/api/documents/${id}/download`, PresignSchema, { token });
+/** A short-lived presigned URL to open/preview/download a document or sized image variant. */
+export const documentDownloadUrl = (
+  id: string,
+  token: string | null,
+  opts?: { size?: "small" | "medium" | "large" | "original"; download?: boolean },
+) => {
+  const qs = new URLSearchParams();
+  if (opts?.size) qs.set("size", opts.size);
+  if (opts?.download) qs.set("download", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return api(`/api/documents/${id}/download${suffix}`, PresignSchema, { token });
+};
+
+export const regenerateThumbs = (id: string, token: string | null): Promise<Document> =>
+  api(`/api/documents/${id}/regenerate-thumbs`, DocumentSchema, { method: "POST", token });
 
 const UploadResultSchema = z.object({ document: DocumentSchema, deduped: z.boolean() });
 export type UploadResult = z.infer<typeof UploadResultSchema>;
@@ -65,7 +93,7 @@ export function fileToBase64(file: File): Promise<string> {
   });
 }
 
-/** A document attached to a target, with a presigned URL ready to render (galleries/thumbnails). */
+/** A document attached to a target, with sized capability URLs ready to render (galleries/lightbox/original). */
 export const LinkedDocSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -74,15 +102,21 @@ export const LinkedDocSchema = z.object({
   url: z.string(),
   expiresInSeconds: z.number(),
   role: z.string().nullable().optional(),
+  visibility: z.string().optional(),
+  category: z.string().optional(),
+  thumbnailUrl: z.string().nullable().optional(),
+  largeUrl: z.string().nullable().optional(),
+  originalUrl: z.string().nullable().optional(),
+  thumbStatus: z.string().optional(),
 });
 export type LinkedDoc = z.infer<typeof LinkedDocSchema>;
 
-/** Documents attached to a target (e.g. a list item), each with a presigned URL. */
+/** Documents attached to a target (privacy-filtered server-side), each with sized capability URLs. */
 export function documentsFor(targetType: string, targetId: string, token: string | null): Promise<LinkedDoc[]> {
   return api(`/api/documents/for/${targetType}/${targetId}`, z.array(LinkedDocSchema), { token });
 }
 
-/** Attach an existing document to a target (polymorphic link). */
+/** Attach an existing document to a target (polymorphic link, including `asset_event`). */
 export function linkDocument(
   id: string,
   targetType: string,
@@ -102,8 +136,7 @@ export function unlinkDocument(id: string, targetType: string, targetId: string,
   return api(`/api/documents/${id}/links/${targetType}/${targetId}`, z.unknown(), { method: "DELETE", token });
 }
 
-/** Delete a document from a target: unlinks, and soft-deletes the document if no links remain
- * (dedup-safe — a photo shared with another asset survives). The immutable original is retained. */
+/** Delete a document from a target: unlinks, and soft-deletes the document if no links remain. */
 export function removePhoto(id: string, targetType: string, targetId: string, token: string | null): Promise<unknown> {
   return api(`/api/documents/${id}/from/${targetType}/${targetId}`, z.unknown(), { method: "DELETE", token });
 }

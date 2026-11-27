@@ -1,11 +1,13 @@
 import * as stylex from "@stylexjs/stylex";
 import { useEffect, useRef, useState } from "react";
+import { Link, useInRouterContext } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Card } from "../components/Card";
 import { Pill } from "../components/Pill";
 import { Plus, Search, Shield, Calendar as CalendarIcon, Documents as DocIcon, Image as ImageIcon, X, External, ChevronLeft, ChevronRight } from "../components/icons";
-import { documentDownloadUrl, fileToBase64, listDocuments, uploadDocument, type Document } from "../services/documents";
+import * as docService from "../services/documents";
+import { documentDownloadUrl, fileToBase64, listDocuments, uploadDocument, type Document, type DocumentAttachment } from "../services/documents";
 import { DriveModal } from "../features/workspace/DriveModal";
 import { useAuth } from "../state/AuthContext";
 import { useTheme } from "../theme/ThemeContext";
@@ -52,17 +54,31 @@ const styles = stylex.create({
   viewBtn: { padding: "5px 12px", border: 0, borderLeft: `1px solid ${colors.line}`, backgroundColor: colors.bg, color: colors.ink3, cursor: "pointer", fontSize: "12.5px" },
   viewBtnFirst: { borderLeft: 0 },
   viewBtnOn: { backgroundColor: colors.accent, color: colors.accentInk },
-  // grid view
-  grid: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(184px, 1fr))", gap: "14px" },
+  grid: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(194px, 1fr))", gap: "14px" },
   gcard: { border: `1px solid ${colors.line}`, borderRadius: radius.lg, backgroundColor: colors.bgElev, overflow: "hidden", cursor: "pointer", color: colors.ink, textAlign: "left", padding: 0, display: "flex", flexDirection: "column", ":hover": { boxShadow: colors.shadow1 } },
-  gthumb: { aspectRatio: "4 / 3", backgroundColor: colors.bgSunken, display: "grid", placeItems: "center", color: colors.ink4, position: "relative" },
-  gthumbImg: { width: "100%", height: "100%", objectFit: "cover" },
-  gext: { position: "absolute", bottom: "6px", right: "8px", fontSize: "10px", fontWeight: 700, letterSpacing: "0.06em", color: colors.ink3, textTransform: "uppercase" },
+  gthumb: { aspectRatio: "4 / 3", backgroundColor: colors.bgSunken, display: "grid", placeItems: "center", color: colors.ink4, position: "relative", overflow: "hidden" },
+  gthumbImg: { width: "100%", height: "100%", objectFit: "cover", display: "block" },
+  gext: { position: "absolute", bottom: "6px", right: "8px", fontSize: "10px", fontWeight: 700, letterSpacing: "0.06em", color: colors.ink3, textTransform: "uppercase", backgroundColor: "rgba(0,0,0,0.08)", padding: "1px 5px", borderRadius: "4px" },
   gbody: { padding: "10px 12px 12px", display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 },
   gname: { fontSize: "13px", fontWeight: 500, color: colors.ink, display: "flex", alignItems: "center", gap: "6px", minWidth: 0 },
   gnameText: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   gmeta: { display: "flex", alignItems: "center", gap: "8px", fontSize: "11px", color: colors.ink3 },
   gmetaGrow: { marginLeft: "auto", fontVariantNumeric: "tabular-nums" },
+  attList: { display: "flex", flexWrap: "wrap", gap: "5px", marginTop: "2px" },
+  attLink: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "4px",
+    padding: "2px 7px",
+    borderRadius: radius.sm,
+    border: `1px solid ${colors.lineStrong}`,
+    backgroundColor: colors.bg,
+    color: colors.ink2,
+    fontSize: "11px",
+    textDecoration: "none",
+    ":hover": { borderColor: colors.accent, color: colors.accent },
+  },
+  attType: { fontSize: "9.5px", textTransform: "uppercase", letterSpacing: "0.04em", color: colors.ink3, fontWeight: 700 },
   pager: { display: "flex", alignItems: "center", justifyContent: "flex-end", gap: "10px", marginTop: "16px" },
   pagerInfo: { fontSize: "12.5px", color: colors.ink3, fontVariantNumeric: "tabular-nums" },
   pagerBtn: { display: "inline-grid", placeItems: "center", width: "30px", height: "30px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", ":disabled": { opacity: 0.4, cursor: "default" } },
@@ -75,13 +91,12 @@ const styles = stylex.create({
   lock: { display: "inline-flex", color: colors.ink3 },
   hidden: { display: "none" },
   err: { fontSize: "12.5px", color: colors.danger, marginBottom: "12px" },
-  // drag-drop
   dropOverlay: { position: "fixed", inset: 0, zIndex: 60, display: "grid", placeItems: "center", backgroundColor: colors.scrim, pointerEvents: "none" },
   dropCard: { padding: "26px 40px", borderRadius: radius.lg, border: `2px dashed ${colors.accent}`, backgroundColor: colors.bgElev, color: colors.accent, fontSize: "15px", fontWeight: 600 },
-  // preview modal
   overlay: { position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.5)", display: "grid", placeItems: "center", zIndex: 50, padding: "32px" },
   modal: { width: "min(860px, 92vw)", height: "min(80vh, 800px)", display: "flex", flexDirection: "column", backgroundColor: colors.bgElev, borderRadius: radius.lg, border: `1px solid ${colors.line}`, overflow: "hidden" },
-  mHead: { display: "flex", alignItems: "center", gap: "12px", padding: "12px 16px", borderBottom: `1px solid ${colors.line}` },
+  mHead: { display: "flex", alignItems: "center", gap: "10px", padding: "12px 16px", borderBottom: `1px solid ${colors.line}`, flexWrap: "wrap" },
+  mMetaBar: { display: "flex", alignItems: "center", gap: "8px", padding: "8px 16px", borderBottom: `1px solid ${colors.line}`, backgroundColor: colors.bg, flexWrap: "wrap", fontSize: "12px", color: colors.ink3 },
   mName: { fontWeight: 600, fontSize: "14px", color: colors.ink, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   mAction: { display: "inline-flex", alignItems: "center", gap: "5px", padding: "6px 11px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bg, color: colors.ink2, cursor: "pointer", fontSize: "12.5px", textDecoration: "none" },
   iconBtn: { width: "30px", height: "30px", display: "grid", placeItems: "center", borderRadius: "8px", border: 0, backgroundColor: "transparent", color: colors.ink3, cursor: "pointer", flexShrink: 0 },
@@ -100,25 +115,134 @@ const fmtSize = (n: number | null): string => {
 const fmtDate = (iso: string) => new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 const totalSize = (docs: Document[]) => docs.reduce((s, d) => s + (d.sizeBytes ?? 0), 0);
 
-/** Preview an immutable original in-app: PDF → iframe, image → img, anything else → open/download link. */
+function AttachmentChips({ attachments, interactive = true }: { attachments?: DocumentAttachment[]; interactive?: boolean }) {
+  const inRouter = useInRouterContext();
+  const list = attachments ?? [];
+  if (list.length === 0) return null;
+
+  return (
+    <span {...stylex.props(styles.attList)} data-testid="doc-attachments">
+      {list.map((a, idx) => {
+        const key = `${a.targetType}:${a.targetId}:${idx}`;
+        if (a.status === "restricted") {
+          return (
+            <Pill key={key} tone="warn">
+              <span data-testid="doc-att-restricted">Restricted record</span>
+            </Pill>
+          );
+        }
+        if (a.status === "deleted") {
+          return (
+            <Pill key={key}>
+              <span data-testid="doc-att-deleted">Deleted record</span>
+            </Pill>
+          );
+        }
+        const label = a.label ?? a.targetType;
+        if (!interactive || !a.href) {
+          return (
+            <Pill key={key} tone="accent">
+              <span data-testid="doc-att-accessible">{a.targetType}: {label}</span>
+            </Pill>
+          );
+        }
+        const inner = (
+          <>
+            <span {...stylex.props(styles.attType)}>{a.targetType.replace("_", " ")}</span>
+            <span>{label}</span>
+          </>
+        );
+        return inRouter && a.href.startsWith("/") ? (
+          <Link
+            key={key}
+            to={a.href}
+            {...stylex.props(styles.attLink)}
+            data-testid="doc-att-accessible"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {inner}
+          </Link>
+        ) : (
+          <a
+            key={key}
+            href={a.href}
+            {...stylex.props(styles.attLink)}
+            data-testid="doc-att-accessible"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {inner}
+          </a>
+        );
+      })}
+    </span>
+  );
+}
+
 function DocPreview({ doc, token, onClose, onExportDrive }: { doc: Document; token: string | null; onClose: () => void; onExportDrive: (docId: string) => void }) {
-  const urlQ = useQuery({ queryKey: ["doc-url", doc.id, token], queryFn: () => documentDownloadUrl(doc.id, token) });
+  const qc = useQueryClient();
+  const imgDoc = isImage(doc.contentType);
+  const urlQ = useQuery({
+    queryKey: ["doc-url", doc.id, imgDoc ? "large" : "orig", token],
+    queryFn: () => (imgDoc ? documentDownloadUrl(doc.id, token, { size: "large" }) : documentDownloadUrl(doc.id, token)),
+  });
+  const origQ = useQuery({
+    queryKey: ["doc-orig-url", doc.id, token],
+    queryFn: () => documentDownloadUrl(doc.id, token, { size: "original", download: true }),
+    enabled: imgDoc,
+  });
+
+  let hasRegenThumbs = false;
+  try {
+    hasRegenThumbs = typeof (docService as Record<string, unknown>).regenerateThumbs === "function";
+  } catch {
+    hasRegenThumbs = false;
+  }
+  const canRetryThumbs = imgDoc && doc.thumbStatus === "failed" && hasRegenThumbs;
+  const retryMut = useMutation({
+    mutationFn: () => docService.regenerateThumbs(doc.id, token),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["documents"] }),
+  });
+
   const url = urlQ.data?.url;
+  const origUrl = origQ.data?.url ?? url;
+  const atts = doc.attachments ?? [];
+
   return (
     <div {...stylex.props(styles.overlay)} role="dialog" aria-modal="true" aria-label={`Preview ${doc.name}`} onClick={onClose}>
       <div {...stylex.props(styles.modal)} data-testid="doc-preview" onClick={(e) => e.stopPropagation()}>
         <div {...stylex.props(styles.mHead)}>
           <span {...stylex.props(styles.mName)}>{doc.name}</span>
+          {canRetryThumbs && (
+            <button
+              type="button"
+              {...stylex.props(styles.mAction)}
+              data-testid="doc-retry-thumbs"
+              disabled={retryMut.isPending}
+              onClick={() => retryMut.mutate()}
+            >
+              {retryMut.isPending ? "Regenerating…" : "Retry thumbnails"}
+            </button>
+          )}
           <button type="button" {...stylex.props(styles.mAction)} data-testid="doc-preview-export-drive" onClick={() => onExportDrive(doc.id)}>
             Export to Drive
           </button>
-          {url && <a {...stylex.props(styles.mAction)} href={url} target="_blank" rel="noreferrer">Open <External size={11} /></a>}
+          {origUrl && (
+            <a {...stylex.props(styles.mAction)} href={origUrl} target="_blank" rel="noreferrer" data-testid="doc-open-original">
+              Open original <External size={11} />
+            </a>
+          )}
           <button type="button" {...stylex.props(styles.iconBtn)} aria-label="Close preview" onClick={onClose}><X size={16} /></button>
         </div>
+        {atts.length > 0 && (
+          <div {...stylex.props(styles.mMetaBar)}>
+            <span>Attached to:</span>
+            <AttachmentChips attachments={atts} interactive />
+          </div>
+        )}
         <div {...stylex.props(styles.mBody)}>
           {urlQ.isPending ? <Loading />
             : urlQ.isError || !url ? <div {...stylex.props(styles.fallback)}>Couldn't load this document.</div>
-            : isImage(doc.contentType) ? <img {...stylex.props(styles.previewImg)} src={url} alt={doc.name} />
+            : imgDoc ? <img {...stylex.props(styles.previewImg)} src={url} alt={doc.name} />
             : isPdf(doc.contentType) ? <iframe {...stylex.props(styles.frame)} src={url} title={doc.name} data-testid="pdf-frame" />
             : <div {...stylex.props(styles.fallback)}>No inline preview for this file type.<br /><a {...stylex.props(styles.mAction)} href={url} target="_blank" rel="noreferrer">Download <External size={11} /></a></div>}
         </div>
@@ -142,13 +266,12 @@ export function Documents() {
   const [page, setPage] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const dateActive = Boolean(fromDate || toDate);
-  useEffect(() => setPage(0), [category, search, fromDate, toDate, view]); // reset paging when the view changes
+  useEffect(() => setPage(0), [category, search, fromDate, toDate, view]);
 
   const docsQ = useQuery({
     queryKey: ["documents", category, search, fromDate, toDate, token],
     queryFn: () => listDocuments(token, category, search, fromDate || null, toDate || null),
   });
-  // KPI tiles reflect the whole store, independent of the active filter/search.
   const allQ = useQuery({ queryKey: ["documents", "all", token], queryFn: () => listDocuments(token, null, null) });
 
   const upload = useMutation({
@@ -179,7 +302,7 @@ export function Documents() {
         <div>
           <div {...stylex.props(styles.eyebrow)}>Evidence store · immutable originals</div>
           <h1 {...stylex.props(styles.title)}>Documents</h1>
-          <div {...stylex.props(styles.desc)}>Originals are immutable; the agent files them to S3. Drag a PDF, photo or scan anywhere on this page to upload.</div>
+          <div {...stylex.props(styles.desc)}>Originals are immutable; image variants and attached-to relationships resolve automatically within your access scope.</div>
         </div>
         <div {...stylex.props(styles.headerActions)}>
           <button
@@ -291,7 +414,13 @@ export function Documents() {
                     {shown.map((d) => (
                       <button key={d.id} type="button" data-testid="doc-card" {...stylex.props(styles.gcard)} onClick={() => setPreview(d)}>
                         <span {...stylex.props(styles.gthumb)}>
-                          {isImage(d.contentType) ? <ImageIcon size={28} /> : <DocIcon size={28} />}
+                          {isImage(d.contentType) && d.thumbnailUrl ? (
+                            <img {...stylex.props(styles.gthumbImg)} src={d.thumbnailUrl} alt="" loading="lazy" data-testid="doc-thumb" />
+                          ) : isImage(d.contentType) ? (
+                            <ImageIcon size={28} />
+                          ) : (
+                            <DocIcon size={28} />
+                          )}
                           <span {...stylex.props(styles.gext)}>{d.name.split(".").pop()?.slice(0, 4) ?? "file"}</span>
                         </span>
                         <span {...stylex.props(styles.gbody)}>
@@ -301,8 +430,11 @@ export function Documents() {
                           </span>
                           <span {...stylex.props(styles.gmeta)}>
                             <Pill tone={d.source === "agent" ? "accent" : "default"}>{d.category}</Pill>
+                            {d.thumbStatus === "failed" && <Pill tone="warn">thumb failed</Pill>}
                             <span {...stylex.props(styles.gmetaGrow)}>{fmtSize(d.sizeBytes)}</span>
                           </span>
+                          {/* Non-interactive chips inside the outer card button prevent nested <a>/<button> */}
+                          <AttachmentChips attachments={d.attachments} interactive={false} />
                         </span>
                       </button>
                     ))}
@@ -312,6 +444,7 @@ export function Documents() {
                     <table {...stylex.props(styles.table)}>
                       <thead><tr>
                         <th {...stylex.props(styles.th)} aria-label="Type" /><th {...stylex.props(styles.th)}>Document</th>
+                        <th {...stylex.props(styles.th)}>Attached to</th>
                         <th {...stylex.props(styles.th)}>Category</th><th {...stylex.props(styles.th)}>Source</th>
                         <th {...stylex.props(styles.th)}>Size</th><th {...stylex.props(styles.th)}>Uploaded</th>
                       </tr></thead>
@@ -324,6 +457,13 @@ export function Documents() {
                                 {d.immutable && <span {...stylex.props(styles.lock)} title="Immutable original"><Shield size={13} /></span>}
                                 {d.name}
                               </span>
+                            </td>
+                            <td {...stylex.props(styles.td)}>
+                              {(d.attachments?.length ?? 0) > 0 ? (
+                                <AttachmentChips attachments={d.attachments} interactive />
+                              ) : (
+                                "—"
+                              )}
                             </td>
                             <td {...stylex.props(styles.td)}><Pill>{d.category}</Pill></td>
                             <td {...stylex.props(styles.td)}>{d.source === "agent" ? <Pill tone="accent">agent</Pill> : "manual"}</td>

@@ -54,6 +54,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
       Agent.endpoints ++
       Inbox.endpoints ++
       Collab.endpoints ++
+      Unfurl.endpoints ++
       Search.endpoints ++
       NlQuery.endpoints ++
       Backup.endpoints ++
@@ -149,7 +150,9 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/onboarding/imports/{id}/commit",
     "POST /api/onboarding/imports/{id}/undo",
     "POST /api/collections",
+    "PATCH /api/collections/{id}",
     "POST /api/collections/{id}/members",
+    "DELETE /api/collections/{id}/members/{assetId}",
     "POST /api/asset-groups",
     "POST /api/assets/{id}/groups",
     "DELETE /api/assets/{id}/groups/{groupId}",
@@ -160,6 +163,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/data-quality/{flagId}/dismiss",
     // Documents & Drive
     "POST /api/documents",
+    "POST /api/documents/{id}/regenerate-thumbs",
     "POST /api/documents/{id}/links",
     "DELETE /api/documents/{id}/links/{targetType}/{targetId}",
     "DELETE /api/documents/{id}/from/{targetType}/{targetId}",
@@ -247,6 +251,9 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/products/replenishment/suggestions/{id}/review",
     // Notifications & Devices & Extensibility
     "POST /api/notifications/{id}/read",
+    "PUT /api/notifications/preferences",
+    "PUT /api/notifications/policy",
+    "POST /api/notifications/deferred/release",
     "POST /api/notifications/dlq/replay",
     "DELETE /api/notifications/devices/{token}",
     "POST /api/notification-subscriptions",
@@ -273,6 +280,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
     // Calendar, Agent, Inbox, Collab, Chat
     "POST /api/calendar/events",
     "PATCH /api/calendar/events/{id}",
+    "POST /api/calendar/events/{id}/reschedule",
     "DELETE /api/calendar/events/{id}",
     "POST /api/agent/ingest",
     "POST /api/agent/actions/{id}/confirm",

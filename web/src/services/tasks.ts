@@ -12,9 +12,14 @@ export const TaskSchema = z.object({
   status: z.string(),
   dueOn: z.string().nullable(),
   recurrence: z.string().nullable(),
-  priority: z.string(), // urgent | high | normal | low
+  priority: z.string(),
   assigneeId: z.string().nullable(),
   links: z.array(TaskLinkSchema),
+  rrule: z.string().nullable().optional(),
+  exdates: z.array(z.string()).optional(),
+  timeZone: z.string().optional(),
+  recurrenceMasterId: z.string().nullable().optional(),
+  originalOccurrenceOn: z.string().nullable().optional(),
 });
 export type Task = z.infer<typeof TaskSchema>;
 export type CreateTaskReq = {
@@ -24,8 +29,11 @@ export type CreateTaskReq = {
   recurrence: string | null;
   priority: string;
   assigneeId: string | null;
-  propertyId?: string | null; // link to a property…
-  assetIds?: string[]; // …and/or one or more assets
+  propertyId?: string | null;
+  assetIds?: string[];
+  rrule?: string | null;
+  exdates?: string[];
+  timeZone?: string;
 };
 
 export const ProjectSchema = z.object({ id: z.string(), name: z.string(), propertyId: z.string().nullable() });
@@ -40,11 +48,42 @@ export const createTask = (req: CreateTaskReq, token: string | null) =>
 export const completeTask = (id: string, token: string | null) =>
   api(`/api/tasks/${id}/complete`, CompleteSchema, { method: "POST", token });
 
-export type UpdateTaskReq = { projectId: string; title: string; dueOn: string | null; recurrence: string | null; priority: string; assigneeId: string | null };
-export const updateTask = (id: string, req: UpdateTaskReq, token: string | null) =>
-  api(`/api/tasks/${id}`, TaskSchema, { method: "PATCH", body: req, token });
-export const deleteTask = (id: string, token: string | null) =>
-  api(`/api/tasks/${id}`, z.unknown(), { method: "DELETE", token });
+export type UpdateTaskReq = {
+  projectId: string;
+  title: string;
+  dueOn: string | null;
+  recurrence: string | null;
+  priority: string;
+  assigneeId: string | null;
+  rrule?: string | null;
+  exdates?: string[];
+  timeZone?: string;
+  scope?: "this" | "future" | "series";
+  occurrenceOn?: string | null;
+};
+export const updateTask = (
+  id: string,
+  req: UpdateTaskReq,
+  token: string | null,
+  opts?: { scope?: "this" | "future" | "series"; occurrenceOn?: string | null },
+) => {
+  const qs = new URLSearchParams();
+  if (opts?.scope) qs.set("scope", opts.scope);
+  if (opts?.occurrenceOn) qs.set("occurrenceOn", opts.occurrenceOn);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return api(`/api/tasks/${id}${suffix}`, TaskSchema, { method: "PATCH", body: req, token });
+};
+export const deleteTask = (
+  id: string,
+  token: string | null,
+  opts?: { scope?: "this" | "future" | "series"; occurrenceOn?: string | null },
+) => {
+  const qs = new URLSearchParams();
+  if (opts?.scope) qs.set("scope", opts.scope);
+  if (opts?.occurrenceOn) qs.set("occurrenceOn", opts.occurrenceOn);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return api(`/api/tasks/${id}${suffix}`, z.unknown(), { method: "DELETE", token });
+};
 export const addTaskLink = (id: string, targetType: string, targetId: string, token: string | null) =>
   api(`/api/tasks/${id}/links`, z.unknown(), { method: "POST", body: { targetType, targetId }, token });
 export const removeTaskLink = (id: string, targetType: string, targetId: string, token: string | null) =>

@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { api } from "./http";
+import { LinkedDocSchema } from "./documents";
 
-/** F04 — asset list card (mirrors api.Assets.AssetView). */
+export const AssetTagPillSchema = z.object({ id: z.string(), name: z.string() });
+export type AssetTagPill = z.infer<typeof AssetTagPillSchema>;
+
+/** F04 / Issue #28 — asset list card (mirrors api.Assets.AssetView). */
 export const AssetViewSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -12,10 +16,12 @@ export const AssetViewSchema = z.object({
   ownershipStatus: z.string(),
   acquisitionCostMinor: z.number().nullable(),
   acquisitionCurrency: z.string().nullable(),
-  propertyId: z.string().nullable().optional(), // list-card only (resolved via location); absent on the detail view
-  locationId: z.string().nullable().optional(), // F03 W4 — current node, for grouping under the Bible's location tree
-  heroUrl: z.string().nullable().optional(), // F04 — signed blob URL of the hero photo (grid-card thumbnail)
-  attributes: z.record(z.string(), z.unknown()).default({}), // F22/F24 — typed vertical attrs (vehicle reg/colour/MOT…)
+  propertyId: z.string().nullable().optional(),
+  locationId: z.string().nullable().optional(),
+  heroUrl: z.string().nullable().optional(), // medium capability URL on list, large on detail
+  hasPhoto: z.boolean().optional(),
+  tags: z.array(AssetTagPillSchema).optional(),
+  attributes: z.record(z.string(), z.unknown()).default({}),
 });
 export type AssetView = z.infer<typeof AssetViewSchema>;
 
@@ -30,10 +36,8 @@ export const AssetDetailSchema = AssetViewSchema.extend({
   attributes: z.record(z.string(), z.unknown()),
   custodyStatus: z.string(),
   heroDocumentId: z.string().nullable(),
-  // W1.4 — resolved current-location label
   locationName: z.string().nullable().optional(),
   propertyName: z.string().nullable().optional(),
-  // F20 — Principal-only; absent/null for Manager (stripped server-side)
   marketValueMinor: z.number().nullable().optional(),
   insuredValueMinor: z.number().nullable().optional(),
   valuationCurrency: z.string().nullable().optional(),
@@ -64,11 +68,18 @@ export type AssetFilters = {
   status?: string | null;
   tag?: string | null;
   location?: string | null;
+  withPhoto?: boolean | null;
 };
 
 export function listAssets(token: string | null, filters: AssetFilters = {}): Promise<AssetView[]> {
   const params = new URLSearchParams();
-  for (const [k, v] of Object.entries(filters)) if (v) params.set(k, v);
+  for (const [k, v] of Object.entries(filters)) {
+    if (typeof v === "boolean") {
+      if (v) params.set(k, "true");
+    } else if (v) {
+      params.set(k, v);
+    }
+  }
   const qs = params.toString();
   return api(`/api/assets${qs ? `?${qs}` : ""}`, z.array(AssetViewSchema), { token });
 }
@@ -77,7 +88,7 @@ export function getAsset(id: string, token: string | null): Promise<AssetDetail>
   return api(`/api/assets/${id}`, AssetDetailSchema, { token });
 }
 
-/** F19 — lifecycle timeline + lifetime cost. */
+/** F19 / Issue #28 — lifecycle timeline + lifetime cost + privacy-filtered event documents. */
 export const AssetEventSchema = z.object({
   id: z.string(),
   eventType: z.string(),
@@ -86,6 +97,7 @@ export const AssetEventSchema = z.object({
   currency: z.string().nullable(),
   note: z.string().nullable(),
   party: z.string().nullable(),
+  documents: z.array(LinkedDocSchema).optional(),
 });
 export const AssetTimelineSchema = z.object({ events: z.array(AssetEventSchema), lifetimeCostMinor: z.number() });
 export type AssetTimeline = z.infer<typeof AssetTimelineSchema>;
@@ -101,7 +113,8 @@ export type LogEventReq = {
   currency: string | null;
   note: string | null;
   party?: string | null;
-  occurredAt?: string | null; // ISO date — backdate to record retroactively (F19 AC5)
+  occurredAt?: string | null;
+  documentIds?: string[];
 };
 
 /** F19 — log a lifecycle event onto the asset's timeline (Manager+). */
@@ -172,7 +185,6 @@ export type EditAssetReq = {
   attributes?: Record<string, unknown> | null;
 };
 
-/** Edit an asset's key facts (Manager+). */
 export function editAsset(id: string, token: string | null, req: EditAssetReq): Promise<AssetDetail> {
   return api(`/api/assets/${id}`, AssetDetailSchema, { method: "PATCH", token, body: req });
 }
@@ -181,21 +193,16 @@ export function createAsset(req: CreateAssetReq, token: string | null): Promise<
   return api("/api/assets", AssetDetailSchema, { method: "POST", body: req, token });
 }
 
-// ---- W1.4: move / custody / hero / history --------------------------------------------------
-
-/** Move the asset to a location (Manager+; target must be in scope) — writes location history. */
 export function moveAsset(id: string, token: string | null, body: { locationId: string | null; note: string | null }): Promise<AssetDetail> {
   return api(`/api/assets/${id}/location`, AssetDetailSchema, { method: "POST", token, body });
 }
 
 export const CUSTODY_STATUSES = ["with_owner", "with_manager", "on_loan", "in_storage", "with_repair_shop", "in_transit"] as const;
 
-/** Change the asset's custody (Manager+) — writes custody history. */
 export function changeCustody(id: string, token: string | null, body: { custodyStatus: string; note: string | null }): Promise<AssetDetail> {
   return api(`/api/assets/${id}/custody`, AssetDetailSchema, { method: "POST", token, body });
 }
 
-/** Set the asset's hero photo from a document (Manager+). */
 export function setHeroPhoto(id: string, token: string | null, documentId: string): Promise<AssetDetail> {
   return api(`/api/assets/${id}/hero-photo`, AssetDetailSchema, { method: "POST", token, body: { documentId } });
 }
@@ -221,7 +228,6 @@ export const AssetHistorySchema = z.object({
 });
 export type AssetHistory = z.infer<typeof AssetHistorySchema>;
 
-/** Location + custody history (newest first). */
 export function getAssetHistory(id: string, token: string | null): Promise<AssetHistory> {
   return api(`/api/assets/${id}/history`, AssetHistorySchema, { token });
 }

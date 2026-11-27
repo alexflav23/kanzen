@@ -122,20 +122,40 @@ object Main extends IOApp.Simple {
                           xa,
                           new com.kanzen.calendar.StubCalendarSync(new com.kanzen.workspace.StubWorkspaceAuth(xa))
                         )
+                    val emailTransport = com.kanzen.mail.SesEmailTransport.fromEnvOrStub
+                    val pushTransport = com.kanzen.notify.HttpPushTransport.fromEnvOrStub(xa)
                     val mailDelivery =
                       log.info("F46/#15 mail-delivery worker started") *>
-                        com.kanzen.mail.MailDeliveryWorker.run(xa, com.kanzen.mail.SesEmailTransport.fromEnvOrStub)
+                        com.kanzen.mail.MailDeliveryWorker.run(xa, emailTransport)
                     val gmailSend =
                       log.info("W9.4 gmail-send worker started") *>
                         com.kanzen.inbox.GmailSendWorker
                           .run(xa, new com.kanzen.inbox.StubGmailSender(new com.kanzen.workspace.StubWorkspaceAuth(xa)))
                     val pushDelivery =
                       log.info("F34/#15 push-delivery worker started") *>
-                        com.kanzen.notify.PushDeliveryWorker
-                          .run(xa, com.kanzen.notify.HttpPushTransport.fromEnvOrStub(xa))
+                        com.kanzen.notify.PushDeliveryWorker.run(xa, pushTransport)
+                    val deferredRelease =
+                      log.info("F34/#36 quiet-hours deferred-notification worker started") *>
+                        com.kanzen.notify.DeferredNotificationWorker.run(xa, emailTransport, pushTransport)
+                    val thumbBackfill =
+                      log.info("W9.4b-iii/#28 image-variant backfill pass started") *>
+                        com.kanzen.media.ThumbnailBackfill
+                          .run(xa, store, limit = 50)
+                          .attempt
+                          .flatMap {
+                            case Right(sum) =>
+                              log.info(
+                                s"W9.4b-iii/#28 image-variant backfill completed (ready=${sum.ready}, failed=${sum.failed})"
+                              )
+                            case Left(err) =>
+                              log.warn(err)("W9.4b-iii/#28 image-variant backfill encountered an error")
+                          }
                     val workers = IO.both(
-                      rtBridge,
-                      IO.both(calendarSync, IO.both(mailDelivery, IO.both(gmailSend, pushDelivery)))
+                      thumbBackfill *> rtBridge,
+                      IO.both(
+                        calendarSync,
+                        IO.both(mailDelivery, IO.both(gmailSend, IO.both(pushDelivery, deferredRelease)))
+                      )
                     )
                     IO.both(servers, IO.both(relay, IO.both(reconcile, workers))).void
                   }

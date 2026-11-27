@@ -23,7 +23,8 @@ import {
 import { mergeAssets, splitAsset, reverseRestructure } from "../services/restructure";
 import { listCategories } from "../services/categories";
 import { collectionsForAsset } from "../services/collections";
-import { documentsFor } from "../services/documents";
+import * as docService from "../services/documents";
+import { documentsFor, type LinkedDoc } from "../services/documents";
 import { listProperties } from "../services/properties";
 import { listLocations } from "../services/locations";
 import { Move } from "../components/icons";
@@ -67,6 +68,11 @@ const styles = stylex.create({
   evTitle: { fontSize: "13.5px", fontWeight: 500, textTransform: "capitalize" },
   evSub: { fontSize: "12px", color: colors.ink3 },
   evCost: { fontVariantNumeric: "tabular-nums", fontWeight: 500 },
+  evDocsWrap: { padding: "10px 20px", borderTop: `1px solid ${colors.line}`, display: "flex", flexDirection: "column", gap: "8px" },
+  evDocsHead: { fontSize: "11px", textTransform: "uppercase", letterSpacing: "0.06em", color: colors.ink3, fontWeight: 600 },
+  evDocsRow: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" },
+  evDocLink: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "3px 9px", borderRadius: radius.sm, border: `1px solid ${colors.lineStrong}`, backgroundColor: colors.bgElev, color: colors.ink2, fontSize: "12px", textDecoration: "none" },
+  docCheckRow: { display: "flex", alignItems: "center", gap: "8px", fontSize: "12.5px", color: colors.ink2, marginBottom: "4px" },
   valBar: { marginTop: "7px", maxWidth: "240px" },
   lifetime: { display: "flex", justifyContent: "space-between", padding: "14px 20px", borderTop: `1px solid ${colors.line}`, fontSize: "13.5px", fontWeight: 600 },
   overlay: { position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.4)", display: "grid", placeItems: "center", zIndex: 50 },
@@ -95,14 +101,25 @@ const EVENT_TYPES = ["serviced", "repaired", "cleaned", "moved", "appraised", "i
 
 const humanCustody = (s: string) => s.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 const fmtWhen = (iso: string) => new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+function hasFn(mod: unknown, key: string): boolean {
+  try {
+    return typeof (mod as Record<string, unknown>)[key] === "function";
+  } catch {
+    return false;
+  }
+}
 
-function LogEventModal({ id, token, onClose }: { id: string; token: string | null; onClose: () => void }) {
+function LogEventModal({ id, token, availableDocs, onClose }: { id: string; token: string | null; availableDocs: LinkedDoc[]; onClose: () => void }) {
   const qc = useQueryClient();
   const [eventType, setEventType] = useState("serviced");
   const [cost, setCost] = useState("");
   const [note, setNote] = useState("");
   const [party, setParty] = useState("");
   const [date, setDate] = useState("");
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
+  const toggleDoc = (docId: string) =>
+    setSelectedDocIds((prev) => (prev.includes(docId) ? prev.filter((x) => x !== docId) : [...prev, docId]));
+
   const mutation = useMutation({
     mutationFn: () =>
       logAssetEvent(id, token, {
@@ -112,6 +129,7 @@ function LogEventModal({ id, token, onClose }: { id: string; token: string | nul
         note: note.trim() || null,
         party: party.trim() || null,
         occurredAt: date || null,
+        ...(selectedDocIds.length > 0 ? { documentIds: selectedDocIds } : {}),
       }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["asset-timeline", id] });
@@ -136,6 +154,21 @@ function LogEventModal({ id, token, onClose }: { id: string; token: string | nul
           <input {...stylex.props(styles.control)} aria-label="Party" value={party} onChange={(e) => setParty(e.target.value)} placeholder="e.g. AP Service Centre" /></label>
         <label {...stylex.props(styles.field)}><span {...stylex.props(styles.label)}>Note</span>
           <input {...stylex.props(styles.control)} aria-label="Note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Annual service at AP" autoFocus /></label>
+        {availableDocs.length > 0 && (
+          <div {...stylex.props(styles.field)}>
+            <span {...stylex.props(styles.label)}>Attach evidence documents (optional)</span>
+            {availableDocs.map((d) => (
+              <label key={d.id} {...stylex.props(styles.docCheckRow)}>
+                <input
+                  type="checkbox"
+                  checked={selectedDocIds.includes(d.id)}
+                  onChange={() => toggleDoc(d.id)}
+                />
+                <span>{d.name}</span>
+              </label>
+            ))}
+          </div>
+        )}
         <div {...stylex.props(styles.actions)}>
           <button type="button" {...stylex.props(styles.ghost)} onClick={onClose}>Cancel</button>
           <button type="submit" {...stylex.props(styles.primary)} disabled={mutation.isPending}>{mutation.isPending ? "Logging…" : "Log event"}</button>
@@ -374,6 +407,12 @@ export function AssetDetail() {
   const photosQ = useQuery({ queryKey: ["docs-for", "asset", id, token], queryFn: () => documentsFor("asset", id, token), enabled: assetQ.isSuccess });
   const historyQ = useQuery({ queryKey: ["asset-history", id, token], queryFn: () => getAssetHistory(id, token), enabled: assetQ.isSuccess });
   const setHero = useMutation({ mutationFn: (docId: string) => setHeroPhoto(id, token, docId), onSuccess: () => { qc.invalidateQueries({ queryKey: ["asset", id] }); qc.invalidateQueries({ queryKey: ["activity", "asset", id] }); } });
+  const attachEventDoc = useMutation({
+    mutationFn: ({ docId, eventId }: { docId: string; eventId: string }) =>
+      docService.linkDocument(docId, "asset_event", eventId, token, "evidence"),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["asset-timeline", id] }),
+  });
+  const canLinkEventDocs = hasFn(docService, "linkDocument");
   const isPrincipal = can("*", "admin");
   const canWrite = can("asset", "write");
 
@@ -385,14 +424,15 @@ export function AssetDetail() {
   const categoryName = (catsQ.data ?? []).find((c) => c.id === a.categoryId)?.name ?? "—";
   const attrs = Object.entries(a.attributes ?? {});
   const modeLabel = a.trackingMode === "grouped_quantity" ? `grouped ×${a.quantity}` : a.trackingMode.replace("_", " ");
-  const heroUrl = (photosQ.data ?? []).find((d) => d.id === a.heroDocumentId)?.url;
+  const heroLinked = (photosQ.data ?? []).find((d) => d.id === a.heroDocumentId);
+  const heroUrl = heroLinked?.largeUrl ?? a.heroUrl ?? heroLinked?.url;
   const locationLabel = a.propertyName ? [a.propertyName, a.locationName].filter(Boolean).join(" · ") : "—";
   const history = historyQ.data;
 
   return (
     <div {...stylex.props(styles.page)}>
       {back}
-      {logging && <LogEventModal id={id} token={token} onClose={() => setLogging(false)} />}
+      {logging && <LogEventModal id={id} token={token} availableDocs={photosQ.data ?? []} onClose={() => setLogging(false)} />}
       {valuing && <RecordValuationModal id={id} token={token} onClose={() => setValuing(false)} />}
       {editing && <EditAssetModal asset={assetQ.data} categories={catsQ.data ?? []} token={token} onClose={() => setEditing(false)} />}
       {moving && <MoveModal asset={a} token={token} onClose={() => setMoving(false)} />}
@@ -548,6 +588,51 @@ export function AssetDetail() {
                     currency: e.currency,
                   }))}
                 />
+                {timelineQ.data.events.some((e) => (e.documents?.length ?? 0) > 0 || (canWrite && (photosQ.data?.length ?? 0) > 0 && canLinkEventDocs)) && (
+                  <div {...stylex.props(styles.evDocsWrap)} data-testid="lifecycle-event-docs">
+                    <div {...stylex.props(styles.evDocsHead)}>Event attachments</div>
+                    {timelineQ.data.events.map((e) => {
+                      const evDocs = e.documents ?? [];
+                      const unlinked = (photosQ.data ?? []).filter((d) => !evDocs.some((ed) => ed.id === d.id));
+                      if (evDocs.length === 0 && (!canWrite || unlinked.length === 0 || !canLinkEventDocs)) return null;
+                      return (
+                        <div key={e.id} {...stylex.props(styles.evDocsRow)}>
+                          <Pill>{e.eventType.replace(/_/g, " ")}</Pill>
+                          {evDocs.map((d) => (
+                            <a
+                              key={d.id}
+                              href={d.originalUrl ?? d.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              {...stylex.props(styles.evDocLink)}
+                              data-testid="event-doc-chip"
+                            >
+                              {d.name}
+                            </a>
+                          ))}
+                          {canWrite && unlinked.length > 0 && canLinkEventDocs && (
+                            <select
+                              aria-label={`Attach document to ${e.eventType}`}
+                              {...stylex.props(styles.control)}
+                              defaultValue=""
+                              onChange={(ev) => {
+                                if (ev.target.value) {
+                                  attachEventDoc.mutate({ docId: ev.target.value, eventId: e.id });
+                                  ev.target.value = "";
+                                }
+                              }}
+                            >
+                              <option value="">+ Attach evidence…</option>
+                              {unlinked.map((d) => (
+                                <option key={d.id} value={d.id}>{d.name}</option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
                 <div {...stylex.props(styles.lifetime)}><span>Lifetime cost</span><span>{money(timelineQ.data.lifetimeCostMinor, "GBP")}</span></div>
               </>
             )}

@@ -102,6 +102,10 @@ const styles = stylex.create({
   primary: { padding: "8px 14px", borderRadius: radius.sm, border: 0, backgroundColor: colors.accent, color: colors.accentInk, cursor: "pointer", fontSize: "13px", fontWeight: 500 },
   del: { padding: "8px 14px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.danger, cursor: "pointer", fontSize: "13px" },
   ring: (c: string) => ({ borderColor: c }),
+  scopeBox: { marginBottom: "14px", padding: "9px 11px", borderRadius: radius.sm, backgroundColor: colors.bgSunken, border: `1px solid ${colors.lineStrong}`, display: "flex", flexDirection: "column", gap: "6px" },
+  scopeRow: { display: "flex", gap: "6px", flexWrap: "wrap" },
+  scopeChip: { padding: "4px 9px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, fontSize: "12px", cursor: "pointer" },
+  scopeChipOn: { backgroundColor: colors.accent, color: colors.accentInk, borderColor: colors.accent },
 });
 
 function TaskModal({ token, projects, people, task, onClose }: {
@@ -119,6 +123,9 @@ function TaskModal({ token, projects, people, task, onClose }: {
   const [title, setTitle] = useState(task?.title ?? "");
   const [dueOn, setDueOn] = useState(task?.dueOn ?? "");
   const [recurrence, setRecurrence] = useState(task?.recurrence ?? "");
+  const [rrule, setRrule] = useState(task?.rrule ?? "");
+  const isRecurring = Boolean(task?.recurrence || task?.rrule);
+  const [scope, setScope] = useState<"this" | "future" | "series">(isRecurring ? "this" : "series");
   const [priority, setPriority] = useState(task?.priority ?? "normal");
   const [assigneeId, setAssigneeId] = useState(task?.assigneeId ?? "");
   const [propertyId, setPropertyId] = useState(initProp);
@@ -130,9 +137,20 @@ function TaskModal({ token, projects, people, task, onClose }: {
   const close = () => { qc.invalidateQueries({ queryKey: ["tasks"] }); onClose(); };
   const mut = useMutation({
     mutationFn: async () => {
-      const core = { projectId, title: title.trim(), dueOn: dueOn || null, recurrence: recurrence || null, priority, assigneeId: assigneeId || null };
+      const cleanRRule = rrule.trim();
+      const core = {
+        projectId,
+        title: title.trim(),
+        dueOn: dueOn || null,
+        recurrence: recurrence || null,
+        priority,
+        assigneeId: assigneeId || null,
+        ...(cleanRRule ? { rrule: cleanRRule } : {}),
+      };
       if (!editing) { await createTask({ ...core, propertyId: propertyId || null, assetIds }, token); return; }
-      await updateTask(task!.id, core, token);
+      await (isRecurring
+        ? updateTask(task!.id, { ...core, scope, occurrenceOn: task?.dueOn ?? null }, token, { scope, occurrenceOn: task?.dueOn ?? null })
+        : updateTask(task!.id, core, token));
       // diff the links and apply (property is single; assets are a set)
       if (initProp !== propertyId) {
         if (initProp) await removeTaskLink(task!.id, "property", initProp, token);
@@ -145,7 +163,13 @@ function TaskModal({ token, projects, people, task, onClose }: {
     },
     onSuccess: close,
   });
-  const del = useMutation({ mutationFn: () => deleteTask(task!.id, token), onSuccess: close });
+  const del = useMutation({
+    mutationFn: () =>
+      isRecurring
+        ? deleteTask(task!.id, token, { scope, occurrenceOn: task?.dueOn ?? null })
+        : deleteTask(task!.id, token),
+    onSuccess: close,
+  });
   return (
     <div {...stylex.props(styles.overlay)} role="dialog" aria-modal="true" onClick={onClose}>
       <form {...stylex.props(styles.modal)} data-testid={editing ? "edit-task" : "new-task"} onClick={(e) => e.stopPropagation()} onSubmit={(e) => { e.preventDefault(); if (title.trim() && projectId) mut.mutate(); }}>
@@ -173,6 +197,25 @@ function TaskModal({ token, projects, people, task, onClose }: {
               {RECURRENCES.map((r) => <option key={r || "none"} value={r}>{r || "one-off"}</option>)}
             </select></label>
         </div>
+        <label {...stylex.props(styles.field)}><span {...stylex.props(styles.label)}>Custom RFC 5545 RRULE (optional)</span>
+          <input {...stylex.props(styles.control)} aria-label="Task RRULE" value={rrule} onChange={(e) => setRrule(e.target.value)} placeholder="e.g. FREQ=MONTHLY;BYDAY=1MO" /></label>
+        {editing && isRecurring && (
+          <div {...stylex.props(styles.scopeBox)} data-testid="task-recurrence-scope">
+            <span {...stylex.props(styles.label)}>Apply to recurring task</span>
+            <div {...stylex.props(styles.scopeRow)}>
+              {([["this", "This occurrence"], ["future", "This & future"], ["series", "All in series"]] as const).map(([val, lbl]) => (
+                <button
+                  key={val}
+                  type="button"
+                  {...stylex.props(styles.scopeChip, scope === val && styles.scopeChipOn)}
+                  onClick={() => setScope(val)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <label {...stylex.props(styles.field)}><span {...stylex.props(styles.label)}>Related to — property (optional)</span>
           <select {...stylex.props(styles.control)} aria-label="Related property" value={propertyId} onChange={(e) => setPropertyId(e.target.value)}>
             <option value="">— no property</option>

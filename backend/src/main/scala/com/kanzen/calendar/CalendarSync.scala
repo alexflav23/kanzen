@@ -507,20 +507,60 @@ final class HttpCalendarSync(
     val etag = c.get[String]("etag").toOption
     val remoteUpdated = parseRemoteUpdated(item)
     val parsedTimes = CalendarTimezone.fromGoogleStartEnd(c.downField("start"), c.downField("end"), fallbackTz)
+    val recurrenceLines = c
+      .downField("recurrence")
+      .as[List[String]]
+      .toOption
+      .getOrElse(Nil)
+    val rruleOpt = recurrenceLines
+      .collectFirst { case l if l.toUpperCase.startsWith("RRULE:") => l.substring(6).trim }
+      .filter(_.nonEmpty)
+    val exdates = recurrenceLines.flatMap { l =>
+      if (l.toUpperCase.startsWith("EXDATE")) {
+        val parsed = CalendarFeed.parseIcs(
+          s"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20260101T000000Z\r\n$l\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        parsed.headOption.map(_.exdates).getOrElse(Nil)
+      } else Nil
+    }
+    val recurringParentGid = c.get[String]("recurringEventId").toOption.filter(_.nonEmpty)
+    val origStartCursor = c.downField("originalStartTime")
+    val origOccurrenceOpt: Option[Instant] =
+      origStartCursor
+        .get[String]("dateTime")
+        .toOption
+        .flatMap(dt => Try(OffsetDateTime.parse(dt).toInstant).toOption)
+        .orElse(
+          origStartCursor
+            .get[String]("date")
+            .toOption
+            .flatMap(d => Try(LocalDate.parse(d).atStartOfDay(ZoneOffset.UTC).toInstant).toOption)
+        )
+
     (gidOpt, parsedTimes) match {
       case (Some(gid), Some((on, st, et, tz))) =>
-        CalendarRepo.upsert(
-          googleEventId = gid,
-          title = title,
-          startOn = on,
-          source = "google",
-          tenantId = tenantId,
-          startTime = st,
-          endTime = et,
-          timezone = tz,
-          etag = etag,
-          remoteUpdatedAt = remoteUpdated
-        )
+        for {
+          masterIdOpt <- recurringParentGid.flatTraverse(pgid =>
+            CalendarRepo.findByGoogleEventId(pgid, tenantId).map(_.map(_.id))
+          )
+          n <- CalendarRepo.upsert(
+            googleEventId = gid,
+            title = title,
+            startOn = on,
+            source = "google",
+            tenantId = tenantId,
+            startTime = st,
+            endTime = et,
+            timezone = tz,
+            etag = etag,
+            remoteUpdatedAt = remoteUpdated,
+            rrule = rruleOpt,
+            exdates = exdates,
+            recurrenceMasterId = masterIdOpt,
+            originalOccurrenceAt = origOccurrenceOpt,
+            allDay = Some(st.isEmpty)
+          )
+        } yield n
       case _ => 0.pure[ConnectionIO]
     }
   }
@@ -536,14 +576,51 @@ final class HttpCalendarSync(
   private def parseRemoteUpdated(json: Json): Option[Instant] =
     json.hcursor.get[String]("updated").toOption.flatMap(s => Try(Instant.parse(s)).toOption)
 
-  private def eventToGoogleJson(rec: CalendarEventRecord): Json = {
+  def eventToGoogleJson(rec: CalendarEventRecord, masterGoogleIdOpt: Option[String] = None): Json = {
     val on = rec.startOn.getOrElse(LocalDate.now())
-    val (startObj, endObj) = CalendarTimezone.toGoogleStartEnd(on, rec.startTime, rec.endTime, rec.timezone)
-    Json.obj(
-      "summary" -> rec.title.asJson,
-      "start" -> startObj,
-      "end" -> endObj
-    )
+    val (startObj, endObj) =
+      CalendarTimezone.toGoogleStartEnd(
+        on,
+        if (rec.allDay) None else rec.startTime,
+        if (rec.allDay) None else rec.endTime,
+        rec.timezone
+      )
+    val recurrenceArr: List[String] = {
+      val rr = rec.rrule.map(_.trim.replaceFirst("(?i)^RRULE:", "")).filter(_.nonEmpty).map(r => s"RRULE:$r").toList
+      val dtFmt = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss")
+      val dFmt = DateTimeFormatter.ofPattern("yyyyMMdd")
+      val zone = CalendarTimezone.validZone(rec.timezone)
+      val exs = rec.exdates.flatMap { rawEx =>
+        if (rec.allDay) {
+          Try(LocalDate.parse(rawEx.take(10))).toOption.map(ld => s"EXDATE;VALUE=DATE:${ld.format(dFmt)}")
+        } else {
+          Try(Instant.parse(rawEx)).toOption.map { inst =>
+            s"EXDATE;TZID=${zone.getId}:${inst.atZone(zone).format(dtFmt)}"
+          }
+        }
+      }
+      rr ++ exs
+    }
+    val baseFields = List(
+      Some("summary" -> rec.title.asJson),
+      Some("start" -> startObj),
+      Some("end" -> endObj),
+      if (recurrenceArr.nonEmpty) Some("recurrence" -> recurrenceArr.asJson) else None,
+      masterGoogleIdOpt.map(mgid => "recurringEventId" -> mgid.asJson),
+      rec.originalOccurrenceAt.map { origInst =>
+        val origObj =
+          if (rec.allDay) Json.obj("date" -> origInst.atZone(ZoneOffset.UTC).toLocalDate.toString.asJson)
+          else {
+            val zdt = origInst.atZone(CalendarTimezone.validZone(rec.timezone))
+            Json.obj(
+              "dateTime" -> DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(zdt).asJson,
+              "timeZone" -> zdt.getZone.getId.asJson
+            )
+          }
+        "originalStartTime" -> origObj
+      }
+    ).flatten
+    Json.obj(baseFields: _*)
   }
 
   private def request(
