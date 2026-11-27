@@ -31,6 +31,8 @@ object BackupRepo {
     "entity_documents" -> "Derived RAG/NL search projection rebuilt automatically by IndexReconcile",
     "search_index" -> "Derived PostgreSQL FTS projection rebuilt from canonical domain rows",
     "asset_quality_flags" -> "Derived completeness/anomaly scan cache recomputable from domain records",
+    "asset_completeness_cache" -> "Derived per-asset completeness score cache invalidated by triggers and recomputed on demand",
+    "quality_scan_runs" -> "Operational data-quality scan execution telemetry",
     "login_identities" -> "IdP subject bindings re-linked automatically on Cognito sign-in (#11)",
     "device_tokens" -> "Ephemeral per-device APNs/FCM push tokens re-registered by active mobile clients",
     "notifications" -> "Operational fanout inbox derived from event_outbox"
@@ -87,6 +89,8 @@ object BackupRepo {
     "collections",
     "collection_members",
     "restructure_operations",
+    "bulk_import_batches",
+    "bulk_import_rows",
     "entity_tags",
     "entity_taxonomy_links",
     "task_projects",
@@ -189,7 +193,9 @@ object BackupRepo {
     "tenant_security_price_overrides" -> List("security_id" -> "securities"),
     "gl_accounts" -> List("entity_id" -> "wealth_entities"),
     "gl_splits" -> List("account_id" -> "gl_accounts", "transaction_id" -> "gl_transactions"),
-    "nl_action_proposals" -> List("created_by" -> "users", "confirmed_by" -> "users")
+    "nl_action_proposals" -> List("created_by" -> "users", "confirmed_by" -> "users"),
+    "bulk_import_batches" -> List("created_by" -> "users"),
+    "bulk_import_rows" -> List("batch_id" -> "bulk_import_batches")
   )
 
   /** Tables that do NOT carry a surrogate `id uuid` column (composite or natural PKs). */
