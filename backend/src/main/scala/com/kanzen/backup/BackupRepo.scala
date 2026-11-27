@@ -144,13 +144,20 @@ object BackupRepo {
     "ledger_posting_groups",
     "ledger_postings",
     "wealth_entities",
+    "entity_ownership_edges",
+    "accounting_period_locks",
     "securities",
     "tenant_fx_overrides",
     "tenant_security_price_overrides",
     "investment_lots",
+    "investment_distributions",
+    "corporate_actions",
     "gl_accounts",
     "gl_transactions",
     "gl_splits",
+    "ledger_posting_failures",
+    "wealth_liabilities",
+    "liability_repayments",
     "net_worth_snapshots"
   )
 
@@ -233,8 +240,35 @@ object BackupRepo {
     "receipts" -> List("document_id" -> "documents", "property_id" -> "properties", "posted_expense_id" -> "expenses"),
     "receipt_parse_runs" -> List("receipt_id" -> "receipts"),
     "tenant_security_price_overrides" -> List("security_id" -> "securities"),
+    "entity_ownership_edges" -> List("parent_entity_id" -> "wealth_entities", "child_entity_id" -> "wealth_entities"),
+    "accounting_period_locks" -> List("entity_id" -> "wealth_entities"),
+    "investment_lots" -> List("entity_id" -> "wealth_entities", "security_id" -> "securities"),
+    "investment_distributions" -> List(
+      "entity_id" -> "wealth_entities",
+      "security_id" -> "securities",
+      "reinvested_lot_id" -> "investment_lots"
+    ),
+    "corporate_actions" -> List(
+      "entity_id" -> "wealth_entities",
+      "security_id" -> "securities",
+      "target_security_id" -> "securities"
+    ),
     "gl_accounts" -> List("entity_id" -> "wealth_entities"),
-    "gl_splits" -> List("account_id" -> "gl_accounts", "transaction_id" -> "gl_transactions"),
+    "gl_transactions" -> List("entity_id" -> "wealth_entities"),
+    "gl_splits" -> List(
+      "account_id" -> "gl_accounts",
+      "transaction_id" -> "gl_transactions",
+      "inter_entity_counterparty_id" -> "wealth_entities"
+    ),
+    "wealth_liabilities" -> List(
+      "entity_id" -> "wealth_entities",
+      "gl_account_id" -> "gl_accounts",
+      "counterparty_entity_id" -> "wealth_entities"
+    ),
+    "liability_repayments" -> List(
+      "liability_id" -> "wealth_liabilities",
+      "gl_transaction_id" -> "gl_transactions"
+    ),
     "nl_action_proposals" -> List("created_by" -> "users", "confirmed_by" -> "users"),
     "leave_requests" -> List(
       "employment_record_id" -> "employment_records",

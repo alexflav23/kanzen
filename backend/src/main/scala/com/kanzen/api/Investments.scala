@@ -6,19 +6,7 @@ import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
 import com.kanzen.fx.MarketCalendar
-import com.kanzen.wealth.{
-  Holding,
-  HttpMarketQuoteProvider,
-  InvestmentRepo,
-  InvestmentService,
-  QuoteProviderError,
-  QuoteRefresher,
-  QuoteSource,
-  ResolvedSecurityQuote,
-  Security,
-  StubQuoteSource,
-  WealthRepo
-}
+import com.kanzen.wealth._
 import doobie.ConnectionIO
 import doobie.implicits._
 import doobie.util.transactor.Transactor
@@ -34,12 +22,16 @@ import sttp.tapir.server.ServerEndpoint
 import java.time.{Instant, LocalDate}
 import java.util.UUID
 
-/** F40 / #16 — investments & securities: cost-basis lots, market-quote refresh with provenance + calendar-aware
-  * freshness, Principal-only audited tenant price overrides, holdings valuation, and FIFO sells. **Records investments,
-  * never executes trades.** Principal-private.
+/** F40 / #16 / #21 — investments & securities: cost-basis lots, dividends/DRIP, corporate actions (`stock_split`,
+  * `reverse_split`, `return_of_capital`, `spin_off`), market-quote refresh with provenance + calendar-aware freshness,
+  * Principal-only audited tenant price overrides, holdings valuation, and FIFO sells. **Records investments, never
+  * executes trades.** Principal-private.
   */
 object Investments {
   private type Out[A] = Either[(StatusCode, ApiError), A]
+
+  private val DISTRIBUTION_KINDS = Set("cash_dividend", "reinvested_dividend", "interest", "return_of_capital")
+  private val CORPORATE_ACTIONS = Set("stock_split", "reverse_split", "return_of_capital", "spin_off")
 
   final case class SecurityView(id: UUID, symbol: String, name: String, currency: String, assetClass: String)
   final case class CreateSecurityReq(symbol: String, name: String, currency: Option[String], assetClass: Option[String])
@@ -95,10 +87,37 @@ object Investments {
       priceObservedAt: Option[Instant] = None,
       priceProvider: Option[String] = None,
       freshness: String = MarketCalendar.Unavailable,
-      isOverride: Boolean = false
+      isOverride: Boolean = false,
+      currency: String = "GBP"
   )
   final case class Ok(id: UUID)
   final case class RefreshResult(updated: Int)
+
+  // Issue #21: Dividends / Distributions & Corporate Actions
+  final case class RecordDistributionReq(
+      entityId: UUID,
+      securityId: UUID,
+      kind: Option[String] = None,
+      grossAmountMinor: Long,
+      withholdingTaxMinor: Option[Long] = None,
+      currency: Option[String] = None,
+      reinvestedQuantity: Option[Double] = None,
+      exDate: Option[LocalDate] = None,
+      paidOn: Option[LocalDate] = None,
+      notes: Option[String] = None
+  )
+  final case class ApplyCorporateActionReq(
+      entityId: UUID,
+      securityId: UUID,
+      targetSecurityId: Option[UUID] = None,
+      actionType: String,
+      effectiveDate: Option[LocalDate] = None,
+      ratioNumerator: Option[Double] = None,
+      ratioDenominator: Option[Double] = None,
+      cashAmountMinor: Option[Long] = None,
+      basisAllocationPct: Option[Double] = None,
+      notes: Option[String] = None
+  )
 
   private val forbidden: (StatusCode, ApiError) =
     (StatusCode.Forbidden, ApiError(403, "forbidden", "Private Wealth is Principal-only"))
@@ -124,7 +143,8 @@ object Investments {
       priceObservedAt = h.priceObservedAt,
       priceProvider = h.priceProvider,
       freshness = h.freshness,
-      isOverride = h.isOverride
+      isOverride = h.isOverride,
+      currency = h.currency
     )
 
   private def qv(q: ResolvedSecurityQuote): SecurityQuoteView =
@@ -407,6 +427,162 @@ object Investments {
     principalRead(p)(InvestmentRepo.holdings(p.userId, entity, p.tenantId, asOf).map(_.map(hv))).transact(xa)
   }
 
+  // ---- Issue #21: Dividends / Distributions & Corporate Actions ----
+
+  def listDistributions(
+      xa: Transactor[IO],
+      p: Principal,
+      entity: Option[UUID],
+      security: Option[UUID] = None,
+      fromOpt: Option[LocalDate] = None,
+      toOpt: Option[LocalDate] = None
+  ): IO[Out[List[InvestmentDistribution]]] =
+    principalRead(p)(
+      InvestmentRepo.listDistributions(p.userId, entity, security, fromOpt, toOpt, p.tenantId)
+    ).transact(xa)
+
+  def recordDistribution(
+      xa: Transactor[IO],
+      p: Principal,
+      r: RecordDistributionReq
+  ): IO[Out[InvestmentDistribution]] = {
+    val kind = r.kind.map(_.trim.toLowerCase).getOrElse("cash_dividend")
+    val wht = r.withholdingTaxMinor.getOrElse(0L)
+    if (!DISTRIBUTION_KINDS.contains(kind))
+      IO.pure(Left(badReq(s"kind must be one of ${DISTRIBUTION_KINDS.toList.sorted.mkString(", ")}")))
+    else if (r.grossAmountMinor <= 0L || wht < 0L || wht > r.grossAmountMinor)
+      IO.pure(Left(badReq("grossAmountMinor must be > 0 and withholdingTaxMinor between 0 and grossAmountMinor")))
+    else if (kind == "reinvested_dividend" && !r.reinvestedQuantity.exists(_ > 0.0))
+      IO.pure(Left(badReq("reinvested_dividend requires positive reinvestedQuantity")))
+    else
+      principalWrite(
+        p,
+        editA,
+        "investment.distribution.record",
+        "investment_distribution",
+        deniedDetail = Json.obj("entityId" -> r.entityId.asJson, "securityId" -> r.securityId.asJson)
+      )(
+        for {
+          entityOk <- WealthRepo.entityOwnedBy(r.entityId, p.userId, p.tenantId)
+          secOpt <- InvestmentRepo.findSecurity(r.securityId, p.tenantId)
+          res <- (entityOk, secOpt) match {
+            case (false, _) | (_, None) => (Left(notFound): Out[InvestmentDistribution]).pure[ConnectionIO]
+            case (true, Some(sec)) =>
+              val ccy = r.currency.getOrElse(sec.currency)
+              MutationBoundary
+                .auditedResult(p, "investment.distribution.record", "investment_distribution")(
+                  InvestmentRepo.recordDistribution(
+                    ownerId = p.userId,
+                    entityId = r.entityId,
+                    securityId = sec.id,
+                    kind = kind,
+                    grossAmountMinor = r.grossAmountMinor,
+                    withholdingTaxMinor = wht,
+                    currency = ccy,
+                    reinvestedQuantity = r.reinvestedQuantity,
+                    exDate = r.exDate,
+                    paidOn = r.paidOn.getOrElse(LocalDate.now()),
+                    notes = r.notes,
+                    tenantId = p.tenantId
+                  )
+                )(
+                  targetIdOf = d => Some(d.id),
+                  detailOf = d =>
+                    Json.obj(
+                      "entityId" -> d.entityId.asJson,
+                      "securityId" -> d.securityId.asJson,
+                      "kind" -> d.kind.asJson,
+                      "grossAmountMinor" -> d.grossAmountMinor.asJson,
+                      "netAmountMinor" -> d.netAmountMinor.asJson,
+                      "currency" -> d.currency.asJson
+                    )
+                )
+                .map(Right(_): Out[InvestmentDistribution])
+          }
+        } yield res
+      ).transact(xa)
+  }
+
+  def listCorporateActions(
+      xa: Transactor[IO],
+      p: Principal,
+      entity: Option[UUID],
+      security: Option[UUID] = None
+  ): IO[Out[List[CorporateActionRecord]]] =
+    principalRead(p)(
+      InvestmentRepo.listCorporateActions(p.userId, entity, security, p.tenantId)
+    ).transact(xa)
+
+  def applyCorporateAction(
+      xa: Transactor[IO],
+      p: Principal,
+      r: ApplyCorporateActionReq
+  ): IO[Out[CorporateActionRecord]] = {
+    val act = r.actionType.trim.toLowerCase
+    val num = r.ratioNumerator.getOrElse(1.0)
+    val den = r.ratioDenominator.getOrElse(1.0)
+    val cash = r.cashAmountMinor.getOrElse(0L)
+    if (!CORPORATE_ACTIONS.contains(act))
+      IO.pure(Left(badReq(s"actionType must be one of ${CORPORATE_ACTIONS.toList.sorted.mkString(", ")}")))
+    else if (num <= 0.0 || den <= 0.0)
+      IO.pure(Left(badReq("ratioNumerator and ratioDenominator must be > 0")))
+    else if (cash < 0L)
+      IO.pure(Left(badReq("cashAmountMinor must be >= 0")))
+    else
+      principalWrite(
+        p,
+        editA,
+        "investment.corporate_action.apply",
+        "corporate_action",
+        deniedDetail = Json.obj("entityId" -> r.entityId.asJson, "actionType" -> act.asJson)
+      )(
+        for {
+          entityOk <- WealthRepo.entityOwnedBy(r.entityId, p.userId, p.tenantId)
+          secOk <- InvestmentRepo.securityExists(r.securityId, p.tenantId)
+          targetOk <- r.targetSecurityId.fold(true.pure[ConnectionIO])(tid =>
+            InvestmentRepo.securityExists(tid, p.tenantId)
+          )
+          res <-
+            if (!entityOk || !secOk || !targetOk)
+              (Left(notFound): Out[CorporateActionRecord]).pure[ConnectionIO]
+            else
+              InvestmentRepo
+                .applyCorporateAction(
+                  ownerId = p.userId,
+                  entityId = r.entityId,
+                  securityId = r.securityId,
+                  targetSecurityId = r.targetSecurityId,
+                  actionType = act,
+                  effectiveDate = r.effectiveDate.getOrElse(LocalDate.now()),
+                  ratioNumerator = num,
+                  ratioDenominator = den,
+                  cashAmountMinor = cash,
+                  basisAllocationPct = r.basisAllocationPct,
+                  notes = r.notes,
+                  tenantId = p.tenantId
+                )
+                .flatMap {
+                  case Left(err) => (Left(badReq(err)): Out[CorporateActionRecord]).pure[ConnectionIO]
+                  case Right(rec) =>
+                    MutationBoundary
+                      .audited(
+                        p,
+                        "investment.corporate_action.apply",
+                        "corporate_action",
+                        Some(rec.id),
+                        Json.obj(
+                          "entityId" -> rec.entityId.asJson,
+                          "securityId" -> rec.securityId.asJson,
+                          "actionType" -> rec.actionType.asJson,
+                          "ratio" -> s"$num:$den".asJson
+                        )
+                      )(rec.pure[ConnectionIO])
+                      .map(Right(_): Out[CorporateActionRecord])
+                }
+        } yield res
+      ).transact(xa)
+  }
+
   def refreshQuotes(
       xa: Transactor[IO],
       p: Principal,
@@ -505,6 +681,42 @@ object Investments {
     .out(jsonBody[List[HoldingView]])
     .summary("Holdings (market value + unrealised gain + quote freshness)")
 
+  val listDistributionsEndpoint = sttp.tapir.endpoint.get
+    .securityIn(bearer)
+    .in("api" / "investments" / "distributions")
+    .in(query[Option[UUID]]("entity"))
+    .in(query[Option[UUID]]("security"))
+    .in(query[Option[LocalDate]]("from"))
+    .in(query[Option[LocalDate]]("to"))
+    .errorOut(err)
+    .out(jsonBody[List[InvestmentDistribution]])
+    .summary("Recorded investment dividends, DRIP reinvestments, interest & returns of capital")
+
+  val recordDistributionEndpoint = sttp.tapir.endpoint.post
+    .securityIn(bearer)
+    .in("api" / "investments" / "distributions")
+    .in(jsonBody[RecordDistributionReq])
+    .errorOut(err)
+    .out(jsonBody[InvestmentDistribution])
+    .summary("Record a cash dividend, reinvested dividend (DRIP), or return of capital")
+
+  val listCorporateActionsEndpoint = sttp.tapir.endpoint.get
+    .securityIn(bearer)
+    .in("api" / "investments" / "corporate-actions")
+    .in(query[Option[UUID]]("entity"))
+    .in(query[Option[UUID]]("security"))
+    .errorOut(err)
+    .out(jsonBody[List[CorporateActionRecord]])
+    .summary("Recorded corporate actions and FIFO lot adjustment audit history")
+
+  val applyCorporateActionEndpoint = sttp.tapir.endpoint.post
+    .securityIn(bearer)
+    .in("api" / "investments" / "corporate-actions")
+    .in(jsonBody[ApplyCorporateActionReq])
+    .errorOut(err)
+    .out(jsonBody[CorporateActionRecord])
+    .summary("Apply a stock split, reverse split, return of capital, or spin-off to open FIFO lots")
+
   val refreshEndpoint = sttp.tapir.endpoint.post
     .securityIn(bearer)
     .in("api" / "investments" / "refresh-quotes")
@@ -533,6 +745,18 @@ object Investments {
     holdingsEndpoint
       .serverSecurityLogic(a.securityLogic)
       .serverLogic(p => { case (e, asOf) => holdings(xa, p, e, asOf) }),
+    listDistributionsEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => { case (e, s, f, t) => listDistributions(xa, p, e, s, f, t) }),
+    recordDistributionEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (r: RecordDistributionReq) => recordDistribution(xa, p, r)),
+    listCorporateActionsEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => { case (e, s) => listCorporateActions(xa, p, e, s) }),
+    applyCorporateActionEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (r: ApplyCorporateActionReq) => applyCorporateAction(xa, p, r)),
     refreshEndpoint
       .serverSecurityLogic(a.securityLogic)
       .serverLogic(p => (_: Unit) => refreshQuotes(xa, p, quoteSource))
@@ -548,6 +772,10 @@ object Investments {
       buyEndpoint,
       sellEndpoint,
       holdingsEndpoint,
+      listDistributionsEndpoint,
+      recordDistributionEndpoint,
+      listCorporateActionsEndpoint,
+      applyCorporateActionEndpoint,
       refreshEndpoint
     )
 }

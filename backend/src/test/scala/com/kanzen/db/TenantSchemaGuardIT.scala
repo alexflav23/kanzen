@@ -16,6 +16,7 @@ object TenantSchemaGuardIT extends IOSuite {
 
   /** All strictly tenant-owned tables: MUST carry `tenant_id uuid NOT NULL`. */
   val TenantOwnedNotNullTables: Set[String] = Set(
+    "accounting_period_locks",
     "agent_actions",
     "approvals",
     "asset_completeness_cache",
@@ -46,6 +47,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "category_rules",
     "collection_members",
     "collections",
+    "corporate_actions",
     "custom_field_definitions",
     "defects",
     "device_tokens",
@@ -62,6 +64,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "entity_comments",
     "entity_documents",
     "entity_links",
+    "entity_ownership_edges",
     "entity_tags",
     "entity_taxonomy_links",
     "event_outbox",
@@ -73,11 +76,14 @@ object TenantSchemaGuardIT extends IOSuite {
     "gl_transactions",
     "gmail_send_queue",
     "incoming_emails",
+    "investment_distributions",
     "investment_lots",
     "leave_requests",
     "ledger_accounts",
+    "ledger_posting_failures",
     "ledger_posting_groups",
     "ledger_postings",
+    "liability_repayments",
     "list_items",
     "locations",
     "login_identities",
@@ -132,6 +138,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "vendor_property_link",
     "vendors",
     "wealth_entities",
+    "wealth_liabilities",
     "workspace_calendar_map",
     "workspace_integrations"
   )
