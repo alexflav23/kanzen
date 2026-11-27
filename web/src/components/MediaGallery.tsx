@@ -70,7 +70,10 @@ export function MediaGallery({
 
   const key = ["docs-for", targetType, targetId, token];
   const q = useQuery({ queryKey: key, queryFn: () => documentsFor(targetType, targetId, token) });
-  const invalidate = () => qc.invalidateQueries({ queryKey: ["docs-for", targetType, targetId] });
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: ["docs-for", targetType, targetId] });
+    if (targetType === "asset") qc.invalidateQueries({ queryKey: ["asset", targetId] });
+  };
 
   const upload = useMutation({
     mutationFn: (files: File[]) =>

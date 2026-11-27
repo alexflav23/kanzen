@@ -26,9 +26,9 @@ import java.util.concurrent.atomic.AtomicInteger
   *      - Preference change mid-queue (`cancelled_by_preference`)
   *      - Push device token revoked mid-queue (`skipped_revoked_device`)
   *      - Transient transport failure -> bounded retry -> single successful delivery (`attempts = 2`, zero duplicates).
-  *      4. `PurchaseRequestConsumer` turning `product.out_of_stock` / `product.low` / `replenishment.suggested` into
-  *      idempotent, audited, tenant-scoped **reviewable shopping-list items (`status = 'proposed'`)** — NEVER
-  *      auto-purchasing — and notifying subscribed managers/principals.
+  *        4. `PurchaseRequestConsumer` turning `product.out_of_stock` / `product.low` / `replenishment.suggested` into
+  *        idempotent, audited, tenant-scoped **reviewable shopping-list items (`status = 'proposed'`)** — NEVER
+  *        auto-purchasing — and notifying subscribed managers/principals.
   */
 object NotificationPreferencesAndConsumerM4IT extends IOSuite {
   type Res = Transactor[IO]

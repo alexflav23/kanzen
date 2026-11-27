@@ -1,7 +1,7 @@
 # Multi-Tenancy Isolation Architecture & Coverage Matrix
 
-> Milestone 1 — Issues #1, #2, #3, #4  
-> Status: Enforced in `V4_14_0__tenancy_and_audit_completion.sql`, Doobie repositories, `TenantSchemaGuardIT`, `TenantNoLeakIT`, and `BackupApiIT`.
+> Milestone 1–4 — Issues #1–#39  
+> Status: Enforced across `V4_14_0`–`V4_23_0` (`142` live tables: `128` strictly tenant-owned + `6` hybrid + `8` global/root), Doobie repositories, `TenantSchemaGuardIT`, `BackupCompleteIT`, `TenantNoLeakIT`, and `BackupApiIT`.
 
 ---
 
@@ -13,8 +13,8 @@ Kanzen is a multi-tenant household & family-office platform running on Scala 2.1
 ### Decision
 Kanzen enforces tenant isolation through **four defense-in-depth layers** rather than PostgreSQL `SET app.tenant_id` session-variable Row-Level Security (RLS):
 
-1. **Schema-Level `tenant_id NOT NULL` + Tenant-Scoped Unique Constraints (`V4_14_0`)**:
-   - All **96** strictly tenant-owned tables carry `tenant_id uuid not null references tenants(id)` (or `tenant_id uuid primary key references tenants(id)`) with dedicated btree/composite indexes.
+1. **Schema-Level `tenant_id NOT NULL` + Tenant-Scoped Unique Constraints (`V4_14_0`–`V4_23_0`)**:
+   - All **128** strictly tenant-owned tables carry `tenant_id uuid not null references tenants(id)` (or `tenant_id uuid primary key references tenants(id)`) with dedicated btree/composite indexes, verified on every test run by `TenantSchemaGuardIT`.
    - Natural keys (`gl_accounts(tenant_id, code)`, `ledger_accounts(tenant_id, code)`, `trust_settings(tenant_id, category)`, `custom_field_definitions(tenant_id, entity_type, key)`, `calendar_event_refs(tenant_id, google_event_id)`, `entity_documents(tenant_id, entity_type, entity_id)`, `search_index(tenant_id, entity_type, entity_id)`, `brand_usage(tenant_id, brand_id, owner_id)`, `role_sets(tenant_id, role_name, set_id)`, `user_roles(tenant_id, user_id, role_name)`) are scoped per-tenant so one tenant's codes/keys never collide with or overwrite another's.
    - All **6** hybrid system/tenant catalogue tables (`permission_sets`, `roles`, `permission_rules`, `category_templates`, `securities`, `outbound_emails`) explicitly distinguish shared immutable system defaults (`tenant_id is null`) from tenant-owned rows (`tenant_id = $tenantId`), enforced by check constraints and partial unique indexes.
 2. **Explicit `tenantId: UUID` Parameterization Across Every Doobie Query, Aggregate, FTS/RAG Index, Outbox & Background Worker**:
@@ -28,9 +28,11 @@ Kanzen enforces tenant isolation through **four defense-in-depth layers** rather
 
 ---
 
-## 2. Complete PostgreSQL Table Classification Matrix (108 Tables)
+## 2. Complete PostgreSQL Table Classification Matrix (`142` Tables)
 
-### 2.1 Strictly Tenant-Owned Tables (`tenant_id NOT NULL` — 96 Tables)
+### 2.1 Strictly Tenant-Owned Tables (`tenant_id NOT NULL` — `128` Tables, enforced by `TenantSchemaGuardIT`)
+
+In addition to the 96 foundational M1 tables below, M2–M4 migrations (`V4_15_0`–`V4_23_0`) added 32 strictly tenant-owned tables (`accounting_period_locks`, `asset_completeness_cache`, `bank_connections`, `bulk_import_batches`, `bulk_import_rows`, `category_rules`, `corporate_actions`, `deferred_notifications`, `drive_exports`, `drive_provenance`, `email_classification_runs`, `entity_ownership_edges`, `investment_distributions`, `leave_requests`, `ledger_posting_failures`, `liability_repayments`, `merchant_category_hints`, `nl_action_proposals`, `offboarding_items`, `offboarding_workflows`, `product_purchase_events`, `product_stock_movements`, `quality_scan_runs`, `receipt_parse_runs`, `replenishment_suggestions`, `tenant_fx_overrides`, `tenant_notification_policies`, `tenant_security_price_overrides`, `transaction_links`, `transaction_splits`, `user_notification_preferences`, `wealth_liabilities`), plus global brand-catalogue child tables `brand_models` and `brand_aliases` (§2.3).
 
 | Table | Domain | Repository / Service Enforcer | Integration Coverage |
 | :--- | :--- | :--- | :--- |
@@ -142,12 +144,14 @@ Kanzen enforces tenant isolation through **four defense-in-depth layers** rather
 | `roles` | Seeded starter roles (`principal`, `manager`, `staff`, household roles) have `tenant_id is null` and are deletion-protected; custom roles store `tenant_id = p.tenantId`. | `PermissionRepo`, `Roles`, `RbacAdmin` | `TenantNoLeakIT`, `RolesApiIT`, `TenantSchemaGuardIT` |
 | `securities` | Seeded market tickers have `tenant_id is null`; custom private/fund securities store `tenant_id = p.tenantId` and are hidden from other tenants. | `InvestmentRepo`, `Investments` | `TenantNoLeakIT`, `TenantSchemaGuardIT` |
 
-### 2.3 Root Tenant & Shared Global Reference Tables (No `tenant_id` Column — 6 Tables)
+### 2.3 Root Tenant & Shared Global Reference Tables (No `tenant_id` Column — `8` Tables)
 
 | Table | Rationale | Enforcer | Integration Coverage |
 | :--- | :--- | :--- | :--- |
 | `tenants` | Root tenant registry (`id` IS the tenant key). | `TenantRepo`, `Tenants` | `TenantsApiIT`, `TenantSchemaGuardIT` |
 | `brands` | Shared normalized brand dictionary; per-tenant usage counts live in `brand_usage(tenant_id, ...)`. | `BrandRepo`, `Brands` | `BrandsApiIT`, `TenantNoLeakIT`, `TenantSchemaGuardIT` |
+| `brand_models` | Global normalized model catalogue under `brands(id)` (`V4_18_0`). | `BrandRepo`, `Brands` | `ProductsReplenishmentBrandsM4IT`, `TenantSchemaGuardIT` |
+| `brand_aliases` | Global normalized spelling/merge alias table under `brands(id)` (`V4_18_0`). | `BrandRepo`, `Brands` | `ProductsReplenishmentBrandsM4IT`, `TenantSchemaGuardIT` |
 | `currencies` | Global ISO-4217 currency metadata (`GBP`, `SGD`, `USD`, `EUR`, …). | `FxRepo`, `Fx` | `FxApiIT`, `TenantSchemaGuardIT` |
 | `fx_rates` | Shared daily market FX rate snapshots. | `FxRepo`, `FxRefresher` | `FxApiIT`, `FxRefreshIT`, `TenantSchemaGuardIT` |
 | `permission_set_grants` | Child rows of `permission_sets(id)`; every read/mutation joins `permission_sets` and checks `(is_system or tenant_id = $tenantId)` with system-set write protection. | `RbacAdminRepo`, `PermissionRepo` | `TenantNoLeakIT`, `RbacAdminIT`, `TenantSchemaGuardIT` |

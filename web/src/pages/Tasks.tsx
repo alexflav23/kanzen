@@ -87,8 +87,8 @@ const styles = stylex.create({
   // completed section
   doneToggle: { display: "flex", alignItems: "center", gap: "8px", width: "100%", textAlign: "left", padding: "13px 18px", borderTop: `1px solid ${colors.line}`, background: "transparent", border: 0, cursor: "pointer", fontSize: "13px", color: colors.ink3, fontFamily: "inherit" },
   // modal
-  overlay: { position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.4)", display: "grid", placeItems: "center", zIndex: 50 },
-  modal: { width: "440px", backgroundColor: colors.bgElev, borderRadius: radius.lg, border: `1px solid ${colors.line}`, padding: "26px" },
+  overlay: { position: "fixed", inset: 0, backgroundColor: "rgba(0,0,0,0.4)", display: "grid", placeItems: "center", zIndex: 50, padding: "16px", overflowY: "auto" },
+  modal: { width: "440px", maxWidth: "100%", maxHeight: "calc(100vh - 32px)", overflowY: "auto", backgroundColor: colors.bgElev, borderRadius: radius.lg, border: `1px solid ${colors.line}`, padding: "26px", boxSizing: "border-box" },
   modalTitle: { fontSize: "18px", fontWeight: 600, marginBottom: "18px", color: colors.ink },
   field: { display: "block", marginBottom: "14px" },
   twoCol: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" },

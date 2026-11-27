@@ -22,7 +22,7 @@ test("insights shows real analytics: KPIs, value-by-category and top assets (F29
 
 test("running a scan surfaces data-quality flags", async ({ page }) => {
   await page.goto("/insights");
-  await page.getByRole("button", { name: "Run scan" }).click();
+  await page.getByRole("button", { name: /Run.*scan/i }).click();
   // the scan is idempotent; flags for the incomplete seeded assets appear
   await expect(page.getByTestId("flag-row").first()).toBeVisible();
 });

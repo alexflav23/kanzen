@@ -551,7 +551,7 @@ function EventDetailModal({ event, onClose }: { event: CalEvent; onClose: () => 
               onClick={() => editM.mutate()}>{editM.isPending ? "Saving…" : "Save"}</button>
           </>)}
 
-          {event.readOnly && !home && (
+          {event.readOnly && (
             <button type="button" {...stylex.props(styles.ghost)} onClick={onClose}>Close</button>
           )}
         </div>
@@ -593,11 +593,11 @@ function TimeGrid({
           const allDay = (byDay.get(ymd(d)) ?? []).filter((e) => !e.startTime);
           return (
             <div key={ymd(d)} {...stylex.props(styles.tgAllDayCell)} data-testid="cal-allday">
-              {allDay.map((e) => {
+              {allDay.map((e, idx) => {
                 const [bg, fg] = chipColors(e.category);
                 return (
                   <button
-                    key={`${e.source}:${e.id}:${e.occurrenceAt ?? ""}`}
+                    key={`${e.source}:${e.id}:${e.startOn ?? ""}:${e.occurrenceAt ?? ""}:${idx}`}
                     type="button"
                     draggable={!e.readOnly}
                     onDragStart={(de) => de.dataTransfer?.setData("text/plain", e.id)}
@@ -638,7 +638,7 @@ function TimeGrid({
                   onClick={() => onSlot(key, h)}
                 />
               ))}
-              {timed.map((e) => {
+              {timed.map((e, idx) => {
                 const start = parseMin(e.startTime!);
                 const end = e.endTime ? parseMin(e.endTime) : start + 60;
                 const top = Math.max(0, ((start - START_HOUR * 60) / 60) * HOUR_H);
@@ -646,7 +646,7 @@ function TimeGrid({
                 const [bg, fg] = chipColors(e.category);
                 return (
                   <button
-                    key={`${e.source}:${e.id}:${e.occurrenceAt ?? ""}`}
+                    key={`${e.source}:${e.id}:${e.startOn ?? ""}:${e.startTime ?? ""}:${e.occurrenceAt ?? ""}:${idx}`}
                     type="button"
                     draggable={!e.readOnly}
                     onDragStart={(de) => de.dataTransfer?.setData("text/plain", e.id)}
@@ -817,9 +817,9 @@ export function Calendar() {
           <CardHeader><CardTitle>Next 60 days · {events.data?.length ?? 0}</CardTitle></CardHeader>
           {events.isPending ? <Loading /> : events.isError ? <ErrorState error={events.error} />
             : events.data.length === 0 ? <EmptyState title="Nothing scheduled">No events in this window.</EmptyState>
-            : events.data.map((e) => (
+            : events.data.map((e, idx) => (
               <button
-                key={`${e.source}:${e.id}:${e.occurrenceAt ?? ""}`}
+                key={`${e.source}:${e.id}:${e.startOn ?? ""}:${e.startTime ?? ""}:${e.occurrenceAt ?? ""}:${idx}`}
                 type="button"
                 {...stylex.props(styles.row, styles.rowBtn)}
                 data-testid="cal-event"
@@ -864,11 +864,11 @@ export function Calendar() {
                         onClick={() => openNew(key)} />
                       <div {...stylex.props(styles.cellContent)}>
                         <span {...stylex.props(styles.dayNum, isToday && styles.dayNumToday)}>{d.getDate()}</span>
-                        {evs.slice(0, 4).map((e) => {
+                        {evs.slice(0, 4).map((e, idx) => {
                           const [bg, fg] = chipColors(e.category);
                           return (
                             <button
-                              key={`${e.source}:${e.id}:${e.occurrenceAt ?? ""}`}
+                              key={`${e.source}:${e.id}:${e.startOn ?? ""}:${e.startTime ?? ""}:${e.occurrenceAt ?? ""}:${idx}`}
                               type="button"
                               draggable={!e.readOnly}
                               onDragStart={(de) => de.dataTransfer?.setData("text/plain", e.id)}

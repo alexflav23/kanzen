@@ -28,8 +28,9 @@ object Api {
   ): HttpRoutes[IO] = {
     val interp = Http4sServerInterpreter[IO]()
     val mailer = new com.kanzen.mail.StubMailer(xa) // SES swaps in here (operator-gated)
+    val wsSecret = com.kanzen.workspace.WorkspaceCrypto.resolveSecret(Some(blobSecret))
     val wsAuth =
-      com.kanzen.workspace.HttpWorkspaceAuth.sync(xa, cryptoSecret = blobSecret, allowDemoFallback = dev.isDefined)
+      com.kanzen.workspace.HttpWorkspaceAuth.sync(xa, cryptoSecret = wsSecret, allowDemoFallback = dev.isDefined)
     val driveClient: com.kanzen.drive.DriveClient =
       if (dev.isDefined) new com.kanzen.drive.FixtureDriveClient(wsAuth)
       else new com.kanzen.drive.HttpDriveClient(wsAuth)
@@ -79,7 +80,7 @@ object Api {
         ++ Groups.serverEndpoints(auth, xa) ++ Brands.serverEndpoints(auth, xa)
         ++ Tenants.securedServerEndpoints(auth, xa) ++ Chat.serverEndpoints(auth, xa, Some(store))
         ++ SystemStatus.serverEndpoints(auth, xa, cfg, dev.isDefined)
-        ++ Workspace.serverEndpoints(auth, xa, wsAuth, Some(calSync)) ++ devEps
+        ++ Workspace.serverEndpoints(auth, xa, wsAuth, Some(calSync), wsSecret) ++ devEps
     )
     val swagger = List(
       Health.endpoint

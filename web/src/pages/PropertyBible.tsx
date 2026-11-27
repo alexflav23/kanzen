@@ -495,40 +495,66 @@ export function PropertyBible() {
   const assets = useQuery({ queryKey: ["bible-assets", id, token], queryFn: () => listAssets(token, { property: id }), enabled: detail.isSuccess && (tab === "assets" || tab === "rooms") });
   const plans = useQuery({ queryKey: ["maintenance", token], queryFn: () => listPlans(token), enabled: detail.isSuccess && tab === "maintenance" });
   let hasScopedDocsFor = false;
+  let hasListDocs = false;
   try {
     hasScopedDocsFor = typeof (docService as Record<string, unknown>).documentsFor === "function";
   } catch {
     hasScopedDocsFor = false;
   }
+  try {
+    hasListDocs = typeof (docService as Record<string, unknown>).listDocuments === "function";
+  } catch {
+    hasListDocs = false;
+  }
   const docs = useQuery({
     queryKey: ["property-bible-documents", id, hasScopedDocsFor ? "for" : "list", token],
     queryFn: async () => {
+      const byId = new Map<
+        string,
+        {
+          id: string;
+          name: string;
+          category: string | null;
+          sizeBytes: number | null;
+          propertyId: string | null;
+          immutable: boolean;
+          thumbnailUrl: string | null;
+          url: string | null;
+        }
+      >();
       if (hasScopedDocsFor) {
         const linked = await docService.documentsFor("property", id, token);
-        return linked.map((d) => ({
-          id: d.id,
-          name: d.name,
-          category: d.category ?? "document",
-          sizeBytes: d.sizeBytes,
-          propertyId: id,
-          immutable: true,
-          thumbnailUrl: d.thumbnailUrl ?? null,
-          url: d.originalUrl ?? d.url,
-        }));
+        for (const d of linked) {
+          byId.set(d.id, {
+            id: d.id,
+            name: d.name,
+            category: d.category ?? "document",
+            sizeBytes: d.sizeBytes,
+            propertyId: id,
+            immutable: true,
+            thumbnailUrl: d.thumbnailUrl ?? null,
+            url: d.originalUrl ?? d.url,
+          });
+        }
       }
-      const raw = await docService.listDocuments(token);
-      return raw
-        .filter((d) => d.propertyId === id)
-        .map((d) => ({
-          id: d.id,
-          name: d.name,
-          category: d.category,
-          sizeBytes: d.sizeBytes,
-          propertyId: d.propertyId,
-          immutable: d.immutable,
-          thumbnailUrl: d.thumbnailUrl ?? null,
-          url: null as string | null,
-        }));
+      if (hasListDocs) {
+        const raw = await docService.listDocuments(token);
+        for (const d of raw) {
+          if (d.propertyId === id && !byId.has(d.id)) {
+            byId.set(d.id, {
+              id: d.id,
+              name: d.name,
+              category: d.category,
+              sizeBytes: d.sizeBytes,
+              propertyId: d.propertyId,
+              immutable: d.immutable,
+              thumbnailUrl: d.thumbnailUrl ?? null,
+              url: null,
+            });
+          }
+        }
+      }
+      return Array.from(byId.values());
     },
     enabled: detail.isSuccess && tab === "documents",
   });

@@ -16,8 +16,8 @@ test("the Customization page exposes the three editors and creates a tag", async
 
   // add a custom field on assets (unique label so it doesn't collide with prior runs in the dev DB)
   const stamp = Date.now() % 100000;
-  await page.getByLabel("Key").fill(`e2e_field_${stamp}`);
-  await page.getByLabel("Label").fill(`E2E Field ${stamp}`);
+  await page.getByLabel("Key", { exact: true }).fill(`e2e_field_${stamp}`);
+  await page.getByLabel("Label", { exact: true }).fill(`E2E Field ${stamp}`);
   await page.getByLabel("Type", { exact: true }).selectOption("number");
   await page.getByRole("button", { name: "Add field" }).click();
   await expect(page.getByTestId("field-row").filter({ hasText: `E2E Field ${stamp}` })).toBeVisible();

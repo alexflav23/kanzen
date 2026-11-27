@@ -1,10 +1,10 @@
 # Kanzen — Implementation Checkpoint & Spec Traceability Matrix
 
-> **Last reconciled:** 2026-11-26  
-> **Code snapshot:** `d7b7ad5` (reconciled from the `2026-08-12` baseline audit at `1b591d0`)  
+> **Last reconciled:** 2026-11-27  
+> **Code snapshot:** `build` (`M1`–`M4` complete across `#1`–`#39`)  
 > **Authoritative decisions:** [`03-decision-register.md`](03-decision-register.md) (`DEC-001`–`DEC-160`, closing [#38](https://github.com/alexflav23/kanzen/issues/38))  
-> **Live schema inventory:** [`01-data-model.md`](01-data-model.md) (`V1_0_0`–`V4_13_0`, `108` tables)  
-> **Project backlog:** [GitHub issues (`#1`–`#39`)](https://github.com/alexflav23/kanzen/issues) and [milestones (`M1`–`M4`)](https://github.com/alexflav23/kanzen/milestones)
+> **Live schema inventory:** [`01-data-model.md`](01-data-model.md) (`V1_0_0`–`V4_23_0`, `137` migrations, `142` tables)  
+> **Project backlog:** [GitHub issues (`#1`–`#39` — 39/39 completed)](https://github.com/alexflav23/kanzen/issues) and [milestones (`M1`–`M4` — 4/4 completed)](https://github.com/alexflav23/kanzen/milestones)
 
 This document is the **single factual source of truth** for what the Kanzen repository implements today ([#5](https://github.com/alexflav23/kanzen/issues/5)). Feature specs (`F00`–`F48`, `W9.4b-iii`) and [`../Kanzen-Platform-Spec.md`](../Kanzen-Platform-Spec.md) define intended contracts; [`00-master-implementation-plan.md`](00-master-implementation-plan.md) preserves historical wave build notes. Whenever a historical `Done (sandbox)` note conflicts with this checkpoint, **this checkpoint governs**.
 
@@ -132,24 +132,24 @@ Every specification file in `specs/F*.md` and `specs/W*.md` (`53` files) is acco
 | [`F46-onboarding-and-setup.md`](F46-onboarding-and-setup.md) | **Implemented (sandbox)** | Public `POST /api/tenants`, `tenant_setup` wizard (`/onboard`), HMAC email verification (`/verify`), and Dashboard `SetupBanner` work end to end in sandbox; production rollout depends on `#1`–`#3`, Cognito provisioning (`#11`), live Workspace (`#12`), live SES (`#15`), and staging rehearsal (`#26`). | `backend/src/main/scala/com/kanzen/{tenant/TenantRepo.scala,mail/Mailer.scala,api/Tenants.scala}`, `web/src/pages/{Onboard.tsx,Verify.tsx}`, `web/src/components/SetupBanner.tsx`, `web/src/auth/DevLogin.tsx` | `backend/src/test/scala/com/kanzen/{api/TenantsApiIT.scala,mail/VerifyTokenSpec.scala}`, `web/src/__tests__/{Signup.test.tsx,Onboard.test.tsx,Verify.test.tsx,SetupBanner.test.tsx}`, `web/e2e/{signup.spec.ts,onboard.spec.ts}` | `DEC-002`, `DEC-156`, `DEC-158`; [#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), [#3](https://github.com/alexflav23/kanzen/issues/3), [#11](https://github.com/alexflav23/kanzen/issues/11), [#12](https://github.com/alexflav23/kanzen/issues/12), [#15](https://github.com/alexflav23/kanzen/issues/15), [#26](https://github.com/alexflav23/kanzen/issues/26) |
 | [`F47-identity-colour.md`](F47-identity-colour.md) | **Implemented (sandbox)** | All spec items implemented (`users.colour` `V3_9_0`, 12-hue hash default, AA contrast check on `PATCH /api/me/colour`, `ColourPicker`, `<Avatar>`/`<PersonAvatar>` glow rings across `kanzen`/`light`/`dark` themes). | `backend/src/main/scala/com/kanzen/{profile/ColourPalette.scala,api/Me.scala}`, `web/src/components/{ColourPicker.tsx,Avatar.tsx,PersonAvatar.tsx,personPalette.ts}` | `backend/src/test/scala/com/kanzen/identity/IdentityIT.scala`, `web/src/__tests__/PersonDetail.test.tsx` | `DEC-006`, `DEC-159`; [#5](https://github.com/alexflav23/kanzen/issues/5) |
 | [`F48-realtime-pipeline.md`](F48-realtime-pipeline.md) | **Implemented (sandbox)** | `RT.1`–`RT.5` sandbox slices implemented (`GET /api/ws`, `RealtimeFilter` authz/tenant gate, `event_outbox.seq` reconnect replay, presence dots, `/chat` DM/group chat, `RtTransport` seam); multi-instance Pulsar broker & durable transport tracked in `#15`. | `backend/src/main/scala/com/kanzen/{realtime/Realtime.scala,realtime/RealtimeHub.scala,realtime/RealtimeFilter.scala,chat/ChatRepo.scala,api/Chat.scala}`, `web/src/realtime/RealtimeProvider.tsx`, `web/src/pages/Chat.tsx` | `backend/src/test/scala/com/kanzen/{realtime/RealtimeHubSpec.scala,realtime/RealtimeAuthzIT.scala,realtime/RealtimeResumeIT.scala,api/ChatApiIT.scala}`, `web/src/__tests__/{Realtime.test.tsx,Chat.test.tsx}`, `web/e2e/realtime.spec.ts` | `DEC-123`, `DEC-160`; [#15](https://github.com/alexflav23/kanzen/issues/15) |
-| [`W9.4b-iii-thumbnails-and-unfurl.md`](W9.4b-iii-thumbnails-and-unfurl.md) | **Spec only** | Precursor original-blob serving (`/api/blobs/<token>`, `MediaGallery`, `Lightbox`) exists; generated `small`/`medium`/`large` `Thumbnailator` variants, `documents.thumbs`, `GET /api/unfurl`, and `<LinkPreview>` are scheduled in `#28`. | `backend/src/main/scala/com/kanzen/api/{Documents.scala,Blobs.scala}`, `web/src/components/{MediaGallery.tsx,Lightbox.tsx}` | `backend/src/test/scala/com/kanzen/api/DocumentsApiIT.scala`, `web/src/__tests__/{MediaGallery.test.tsx,Lightbox.test.tsx}` | `DEC-025`; [#28](https://github.com/alexflav23/kanzen/issues/28) |
+| [`W9.4b-iii-thumbnails-and-unfurl.md`](W9.4b-iii-thumbnails-and-unfurl.md) | **Implemented (sandbox)** | `Thumbnailator` `small`/`medium`/`large` JPEG variant generation + retry/backfill, `documents.thumbs`, `/api/blobs/<token>?size=...`, uniform no-leak `GET /api/unfurl?url=...`, `<LinkPreview>`, and sized thumbnails across Search/`⌘K`/`MediaGallery`/`Lightbox`/`Inventory`/`Documents`/`AssetDetail` implemented in `#28`. | `backend/src/main/scala/com/kanzen/{media/Thumbnails.scala,unfurl/UnfurlService.scala,api/Unfurl.scala,api/Documents.scala,api/Blobs.scala}`, `web/src/components/{LinkPreview.tsx,CollabPanel.tsx,MediaGallery.tsx,Lightbox.tsx}` | `backend/src/test/scala/com/kanzen/api/{DocumentsApiIT.scala,RegistryUnfurlAndCollectionsM4IT.scala}`, `web/src/__tests__/{MediaGallery.test.tsx,Lightbox.test.tsx,M4RegistryCalendarNotifications.test.tsx}` | `DEC-025`; [#28](https://github.com/alexflav23/kanzen/issues/28) |
 
 ---
 
 ## Verification evidence
 
-Baseline audit evidence recorded on `2026-08-12` (with `2026-11-26` traceability verification added):
+Full-stack verification recorded on `2026-11-27` across Milestones `M1`–`M4` (`#1`–`#39`):
 
 | Check | Result |
 |---|---|
-| Spec & schema traceability (`python3 scripts/check_spec_traceability.py`) | **passed (2026-11-26):** 53/53 specs in matrix, 0 unowned open questions/TBDs, 160/160 `DEC` links valid, 108/108 Flyway tables documented |
-| Web production build | passed (`2026-08-12` audit + `d7b7ad5` parity pass) |
-| Web unit suite | 176+ passed across Vitest suites (hygiene tracked in [#24](https://github.com/alexflav23/kanzen/issues/24)) |
-| Flutter analysis & tests | `flutter analyze` clean; 17 widget/unit tests passed |
-| Scala formatting & compile | passed (`scalafmtCheckAll` + `sbt Test/compile`) |
-| Backend unit + integration tests | 294 non-Docker suites passed in offline audit; Testcontainers suites require Docker daemon in CI ([#8](https://github.com/alexflav23/kanzen/issues/8)) |
-| Terraform | `terraform fmt -check -recursive` and `terraform validate` passed |
-| Playwright E2E | Declared across 38 spec files; requires live backend+DB orchestration in GitHub Actions ([#8](https://github.com/alexflav23/kanzen/issues/8)) |
+| Spec & schema traceability (`python3 scripts/check_spec_traceability.py`) | **passed (2026-11-27):** `53/53` specs in matrix, `0` unowned open questions/TBDs, `160/160` `DEC` links valid, `137` migrations & `142` live PostgreSQL tables synced |
+| Web production build & bundle budget | **passed (2026-11-27):** `tsc -b && vite build` clean; `162.34 KB` gzip initial payload (`<= 260 KB` budget) |
+| Web unit suite (`npm test` + `npm run test:shuffle`) | **passed (2026-11-27):** `57/57` Vitest files (`222/222` tests) normal & shuffled with `0` console errors/warnings ([#24](https://github.com/alexflav23/kanzen/issues/24)) |
+| Flutter analysis & tests | **passed (2026-11-27):** `flutter analyze` `0` issues; `29/29` unit & widget tests passed ([#11](https://github.com/alexflav23/kanzen/issues/11), [#23](https://github.com/alexflav23/kanzen/issues/23)) |
+| Scala formatting & compile | **passed (2026-11-27):** `sbt -batch scalafmtCheckAll Test/compile` clean |
+| Backend unit + Testcontainers PostgreSQL 16 ITs | **passed (2026-11-27):** `687/687` tests passed (`0` failed, `0` errors), incl. `TenantSchemaGuardIT`, `BackupCompleteIT`, `AuditCoverageSpec`, and `TenantNoLeakIT` |
+| Terraform & release rehearsal | **passed (2026-11-27):** `terraform fmt -check -recursive`, `terraform validate`, and `./scripts/rehearse-release.sh` passed ([#9](https://github.com/alexflav23/kanzen/issues/9), [#26](https://github.com/alexflav23/kanzen/issues/26)) |
+| Playwright automated browser E2E (`npx playwright test`) | **passed (2026-11-27):** `140/140` browser tests across `40` spec files against live backend + PostgreSQL 16 + LocalStack S3 (`a11y`, `visual-states`, `audit`, `m4-depth`) |
 
 ---
 

@@ -458,14 +458,15 @@ object Workspace {
       a: Auth,
       xa: Transactor[IO],
       wsAuth: WorkspaceAuth,
-      calSyncOpt: Option[CalendarSync] = None
+      calSyncOpt: Option[CalendarSync] = None,
+      cryptoSecret: String = WorkspaceCrypto.resolveSecret()
   ): List[ServerEndpoint[Any, IO]] = {
     val calSync = calSyncOpt.getOrElse(new StubCalendarSync(wsAuth))
     List(
       statusEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => status(xa, p)),
       connectEndpoint
         .serverSecurityLogic(a.securityLogic)
-        .serverLogic(p => (r: ConnectReq) => connect(xa, wsAuth, p, r)),
+        .serverLogic(p => (r: ConnectReq) => connect(xa, wsAuth, p, r, cryptoSecret)),
       calendarEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: CalendarReq) => setCalendar(xa, p, r)),
       queuesEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => queues(xa, p)),
       retryQueuesEndpoint

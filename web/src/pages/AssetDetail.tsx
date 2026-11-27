@@ -425,7 +425,7 @@ export function AssetDetail() {
   const attrs = Object.entries(a.attributes ?? {});
   const modeLabel = a.trackingMode === "grouped_quantity" ? `grouped ×${a.quantity}` : a.trackingMode.replace("_", " ");
   const heroLinked = (photosQ.data ?? []).find((d) => d.id === a.heroDocumentId);
-  const heroUrl = heroLinked?.largeUrl ?? a.heroUrl ?? heroLinked?.url;
+  const heroUrl = photosQ.isSuccess ? (heroLinked?.largeUrl ?? heroLinked?.url) : a.heroUrl;
   const locationLabel = a.propertyName ? [a.propertyName, a.locationName].filter(Boolean).join(" · ") : "—";
   const history = historyQ.data;
 

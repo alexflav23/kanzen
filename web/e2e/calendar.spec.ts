@@ -23,12 +23,18 @@ test("month nav changes the period, and Week view shows a 7-column timed hour-gr
   expect(await page.getByTestId("cal-daycol").count()).toBe(7);
 });
 
-test("Day view shows the hour-grid with the seeded timed events positioned", async ({ page }) => {
-  await page.goto("/calendar");
+test("Day view shows the hour-grid with timed events positioned", async ({ page, isolatedWorkspace }) => {
+  await isolatedWorkspace.open(page, "/calendar");
+  await page.getByRole("button", { name: "New event" }).click();
+  const modal = page.getByTestId("new-event");
+  await modal.getByLabel("Title").fill("Housekeeping · Wardian");
+  await modal.getByLabel("All-day event").uncheck();
+  await modal.getByLabel("Start time").fill("08:00");
+  await modal.getByLabel("End time").fill("10:00");
+  await modal.getByRole("button", { name: "Add event" }).click();
   await page.getByRole("tab", { name: "Day" }).click();
   await expect(page.getByTestId("cal-timegrid")).toBeVisible();
   expect(await page.getByTestId("cal-daycol").count()).toBe(1);
-  // seeded today: "Housekeeping · Wardian" 08:00 + "Personal trainer" 18:00 (property-local)
   await expect(page.getByTestId("cal-block").filter({ hasText: "Housekeeping · Wardian" })).toBeVisible();
   await expect(page.getByTestId("cal-block").filter({ hasText: "08:00" })).toBeVisible();
 });
@@ -38,8 +44,8 @@ test("clicking an event chip opens its detail (and read-only overlays say so)", 
   await page.getByTestId("cal-chip").first().click();
   const detail = page.getByTestId("event-detail");
   await expect(detail).toBeVisible();
-  await expect(detail.getByText("Date")).toBeVisible();
-  await expect(detail.getByText("Category")).toBeVisible();
+  await expect(detail.getByText("Date", { exact: true })).toBeVisible();
+  await expect(detail.getByText("Category", { exact: true })).toBeVisible();
   // a task/maintenance overlay surfaces the read-only note; close returns to the grid
   await detail.getByRole("button", { name: "Close" }).click();
   await expect(detail).toBeHidden();

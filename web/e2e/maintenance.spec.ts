@@ -22,5 +22,5 @@ test("spawning a task from the boiler plan creates it under Tasks", async ({ pag
   await expect(page.getByText("task created")).toBeVisible(); // the row flips to a confirmation
   // the spawned task appears under Tasks (titled after the plan)
   await page.goto("/tasks");
-  await expect(page.getByTestId("task-row").filter({ hasText: "Boiler service" })).toBeVisible();
+  await expect(page.getByTestId("task-row").filter({ hasText: "Boiler service" }).first()).toBeVisible();
 });
