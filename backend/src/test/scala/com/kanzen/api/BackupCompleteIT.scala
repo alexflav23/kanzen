@@ -27,6 +27,8 @@ object BackupCompleteIT extends IOSuite {
   private val globalOrRootTables: Set[String] = Set(
     "tenants",
     "brands",
+    "brand_models",
+    "brand_aliases",
     "currencies",
     "fx_rates",
     "permission_set_grants",

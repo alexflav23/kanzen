@@ -82,6 +82,8 @@ object TenantSchemaGuardIT extends IOSuite {
     "notification_subscriptions",
     "notifications",
     "payment_methods",
+    "product_purchase_events",
+    "product_stock_movements",
     "product_vendors",
     "products",
     "properties",
@@ -89,6 +91,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "receipt_parse_runs",
     "receipts",
     "reconciliation_matches",
+    "replenishment_suggestions",
     "restore_jobs",
     "restructure_operations",
     "role_sets",
@@ -129,8 +132,10 @@ object TenantSchemaGuardIT extends IOSuite {
     "securities"
   )
 
-  /** All 6 root/global reference/child tables that intentionally have no `tenant_id` column. */
+  /** All 8 root/global reference/child tables that intentionally have no `tenant_id` column. */
   val GlobalOrRootTables: Set[String] = Set(
+    "brand_aliases",
+    "brand_models",
     "brands",
     "currencies",
     "fx_rates",
