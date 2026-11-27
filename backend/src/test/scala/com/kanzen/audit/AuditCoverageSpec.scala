@@ -96,6 +96,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
     // Me & Tenants & SystemStatus & Workspace
     "PATCH /api/me/colour",
     "PATCH /api/me/photo",
+    "DELETE /api/me/photo",
     "POST /api/tenants",
     "POST /api/tenant/verify",
     "POST /api/tenant/setup/advance",
@@ -149,6 +150,13 @@ object AuditCoverageSpec extends SimpleIOSuite {
     // People & Vendors & Brands
     "POST /api/people",
     "POST /api/people/{id}/photo",
+    "DELETE /api/people/{id}/photo",
+    "POST /api/people/{id}/leave",
+    "POST /api/people/{id}/leave/{leaveId}/review",
+    "POST /api/people/{id}/offboarding",
+    "POST /api/people/{id}/offboarding/{wfId}/items",
+    "PATCH /api/people/{id}/offboarding/{wfId}/items/{itemId}",
+    "POST /api/people/{id}/offboarding/{wfId}/complete",
     "POST /api/vendors",
     "POST /api/vendors/{id}/properties",
     "POST /api/brands",

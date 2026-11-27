@@ -46,9 +46,15 @@ export type Me = z.infer<typeof MeSchema>;
 
 export const getMe = (token: string | null) => api("/api/me", MeSchema, { token });
 
+/** F01/F10 / Issue #35 — remove your own profile photo (`DELETE /api/me/photo`). */
+export const removeMyPhoto = (token: string | null) =>
+  api("/api/me/photo", z.unknown(), { method: "DELETE", token });
+
 /** F01/F10 — set or clear your own profile photo document. */
 export const setMyPhoto = (token: string | null, documentId: string | null) =>
-  api("/api/me/photo", z.unknown(), { method: "PATCH", token, body: { documentId } });
+  documentId === null
+    ? removeMyPhoto(token)
+    : api("/api/me/photo", z.unknown(), { method: "PATCH", token, body: { documentId } });
 
 /** F02 — start impersonating a user (admin only); returns an act-as token. */
 const ImpersonateSchema = z.object({ token: z.string(), email: z.string(), role: z.string() });

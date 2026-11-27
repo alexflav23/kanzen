@@ -1,9 +1,16 @@
 package com.kanzen.docs
 
+import cats.data.NonEmptyList
+import cats.effect.IO
+import cats.syntax.all._
+import com.kanzen.auth.Principal
+import com.kanzen.authz.{Authorizer, Level}
+import com.kanzen.s3.ObjectStore
 import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
+import doobie.util.transactor.Transactor
 
 import java.time.{Instant, LocalDate}
 import java.util.UUID
@@ -20,15 +27,89 @@ final case class Document(
     source: String,
     propertyId: Option[UUID],
     immutable: Boolean,
-    createdAt: Instant
+    createdAt: Instant,
+    ownerId: Option[UUID] = None
 )
 
-/** F05 — in-house evidence store metadata. Originals are immutable (no update path); documents attach polymorphically
-  * to any entity within `tenantId`.
+/** F05 / Issues #20 & #35 — in-house evidence store metadata + centralized document visibility enforcement
+  * (`household`, `private`, `hr_private`, `principal_private`) and safe capability-URL photo resolution.
   */
 object DocumentRepo {
   private val cols =
-    fr"id, name, category, content_type, size_bytes, s3_key, sha256, visibility, source, property_id, immutable, created_at"
+    fr"id, name, category, content_type, size_bytes, s3_key, sha256, visibility, source, property_id, immutable, created_at, owner_id"
+
+  /** True iff the effective principal (`p.role` + `authz`, NEVER `p.impersonatedBy`) holds `person:admin` or `*:admin`.
+    */
+  def canAccessHrPrivate(p: Principal, authz: Authorizer): Boolean = {
+    val matchingGrants = authz.grants.filter(g =>
+      (g.resource == "person" || g.resource == "*") && (g.action == "admin" || g.action == "*")
+    )
+    val explicitlyDenied = matchingGrants.exists(!_.allow)
+    val explicitlyGranted = !explicitlyDenied && matchingGrants.exists(_.allow)
+    !explicitlyDenied && (p.role == "principal" || authz.can(Level.Admin, "person") || explicitlyGranted)
+  }
+
+  /** Visibility check obeying effective-principal impersonation rules (`p.userId`, `p.role`). */
+  def canAccessVisibility(
+      p: Principal,
+      authz: Authorizer,
+      visibility: String,
+      ownerId: Option[UUID] = None
+  ): Boolean =
+    visibility.trim.toLowerCase match {
+      case "" | "household" | "public" => true
+      case "principal_private" => p.role == "principal"
+      case "hr_private" => canAccessHrPrivate(p, authz)
+      case "private" => p.role == "principal" || ownerId.contains(p.userId)
+      case _ => p.role == "principal"
+    }
+
+  /** Full document visibility + property-scope check within the caller's tenant. */
+  def canAccessDocument(
+      p: Principal,
+      authz: Authorizer,
+      scopedProperties: Set[UUID],
+      d: Document
+  ): Boolean =
+    canAccessVisibility(p, authz, d.visibility, d.ownerId) &&
+      d.propertyId.forall(pid => scopedProperties.contains(pid) && authz.canInProperty(Level.Read, "document", pid))
+
+  /** Permission- and existence-safe batch avatar URL resolver: missing, soft-deleted, missing-blob, or restricted
+    * (`hr_private` / `principal_private` / `private`) photo documents degrade cleanly to `None` without errors.
+    */
+  def resolvePhotoUrls(
+      storeOpt: Option[ObjectStore],
+      xa: Transactor[IO],
+      p: Principal,
+      authz: Authorizer,
+      scopedProperties: Set[UUID],
+      docIds: Set[UUID],
+      ttlSeconds: Int = 3600
+  ): IO[Map[UUID, String]] =
+    (storeOpt, NonEmptyList.fromList(docIds.toList)) match {
+      case (Some(st), Some(nel)) =>
+        (fr"select" ++ cols ++ fr"from documents where tenant_id = ${p.tenantId} and deleted_at is null and s3_key is not null and s3_key <> '' and" ++ Fragments
+          .in(fr"id", nel))
+          .query[Document]
+          .to[List]
+          .transact(xa)
+          .flatMap { docs =>
+            docs
+              .filter(d => canAccessDocument(p, authz, scopedProperties, d))
+              .traverse { d =>
+                d.s3Key match {
+                  case Some(key) if key.nonEmpty =>
+                    st.exists(key).flatMap {
+                      case true => st.presignGet(key, ttlSeconds).map(url => Some(d.id -> url))
+                      case false => IO.pure(None)
+                    }
+                  case _ => IO.pure(None)
+                }
+              }
+              .map(_.flatten.toMap)
+          }
+      case _ => IO.pure(Map.empty)
+    }
 
   def insert(
       id: UUID,
@@ -55,6 +136,11 @@ object DocumentRepo {
 
   def findBySha256(sha: String, tenantId: UUID): ConnectionIO[Option[Document]] =
     (fr"select" ++ cols ++ fr"from documents where sha256 = $sha and tenant_id = $tenantId and deleted_at is null limit 1")
+      .query[Document]
+      .option
+
+  def findBySha256AndVisibility(sha: String, visibility: String, tenantId: UUID): ConnectionIO[Option[Document]] =
+    (fr"select" ++ cols ++ fr"from documents where sha256 = $sha and visibility = $visibility and tenant_id = $tenantId and deleted_at is null limit 1")
       .query[Document]
       .option
 
@@ -121,7 +207,7 @@ object DocumentRepo {
       tenantId: UUID
   ): ConnectionIO[List[(Document, Option[String])]] =
     sql"""select d.id, d.name, d.category, d.content_type, d.size_bytes, d.s3_key, d.sha256,
-                 d.visibility, d.source, d.property_id, d.immutable, d.created_at, dl.role
+                 d.visibility, d.source, d.property_id, d.immutable, d.created_at, d.owner_id, dl.role
           from documents d
           join document_links dl on dl.document_id = d.id
           where dl.target_type = $targetType and dl.target_id = $targetId

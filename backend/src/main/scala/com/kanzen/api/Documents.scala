@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.syntax.all._
 import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
-import com.kanzen.authz.{Actions, Authz}
+import com.kanzen.authz.{Actions, Authorizer, Authz}
 import com.kanzen.docs.{Document, DocumentRepo}
 import com.kanzen.property.PropertyRepo
 import com.kanzen.s3.ObjectStore
@@ -24,7 +24,9 @@ import java.time.{Instant, LocalDate}
 import java.util.{Base64, UUID}
 import scala.util.Try
 
-/** F05 — the in-house evidence store, strictly tenant-scoped and audited via `MutationBoundary`. */
+/** F05 / Issue #20 — the in-house evidence store, strictly tenant-scoped, visibility-enforced (`household`, `private`,
+  * `hr_private`, `principal_private`), and audited via `MutationBoundary`.
+  */
 object Documents {
   private type Out[A] = Either[(StatusCode, ApiError), A]
   private val PRESIGN_TTL = 300
@@ -33,6 +35,9 @@ object Documents {
   private val uploadA = Actions.byKey("document:upload")
   private val downloadA = Actions.byKey("document:download")
   private val editA = Actions.byKey("document:edit")
+
+  private val ValidVisibilities: Set[String] =
+    Set("household", "private", "hr_private", "principal_private", "public")
 
   final case class DocumentView(
       id: UUID,
@@ -68,7 +73,9 @@ object Documents {
       sizeBytes: Option[Long],
       url: String,
       expiresInSeconds: Int,
-      role: Option[String] = None
+      role: Option[String] = None,
+      visibility: String = "household",
+      category: String = "general"
   )
 
   private def view(d: Document): DocumentView =
@@ -91,9 +98,16 @@ object Documents {
   private val notFound: (StatusCode, ApiError) = (StatusCode.NotFound, ApiError(404, "not_found", "No such document."))
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
 
-  private def visibleTo(p: Principal, d: Document, scoped: Set[UUID]): Boolean =
-    (d.visibility != "principal_private" || p.role == "principal") &&
-      d.propertyId.forall(scoped.contains)
+  private def visibleTo(p: Principal, authz: Authorizer, d: Document, scoped: Set[UUID]): Boolean =
+    DocumentRepo.canAccessDocument(p, authz, scoped, d)
+
+  private def canCreateVisibility(p: Principal, authz: Authorizer, visibility: String): Boolean =
+    visibility match {
+      case "household" | "public" | "private" => true
+      case "principal_private" => p.role == "principal"
+      case "hr_private" => DocumentRepo.canAccessHrPrivate(p, authz)
+      case _ => false
+    }
 
   private def extOf(name: String): String = {
     val i = name.lastIndexOf('.')
@@ -101,67 +115,75 @@ object Documents {
   }
 
   def upload(store: ObjectStore, xa: Transactor[IO], p: Principal, req: UploadReq): IO[Out[UploadResult]] = {
-    Try(Base64.getDecoder.decode(req.contentBase64)).toEither match {
-      case Left(_) => IO.pure(Left(badReq("contentBase64 is not valid base64")))
-      case Right(bytes) =>
-        val sha = ObjectStore.sha256Hex(bytes)
-        val visibility = req.visibility.getOrElse("household")
-        val source = req.source.getOrElse("manual")
-        val id = UUID.randomUUID()
-        val key = s"documents/${p.userId}/$id/original.${extOf(req.name)}"
-        val detail = Json.obj("name" -> req.name.asJson, "category" -> req.category.asJson, "sha256" -> sha.asJson)
+    val visibility = req.visibility.map(_.trim.toLowerCase).filter(_.nonEmpty).getOrElse("household")
+    if (!ValidVisibilities.contains(visibility))
+      IO.pure(Left(badReq(s"visibility must be one of ${ValidVisibilities.toList.sorted.mkString(", ")}")))
+    else
+      Try(Base64.getDecoder.decode(req.contentBase64)).toEither match {
+        case Left(_) => IO.pure(Left(badReq("contentBase64 is not valid base64")))
+        case Right(bytes) =>
+          val sha = ObjectStore.sha256Hex(bytes)
+          val source = req.source.getOrElse("manual")
+          val id = UUID.randomUUID()
+          val key = s"documents/${p.userId}/$id/original.${extOf(req.name)}"
+          val detail = Json.obj(
+            "name" -> (if (visibility == "hr_private") "hr_private_document" else req.name).asJson,
+            "category" -> req.category.asJson,
+            "visibility" -> visibility.asJson,
+            "sha256" -> sha.asJson
+          )
 
-        val pre: ConnectionIO[Out[Either[Document, Unit]]] = for {
-          authz <- Authz.forUser(p.userId, p.role, p.tenantId)
-          scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
-          dup <- DocumentRepo.findBySha256(sha, p.tenantId)
-          res <-
-            if (!authz.can(uploadA) || (visibility == "principal_private" && p.role != "principal"))
-              MutationBoundary.deny[ApiError, Either[Document, Unit]](
-                p,
-                "document.upload",
-                "document",
-                detail = detail,
-                err = forbidden
-              )
-            else if (req.propertyId.exists(pid => !scoped.contains(pid)))
-              (Left(notFound): Out[Either[Document, Unit]]).pure[ConnectionIO]
-            else
-              dup.filter(d => visibleTo(p, d, scoped)) match {
-                case Some(d) => (Right(Left(d)): Out[Either[Document, Unit]]).pure[ConnectionIO]
-                case None => (Right(Right(())): Out[Either[Document, Unit]]).pure[ConnectionIO]
-              }
-        } yield res
-
-        pre.transact(xa).flatMap {
-          case Left(err) => IO.pure(Left(err))
-          case Right(Left(existing)) => IO.pure(Right(UploadResult(view(existing), deduped = true)))
-          case Right(Right(())) =>
-            store.put(key, req.contentType, bytes) *>
-              MutationBoundary
-                .auditedResult(p, "document.upload", "document")(
-                  DocumentRepo.insert(
-                    id,
-                    p.userId,
-                    p.tenantId,
-                    req.name,
-                    req.category,
-                    Some(req.contentType),
-                    Some(bytes.length.toLong),
-                    key,
-                    sha,
-                    visibility,
-                    source,
-                    req.propertyId
-                  )
-                )(
-                  targetIdOf = d => Some(d.id),
-                  detailOf = _ => detail
+          val pre: ConnectionIO[Out[Either[Document, Unit]]] = for {
+            authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+            scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
+            dup <- DocumentRepo.findBySha256AndVisibility(sha, visibility, p.tenantId)
+            res <-
+              if (!authz.can(uploadA) || !canCreateVisibility(p, authz, visibility))
+                MutationBoundary.deny[ApiError, Either[Document, Unit]](
+                  p,
+                  "document.upload",
+                  "document",
+                  detail = detail,
+                  err = forbidden
                 )
-                .transact(xa)
-                .map(d => Right(UploadResult(view(d), deduped = false)))
-        }
-    }
+              else if (req.propertyId.exists(pid => !scoped.contains(pid)))
+                (Left(notFound): Out[Either[Document, Unit]]).pure[ConnectionIO]
+              else
+                dup.filter(d => visibleTo(p, authz, d, scoped)) match {
+                  case Some(d) => (Right(Left(d)): Out[Either[Document, Unit]]).pure[ConnectionIO]
+                  case None => (Right(Right(())): Out[Either[Document, Unit]]).pure[ConnectionIO]
+                }
+          } yield res
+
+          pre.transact(xa).flatMap {
+            case Left(err) => IO.pure(Left(err))
+            case Right(Left(existing)) => IO.pure(Right(UploadResult(view(existing), deduped = true)))
+            case Right(Right(())) =>
+              store.put(key, req.contentType, bytes) *>
+                MutationBoundary
+                  .auditedResult(p, "document.upload", "document")(
+                    DocumentRepo.insert(
+                      id,
+                      p.userId,
+                      p.tenantId,
+                      req.name,
+                      req.category,
+                      Some(req.contentType),
+                      Some(bytes.length.toLong),
+                      key,
+                      sha,
+                      visibility,
+                      source,
+                      req.propertyId
+                    )
+                  )(
+                    targetIdOf = d => Some(d.id),
+                    detailOf = _ => detail
+                  )
+                  .transact(xa)
+                  .map(d => Right(UploadResult(view(d), deduped = false)))
+          }
+      }
   }
 
   def list(
@@ -180,7 +202,7 @@ object Documents {
         else List.empty[Document].pure[ConnectionIO]
     } yield
       if (!authz.can(viewA)) Left(forbidden)
-      else Right(docs.filter(d => visibleTo(p, d, scoped)).map(view))
+      else Right(docs.filter(d => visibleTo(p, authz, d, scoped)).map(view))
     tx.transact(xa)
   }
 
@@ -196,7 +218,7 @@ object Documents {
       doc <- DocumentRepo.find(id, p.tenantId)
     } yield
       if (!authz.can(action)) Left(forbidden)
-      else doc.filter(d => visibleTo(p, d, scoped)).toRight(notFound)
+      else doc.filter(d => visibleTo(p, authz, d, scoped)).toRight(notFound)
     tx.transact(xa)
   }
 
@@ -209,7 +231,11 @@ object Documents {
       case Right(doc) =>
         doc.s3Key match {
           case None => IO.pure(Left(notFound))
-          case Some(k) => store.presignGet(k, PRESIGN_TTL).map(url => Right(PresignResult(url, PRESIGN_TTL)))
+          case Some(k) =>
+            store.exists(k).flatMap {
+              case true => store.presignGet(k, PRESIGN_TTL).map(url => Right(PresignResult(url, PRESIGN_TTL)))
+              case false => IO.pure(Left(notFound))
+            }
         }
     }
 
@@ -218,7 +244,7 @@ object Documents {
       authz <- Authz.forUser(p.userId, p.role, p.tenantId)
       scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
       doc <- DocumentRepo.find(id, p.tenantId)
-      res <- doc.filter(d => visibleTo(p, d, scoped)) match {
+      res <- doc.filter(d => visibleTo(p, authz, d, scoped)) match {
         case None => (Left(notFound): Out[Document]).pure[ConnectionIO]
         case Some(d) =>
           if (authz.can(editA)) (Right(d): Out[Document]).pure[ConnectionIO]
@@ -272,18 +298,36 @@ object Documents {
         else List.empty[(Document, Option[String])].pure[ConnectionIO]
     } yield
       if (!authz.can(viewA)) Left(forbidden)
-      else Right(docs.filter { case (d, _) => visibleTo(p, d, scoped) })
+      else Right(docs.filter { case (d, _) => visibleTo(p, authz, d, scoped) })
     tx.transact(xa).flatMap {
       case Left(e) => IO.pure(Left(e))
       case Right(docs) =>
         docs
           .traverse { case (d, linkRole) =>
             d.s3Key match {
-              case Some(k) =>
-                store
-                  .presignGet(k, PRESIGN_TTL)
-                  .map(u => Some(LinkedDoc(d.id, d.name, d.contentType, d.sizeBytes, u, PRESIGN_TTL, linkRole)))
-              case None => IO.pure(None)
+              case Some(k) if k.nonEmpty =>
+                store.exists(k).flatMap {
+                  case true =>
+                    store
+                      .presignGet(k, PRESIGN_TTL)
+                      .map(u =>
+                        Some(
+                          LinkedDoc(
+                            d.id,
+                            d.name,
+                            d.contentType,
+                            d.sizeBytes,
+                            u,
+                            PRESIGN_TTL,
+                            linkRole,
+                            d.visibility,
+                            d.category
+                          )
+                        )
+                      )
+                  case false => IO.pure(None)
+                }
+              case _ => IO.pure(None)
             }
           }
           .map(xs => Right(xs.flatten))

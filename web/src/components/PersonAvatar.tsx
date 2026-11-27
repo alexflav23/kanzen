@@ -4,7 +4,14 @@ import { Link } from "react-router-dom";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Avatar } from "./Avatar";
 
-type Person = { id: string; name: string; role?: string | null; propertyId?: string | null; colour?: string | null };
+type Person = {
+  id: string;
+  name: string;
+  role?: string | null;
+  propertyId?: string | null;
+  colour?: string | null;
+  photoUrl?: string | null;
+};
 
 const styles = stylex.create({
   wrap: { position: "relative", display: "inline-flex" },
@@ -20,8 +27,8 @@ const styles = stylex.create({
 });
 
 /** A person's round avatar that links to their profile page, reveals a hover/focus profile card (name · role ·
- * property · View profile), and — for those with permission — lets you reassign from the card. Used on tasks, and
- * reusable anywhere a person is shown. Photo when set, initials fallback. */
+ * property · View profile), and — for those with permission — lets you reassign from the card. Used on tasks, inbox,
+ * and assignee pickers. Resolves `photoUrl ?? person.photoUrl` automatically, degrading to initials when absent. */
 export function PersonAvatar({ person, propertyName, photoUrl, canReassign, people, onReassign, size = 24 }: {
   person: Person;
   propertyName?: string;
@@ -35,15 +42,17 @@ export function PersonAvatar({ person, propertyName, photoUrl, canReassign, peop
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const enter = () => { if (timer.current) clearTimeout(timer.current); setOpen(true); };
   const leave = () => { timer.current = setTimeout(() => setOpen(false), 160); };
+  const effectivePhoto = photoUrl ?? person.photoUrl ?? null;
+
   return (
     <span {...stylex.props(styles.wrap)} onMouseEnter={enter} onMouseLeave={leave}>
       <Link to={`/people/${person.id}`} {...stylex.props(styles.trigger)} aria-label={`${person.name} — view profile`} onFocus={enter} onBlur={leave}>
-        <Avatar name={person.name} photoUrl={photoUrl} size={size} colour={person.colour} />
+        <Avatar name={person.name} photoUrl={effectivePhoto} size={size} colour={person.colour} />
       </Link>
       {open && (
         <div {...stylex.props(styles.pop)} role="dialog" aria-label={`${person.name} — profile`} data-testid="person-card" onMouseEnter={enter} onMouseLeave={leave}>
           <div {...stylex.props(styles.head)}>
-            <Avatar name={person.name} photoUrl={photoUrl} size={40} colour={person.colour} />
+            <Avatar name={person.name} photoUrl={effectivePhoto} size={40} colour={person.colour} />
             <div>
               <div {...stylex.props(styles.name)}>{person.name}</div>
               {person.role && <div {...stylex.props(styles.role)}>{person.role}</div>}

@@ -99,6 +99,9 @@ object BackupRepo {
     "maintenance_logs",
     "employment_records",
     "calendar_event_refs",
+    "leave_requests",
+    "offboarding_workflows",
+    "offboarding_items",
     "mail_inboxes",
     "incoming_emails",
     "email_threads",
@@ -145,7 +148,8 @@ object BackupRepo {
     "locations" -> List("parent_id"),
     "categories" -> List("parent_id"),
     "taxonomy_nodes" -> List("parent_id"),
-    "assets" -> List("parent_asset_id", "superseded_by", "hero_document_id"),
+    "assets" -> List("parent_asset_id", "superseded_by", "hero_document_id", "custodian_person_id"),
+    "asset_custody_history" -> List("custodian_person_id"),
     "restructure_operations" -> List("reversed_by"),
     "list_items" -> List("substitute_for"),
     "teams" -> List("parent_team_id"),
@@ -183,7 +187,24 @@ object BackupRepo {
     "tenant_security_price_overrides" -> List("security_id" -> "securities"),
     "gl_accounts" -> List("entity_id" -> "wealth_entities"),
     "gl_splits" -> List("account_id" -> "gl_accounts", "transaction_id" -> "gl_transactions"),
-    "nl_action_proposals" -> List("created_by" -> "users", "confirmed_by" -> "users")
+    "nl_action_proposals" -> List("created_by" -> "users", "confirmed_by" -> "users"),
+    "leave_requests" -> List(
+      "employment_record_id" -> "employment_records",
+      "requested_by" -> "users",
+      "reviewed_by" -> "users",
+      "calendar_event_id" -> "calendar_event_refs"
+    ),
+    "offboarding_workflows" -> List(
+      "employment_record_id" -> "employment_records",
+      "initiated_by" -> "users",
+      "completed_by" -> "users"
+    ),
+    "offboarding_items" -> List(
+      "workflow_id" -> "offboarding_workflows",
+      "target_asset_id" -> "assets",
+      "target_task_id" -> "tasks",
+      "completed_by" -> "users"
+    )
   )
 
   /** Tables that do NOT carry a surrogate `id uuid` column (composite or natural PKs). */

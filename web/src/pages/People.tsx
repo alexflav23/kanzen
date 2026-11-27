@@ -18,7 +18,6 @@ const styles = stylex.create({
   title: { fontSize: "30px", fontWeight: 600, letterSpacing: "-0.02em", color: colors.ink, marginTop: "8px" },
   btn: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "8px 14px", borderRadius: radius.sm, border: 0, backgroundColor: colors.accent, color: colors.accentInk, cursor: "pointer", fontSize: "13px", fontWeight: 500 },
   card: { marginBottom: "24px" },
-  avatar: { width: "40px", height: "40px", borderRadius: "999px", backgroundColor: colors.accentSoft, color: colors.accent, display: "grid", placeItems: "center", fontWeight: 600, fontSize: "14px", flexShrink: 0 },
   grow: { flex: 1, minWidth: 0 },
   name: { fontWeight: 500, color: colors.ink },
   meta: { color: colors.ink3, fontSize: "12.5px", marginTop: "2px" },
@@ -43,14 +42,16 @@ const styles = stylex.create({
 
 const dayTone = (d: number): PillTone => (d < 0 ? "danger" : d < 30 ? "warn" : "default");
 
-/** Compliance chips: work-permit + review countdowns (within 90 days, or always when `always`). */
+/** Compliance & lifecycle chips: offboarding/former status + work-permit + review countdowns. */
 function complianceChips(p: Person, always = false): ReactNode[] {
   const out: ReactNode[] = [];
+  if (p.status === "offboarding") out.push(<Pill key="status" tone="warn">Offboarding</Pill>);
+  else if (p.status === "former") out.push(<Pill key="status" tone="default">Former</Pill>);
   const pe = daysUntil(p.permitExpiry);
-  if (p.permitExpiry && pe != null && (always || pe < 90))
+  if (p.permitExpiry && pe != null && p.status !== "former" && (always || pe < 90))
     out.push(<Pill key="permit" tone={dayTone(pe)}><Alert size={11} /> Permit · {pe < 0 ? "expired" : `${pe}d`}</Pill>);
   const rd = daysUntil(p.reviewDue);
-  if (p.reviewDue && rd != null && (always || rd < 90))
+  if (p.reviewDue && rd != null && p.status !== "former" && (always || rd < 90))
     out.push(<Pill key="review" tone={dayTone(rd)}>Review · {rd < 0 ? "overdue" : `${rd}d`}</Pill>);
   return out;
 }
@@ -109,8 +110,9 @@ export function People() {
   const propName = (id: string | null) => propsQ.data?.find((p) => p.id === id)?.name;
 
   const people = peopleQ.data ?? [];
-  // "Attention" = anyone with a permit or review due within 90 days (soonest first).
+  // "Attention" = active team members with a permit or review due within 90 days (soonest first).
   const attention = people
+    .filter((p) => p.status !== "former")
     .map((p) => ({ p, soonest: Math.min(daysUntil(p.permitExpiry) ?? 9e9, daysUntil(p.reviewDue) ?? 9e9) }))
     .filter((x) => x.soonest < 90)
     .sort((a, b) => a.soonest - b.soonest);

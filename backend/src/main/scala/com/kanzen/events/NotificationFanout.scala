@@ -1,15 +1,18 @@
 package com.kanzen.events
 
 import cats.syntax.all._
+import com.kanzen.auth.Principal
 import com.kanzen.authz.{Authorizer, Authz}
+import com.kanzen.docs.{Document, DocumentRepo}
 import com.kanzen.notify.{NotificationRepo, Subscription, SubscriptionRepo}
 import doobie.ConnectionIO
 
 import java.util.UUID
 
-/** F34 — fans a domain event out to in-app notifications (+ push/email channels, mocked in sandbox) for every matching
-  * subscription **in the same tenant**, **honouring F02 at delivery** (AC5): a recipient is never told about a subject
-  * they cannot read, and events never cross tenant boundaries.
+/** F34 / Issue #20 — fans a domain event out to in-app notifications (+ push/email channels) for every matching
+  * subscription **in the same tenant**, **honouring F02 and document visibility (`hr_private` / `principal_private` /
+  * `private`) at delivery** (AC5): a recipient is never told about a subject they cannot read, and events never cross
+  * tenant boundaries.
   */
 object NotificationFanout extends Consumer {
   val name = "NotificationFanout"
@@ -24,6 +27,8 @@ object NotificationFanout extends Consumer {
       case "asset" => Some("asset")
       case "product" => Some("product")
       case "task" => Some("task")
+      case "document" => Some("document")
+      case "person" | "leave" | "offboarding" => Some("person")
       case _ => None
     }
 
@@ -34,6 +39,7 @@ object NotificationFanout extends Consumer {
     case "product.out_of_stock" => "A product has run out"
     case "product.low" => "A product is running low"
     case "bill.variance_flagged" => "A bill is outside its expected range"
+    case "document.uploaded" => "Document uploaded"
     case other => other
   }
 
@@ -42,6 +48,11 @@ object NotificationFanout extends Consumer {
     val ownerId = c.get[UUID]("owner_id").toOption
     val subjType = c.downField("subject").get[String]("type").toOption
     val subjId = c.downField("subject").get[UUID]("id").toOption
+    val payloadVisibility =
+      c.downField("payload")
+        .get[String]("visibility")
+        .toOption
+        .orElse(c.get[String]("visibility").toOption)
     val gate = gateResource(evt.eventType)
 
     ownerId match {
@@ -49,12 +60,14 @@ object NotificationFanout extends Consumer {
       case Some(owner) =>
         for {
           subs <- SubscriptionRepo.matching(evt.eventType, evt.tenantId)
-          byRole <- subs
-            .map(_.role)
-            .distinct
-            .traverse(r => Authz.authorizer(r, evt.tenantId).map(r -> _))
+          docOpt <- (subjType, subjId) match {
+            case (Some("document"), Some(did)) => DocumentRepo.find(did, evt.tenantId)
+            case _ => Option.empty[Document].pure[ConnectionIO]
+          }
+          authzBySub <- subs
+            .traverse(s => Authz.forUser(s.userId, s.role, evt.tenantId).map(s.userId -> _))
             .map(_.toMap)
-          _ <- subs.traverse_(s => fanOne(evt, owner, subjType, subjId, gate, s, byRole))
+          _ <- subs.traverse_(s => fanOne(evt, owner, subjType, subjId, gate, docOpt, payloadVisibility, s, authzBySub))
         } yield ()
     }
   }
@@ -65,11 +78,24 @@ object NotificationFanout extends Consumer {
       subjType: Option[String],
       subjId: Option[UUID],
       gate: Option[String],
+      docOpt: Option[Document],
+      payloadVisibility: Option[String],
       s: Subscription,
-      byRole: Map[String, Authorizer]
+      authzBySub: Map[UUID, Authorizer]
   ): ConnectionIO[Unit] = {
-    val visible = gate.forall(res => byRole.get(s.role).exists(_.canRead(res)))
-    if (!visible) ().pure[ConnectionIO]
+    val authzOpt = authzBySub.get(s.userId)
+    val resourceOk = gate.forall(res => authzOpt.exists(_.canRead(res)))
+    val recipientPrincipal = Principal(s.userId, s.userId.toString, "", s.role, None, evt.tenantId)
+    val effectiveVis = docOpt.map(_.visibility).orElse(payloadVisibility)
+    val effectiveOwner = docOpt.flatMap(_.ownerId).orElse(Some(owner))
+    val visibilityOk = (effectiveVis, authzOpt) match {
+      case (Some(vis), Some(authz)) =>
+        DocumentRepo.canAccessVisibility(recipientPrincipal, authz, vis, effectiveOwner)
+      case (Some(_), None) => false
+      case (None, _) => true
+    }
+
+    if (!resourceOk || !visibilityOk) ().pure[ConnectionIO]
     else
       NotificationRepo
         .insert(

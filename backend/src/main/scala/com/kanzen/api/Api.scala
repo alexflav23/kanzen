@@ -37,13 +37,14 @@ object Api {
       List(
         Me.serverEndpoint(auth, xa, Some(store)),
         Me.colourServerEndpoint(auth, xa),
-        Me.photoServerEndpoint(auth, xa)
+        Me.photoServerEndpoint(auth, xa),
+        Me.deletePhotoServerEndpoint(auth, xa)
       ) ++ Properties.serverEndpoints(auth, xa)
         ++ Locations.serverEndpoints(auth, xa) ++ Defects.serverEndpoints(auth, xa)
         ++ Assets.serverEndpoints(auth, xa, store) ++ Valuations.serverEndpoints(auth, xa)
         ++ AssetEvents.serverEndpoints(auth, xa) ++ Provenance.serverEndpoints(auth, xa)
         ++ Templates.serverEndpoints(auth, xa) ++ Documents.serverEndpoints(auth, xa, store)
-        ++ People.serverEndpoints(auth, xa, Some(store)) ++ Vendors.serverEndpoints(auth, xa)
+        ++ People.serverEndpoints(auth, xa, Some(store)) ++ Vendors.serverEndpoints(auth, xa, Some(store))
         ++ Bank.serverEndpoints(auth, xa) ++ Receipts.serverEndpoints(auth, xa, Some(store))
         ++ Reconciliation.serverEndpoints(auth, xa) ++ Ledger.serverEndpoints(auth, xa)
         ++ Expenses.serverEndpoints(auth, xa) ++ Tax.serverEndpoints(auth, xa)
@@ -64,16 +65,13 @@ object Api {
         ++ Roles.serverEndpoints(auth, xa) ++ RbacAdmin.serverEndpoints(auth, xa) ++ Audit.serverEndpoints(auth, xa)
         ++ Collections.serverEndpoints(auth, xa)
         ++ Groups.serverEndpoints(auth, xa) ++ Brands.serverEndpoints(auth, xa)
-        ++ Tenants.securedServerEndpoints(auth, xa) ++ Chat.serverEndpoints(auth, xa)
+        ++ Tenants.securedServerEndpoints(auth, xa) ++ Chat.serverEndpoints(auth, xa, Some(store))
         ++ SystemStatus.serverEndpoints(auth, xa, cfg, dev.isDefined)
         ++ Workspace.serverEndpoints(auth, xa, new com.kanzen.workspace.StubWorkspaceAuth(xa)) ++ devEps
     )
     val swagger = List(
-      Health.endpoint,
-      Me.endpoint,
-      Me.colourEndpoint,
-      Me.photoEndpoint
-    ) ++ Tenants.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
+      Health.endpoint
+    ) ++ Me.endpoints ++ Tenants.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
       Locations.endpoints ++ Defects.endpoints ++ Assets.endpoints ++ Valuations.endpoints ++
       AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++
       People.endpoints ++ Vendors.endpoints ++ Bank.endpoints ++ Receipts.endpoints ++ Reconciliation.endpoints ++
