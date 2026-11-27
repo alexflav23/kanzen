@@ -79,6 +79,7 @@ object TenantSchemaGuardIT extends IOSuite {
     "match_members",
     "merchant_category_hints",
     "net_worth_snapshots",
+    "nl_action_proposals",
     "notification_subscriptions",
     "notifications",
     "payment_methods",

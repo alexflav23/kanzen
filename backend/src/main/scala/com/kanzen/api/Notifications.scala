@@ -5,6 +5,7 @@ import cats.syntax.all._
 import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz}
+import com.kanzen.mail.OutboundEmailRepo
 import com.kanzen.notify.{Device, DeviceRepo, Notification, NotificationRepo, Subscription, SubscriptionRepo}
 import doobie.ConnectionIO
 import doobie.implicits._
@@ -20,8 +21,8 @@ import sttp.tapir.server.ServerEndpoint
 
 import java.util.UUID
 
-/** F34 — the consumer-side API: a user's notification centre, subscription preferences and push-device registry.
-  * Everything is **self- and tenant-scoped** — the repo filters by the principal's own `user_id` AND `tenant_id`.
+/** F34 / Issue #15 — User notification centre, subscription preferences, safe push-device lifecycle (register, rotate,
+  * revoke), and Principal-only dead-letter queue inspection & replay.
   */
 object Notifications {
   private type Out[A] = Either[(StatusCode, ApiError), A]
@@ -40,9 +41,26 @@ object Notifications {
   final case class Inbox(unread: Long, items: List[NotificationView])
   final case class SubscriptionView(id: UUID, eventTypePattern: String, channels: List[String])
   final case class CreateSubReq(eventTypePattern: String, channels: List[String])
-  final case class DeviceReq(platform: String, token: String)
+  final case class DeviceReq(platform: String, token: String, previousToken: Option[String] = None)
   final case class DeviceView(id: UUID, platform: String, token: String, lastSeenAt: String)
   final case class Ok(ok: Boolean)
+
+  final case class DlqItem(
+      id: UUID,
+      channel: String,
+      recipient: String,
+      title: String,
+      attempts: Int,
+      lastError: Option[String],
+      createdAt: String
+  )
+  final case class DlqOverview(
+      emails: List[DlqItem],
+      pushes: List[DlqItem],
+      totalCount: Int
+  )
+  final case class ReplayDlqReq(channel: Option[String] = None, ids: Option[List[UUID]] = None)
+  final case class ReplayDlqResult(replayedEmails: Int, replayedPushes: Int)
 
   private def chans(j: Json): List[String] = j.asArray.map(_.flatMap(_.asString).toList).getOrElse(Nil)
   private def nv(n: Notification): NotificationView =
@@ -62,10 +80,15 @@ object Notifications {
 
   private val forbidden: (StatusCode, ApiError) =
     (StatusCode.Forbidden, ApiError(403, "forbidden", "no access to notifications"))
+  private val principalOnly: (StatusCode, ApiError) =
+    (StatusCode.Forbidden, ApiError(403, "forbidden", "Principal access required for delivery DLQ operations"))
   private val notFound: (StatusCode, ApiError) =
-    (StatusCode.NotFound, ApiError(404, "not_found", "No such notification."))
+    (StatusCode.NotFound, ApiError(404, "not_found", "No such notification or device."))
+  private val tokenConflict: (StatusCode, ApiError) =
+    (StatusCode.Conflict, ApiError(409, "conflict", "Push token is already registered to another active user."))
   private def badReq(m: String): (StatusCode, ApiError) = (StatusCode.BadRequest, ApiError(400, "bad_request", m))
   private val PLATFORMS = Set("apns", "fcm", "webpush")
+  private val DLQ_CHANNELS = Set("email", "push")
 
   private def authed[A](p: Principal, q: ConnectionIO[A]): ConnectionIO[Out[A]] =
     Authz
@@ -148,30 +171,107 @@ object Notifications {
 
   def registerDevice(xa: Transactor[IO], p: Principal, r: DeviceReq): IO[Out[DeviceView]] =
     if (!PLATFORMS.contains(r.platform)) IO.pure(Left(badReq(s"platform must be one of ${PLATFORMS.mkString(", ")}")))
-    else
-      authedWrite(
-        p,
-        "notification.device.register",
-        "device_token",
-        deniedDetail = Json.obj("platform" -> r.platform.asJson, "token" -> r.token.asJson)
-      )(
-        (DeviceRepo.register(p.userId, r.platform, r.token, p.tenantId) *>
-          DeviceRepo.forUser(p.userId, p.tenantId)).flatMap { ds =>
-          ds.find(_.token == r.token) match {
-            case None => (Left(notFound): Out[DeviceView]).pure[ConnectionIO]
-            case Some(d) =>
-              MutationBoundary
-                .audited(
-                  p,
-                  "notification.device.register",
-                  "device_token",
-                  Some(d.id),
-                  Json.obj("platform" -> r.platform.asJson, "token" -> r.token.asJson)
-                )(dv(d).pure[ConnectionIO])
-                .map(Right(_): Out[DeviceView])
-          }
+    else if (r.token.trim.isEmpty) IO.pure(Left(badReq("token must not be empty")))
+    else {
+      val cleanToken = r.token.trim
+      val detail = Json.obj(
+        "platform" -> r.platform.asJson,
+        "token" -> cleanToken.asJson,
+        "rotated" -> r.previousToken.isDefined.asJson
+      )
+      authedWrite(p, "notification.device.register", "device_token", deniedDetail = detail)(
+        DeviceRepo.registerOrRotate(p.userId, r.platform, cleanToken, r.previousToken, p.tenantId).flatMap {
+          case Left(_) =>
+            MutationBoundary.deny[ApiError, DeviceView](
+              p,
+              "notification.device.register",
+              "device_token",
+              None,
+              detail,
+              tokenConflict
+            )
+          case Right(_) =>
+            DeviceRepo.forUser(p.userId, p.tenantId).flatMap { ds =>
+              ds.find(_.token == cleanToken) match {
+                case None => (Left(notFound): Out[DeviceView]).pure[ConnectionIO]
+                case Some(d) =>
+                  MutationBoundary
+                    .audited(p, "notification.device.register", "device_token", Some(d.id), detail)(
+                      dv(d).pure[ConnectionIO]
+                    )
+                    .map(Right(_): Out[DeviceView])
+              }
+            }
         }
       ).transact(xa)
+    }
+
+  def revokeDevice(xa: Transactor[IO], p: Principal, token: String): IO[Out[Ok]] = {
+    val cleanToken = token.trim
+    val detail = Json.obj("token" -> cleanToken.asJson)
+    if (cleanToken.isEmpty) IO.pure(Left(badReq("token required")))
+    else
+      authedWrite(p, "notification.device.revoke", "device_token", deniedDetail = detail)(
+        DeviceRepo.revoke(p.userId, cleanToken, p.tenantId).flatMap {
+          case 0 => (Left(notFound): Out[Ok]).pure[ConnectionIO]
+          case _ =>
+            MutationBoundary
+              .audited(p, "notification.device.revoke", "device_token", None, detail)(
+                Ok(true).pure[ConnectionIO]
+              )
+              .map(Right(_): Out[Ok])
+        }
+      ).transact(xa)
+  }
+
+  def dlq(xa: Transactor[IO], p: Principal): IO[Out[DlqOverview]] =
+    if (p.role != "principal") IO.pure(Left(principalOnly))
+    else
+      (for {
+        emails <- OutboundEmailRepo.deadLetters(p.tenantId)
+        pushes <- NotificationRepo.deadLetters(p.tenantId)
+      } yield {
+        val emailItems =
+          emails.map(e => DlqItem(e.id, "email", e.toEmail, e.subject, e.attempts, e.lastError, e.createdAt.toString))
+        val pushItems =
+          pushes.map(n => DlqItem(n.id, "push", n.userEmail, n.title, n.attempts, n.lastError, n.createdAt))
+        Right(DlqOverview(emailItems, pushItems, emailItems.size + pushItems.size)): Out[DlqOverview]
+      }).transact(xa)
+
+  def replayDlq(xa: Transactor[IO], p: Principal, req: ReplayDlqReq): IO[Out[ReplayDlqResult]] =
+    if (req.channel.exists(c => !DLQ_CHANNELS.contains(c)))
+      IO.pure(Left(badReq("channel must be 'email' or 'push' when specified")))
+    else if (p.role != "principal")
+      MutationBoundary
+        .deny[ApiError, ReplayDlqResult](
+          p,
+          "notification.dlq.replay",
+          "delivery_dlq",
+          detail = Json.obj("channel" -> req.channel.asJson),
+          err = principalOnly
+        )
+        .transact(xa)
+    else {
+      val doEmail = req.channel.forall(_ == "email")
+      val doPush = req.channel.forall(_ == "push")
+      MutationBoundary
+        .auditedResult(p, "notification.dlq.replay", "delivery_dlq")(
+          for {
+            re <- if (doEmail) OutboundEmailRepo.replayDeadLetters(p.tenantId, req.ids) else 0.pure[ConnectionIO]
+            rp <- if (doPush) NotificationRepo.replayDeadLetters(p.tenantId, req.ids) else 0.pure[ConnectionIO]
+          } yield ReplayDlqResult(re, rp)
+        )(
+          targetIdOf = _ => None,
+          detailOf = r =>
+            Json.obj(
+              "channel" -> req.channel.asJson,
+              "replayedEmails" -> r.replayedEmails.asJson,
+              "replayedPushes" -> r.replayedPushes.asJson
+            )
+        )
+        .map(Right(_): Out[ReplayDlqResult])
+        .transact(xa)
+    }
 
   private val err = statusCode.and(jsonBody[ApiError])
   private def bearer = auth.bearer[String]()
@@ -188,6 +288,19 @@ object Notifications {
     .errorOut(err)
     .out(jsonBody[Ok])
     .summary("Mark a notification read")
+  val dlqEndpoint = sttp.tapir.endpoint.get
+    .securityIn(bearer)
+    .in("api" / "notifications" / "dlq")
+    .errorOut(err)
+    .out(jsonBody[DlqOverview])
+    .summary("Inspect dead-lettered outbound email and push deliveries (Principal-only)")
+  val replayDlqEndpoint = sttp.tapir.endpoint.post
+    .securityIn(bearer)
+    .in("api" / "notifications" / "dlq" / "replay")
+    .in(jsonBody[ReplayDlqReq])
+    .errorOut(err)
+    .out(jsonBody[ReplayDlqResult])
+    .summary("Replay dead-lettered email/push deliveries (Principal-only, audited)")
   val subsEndpoint = sttp.tapir.endpoint.get
     .securityIn(bearer)
     .in("api" / "notification-subscriptions")
@@ -213,17 +326,38 @@ object Notifications {
     .in(jsonBody[DeviceReq])
     .errorOut(err)
     .out(jsonBody[DeviceView])
-    .summary("Register a push device (APNs/FCM/webpush)")
+    .summary("Register or rotate a push device (APNs/FCM/webpush)")
+  val revokeDeviceEndpoint = sttp.tapir.endpoint.delete
+    .securityIn(bearer)
+    .in("api" / "notifications" / "devices" / path[String]("token"))
+    .errorOut(err)
+    .out(jsonBody[Ok])
+    .summary("Revoke a registered push device token")
 
   def serverEndpoints(a: Auth, xa: Transactor[IO]): List[ServerEndpoint[Any, IO]] = List(
     inboxEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => inbox(xa, p)),
     readEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => markRead(xa, p, id)),
+    dlqEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => dlq(xa, p)),
+    replayDlqEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: ReplayDlqReq) => replayDlq(xa, p, r)),
     subsEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => subscriptions(xa, p)),
     createSubEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: CreateSubReq) => createSub(xa, p, r)),
     deleteSubEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => deleteSub(xa, p, id)),
-    deviceEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: DeviceReq) => registerDevice(xa, p, r))
+    deviceEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: DeviceReq) => registerDevice(xa, p, r)),
+    revokeDeviceEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (token: String) => revokeDevice(xa, p, token))
   )
 
   val endpoints: List[AnyEndpoint] =
-    List(inboxEndpoint, readEndpoint, subsEndpoint, createSubEndpoint, deleteSubEndpoint, deviceEndpoint)
+    List(
+      inboxEndpoint,
+      readEndpoint,
+      dlqEndpoint,
+      replayDlqEndpoint,
+      subsEndpoint,
+      createSubEndpoint,
+      deleteSubEndpoint,
+      deviceEndpoint,
+      revokeDeviceEndpoint
+    )
 }

@@ -42,6 +42,7 @@ object Observability {
 
   private val s3Totals = new ConcurrentHashMap[(String, String), LongAdder]()
   private val backupTotals = new ConcurrentHashMap[(String, String), LongAdder]()
+  private val deliveryTotals = new ConcurrentHashMap[(String, String), LongAdder]()
   private val lastBackupSuccessEpochSec = new AtomicLong(0L)
   private val readinessGauge = new AtomicInteger(1)
   private val lastDbCheckMicros = new AtomicLong(0L)
@@ -69,6 +70,10 @@ object Observability {
       lastBackupSuccessEpochSec.set(System.currentTimeMillis() / 1000L)
     }
   }
+
+  /** Issue #15 — Outbound email/push transport attempt telemetry (`sent`, `retry`, `dead_letter`). */
+  def recordDelivery(channel: String, outcome: String): Unit =
+    inc(deliveryTotals, (channel, outcome))
 
   def setReadiness(ready: Boolean, dbCheckSec: Double): Unit = {
     readinessGauge.set(if (ready) 1 else 0)
@@ -100,16 +105,20 @@ object Observability {
   def sampleQueueBacklogs(xa: Transactor[IO]): IO[Map[String, Long]] = {
     val q = for {
       outbox <- sql"select count(*) from event_outbox where published_at is null".query[Long].unique
-      emails <- sql"select count(*) from outbound_emails".query[Long].unique
+      emails <- sql"select count(*) from outbound_emails where status in ('pending', 'retrying')".query[Long].unique
+      emailDlq <- sql"select count(*) from outbound_emails where status = 'dead_letter'".query[Long].unique
       cal <- sql"select count(*) from calendar_sync_queue where status in ('pending', 'failed')".query[Long].unique
       gmail <- sql"select count(*) from gmail_send_queue where status in ('pending', 'failed')".query[Long].unique
       notifs <- sql"select count(*) from notifications where read_at is null".query[Long].unique
+      pushDlq <- sql"select count(*) from notifications where push_status = 'dead_letter'".query[Long].unique
     } yield Map(
       "outbox" -> outbox,
       "email_outbox" -> emails,
+      "email_dlq" -> emailDlq,
       "calendar_sync_queue" -> cal,
       "gmail_send_queue" -> gmail,
-      "notifications_unread" -> notifs
+      "notifications_unread" -> notifs,
+      "push_dlq" -> pushDlq
     )
     q.transact(xa).timeout(3.seconds).handleError(_ => Map.empty[String, Long])
   }
@@ -165,6 +174,13 @@ object Observability {
       )
       sb.append("# TYPE kanzen_backup_last_success_timestamp_seconds gauge\n")
       sb.append(s"kanzen_backup_last_success_timestamp_seconds ${lastBackupSuccessEpochSec.get()}\n")
+
+      sb.append("# HELP kanzen_delivery_attempts_total Outbound email and push delivery attempts by outcome.\n")
+      sb.append("# TYPE kanzen_delivery_attempts_total counter\n")
+      deliveryTotals.entrySet().asScala.toList.sortBy(e => (e.getKey._1, e.getKey._2)).foreach { e =>
+        val (channel, outcome) = e.getKey
+        sb.append(s"""kanzen_delivery_attempts_total{channel="$channel",outcome="$outcome"} ${e.getValue.sum()}\n""")
+      }
 
       sb.append("# HELP kanzen_queue_backlog_rows Pending or failed rows in durable PostgreSQL queues.\n")
       sb.append("# TYPE kanzen_queue_backlog_rows gauge\n")

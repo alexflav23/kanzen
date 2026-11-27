@@ -106,6 +106,7 @@ object BackupRepo {
     "email_attachments",
     "email_drafts",
     "agent_actions",
+    "nl_action_proposals",
     "entity_comments",
     "entity_links",
     "financial_accounts",
@@ -181,7 +182,8 @@ object BackupRepo {
     "receipt_parse_runs" -> List("receipt_id" -> "receipts"),
     "tenant_security_price_overrides" -> List("security_id" -> "securities"),
     "gl_accounts" -> List("entity_id" -> "wealth_entities"),
-    "gl_splits" -> List("account_id" -> "gl_accounts", "transaction_id" -> "gl_transactions")
+    "gl_splits" -> List("account_id" -> "gl_accounts", "transaction_id" -> "gl_transactions"),
+    "nl_action_proposals" -> List("created_by" -> "users", "confirmed_by" -> "users")
   )
 
   /** Tables that do NOT carry a surrogate `id uuid` column (composite or natural PKs). */

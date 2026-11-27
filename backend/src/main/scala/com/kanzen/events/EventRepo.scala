@@ -63,6 +63,18 @@ object EventRepo {
       .query[OutboxRow]
       .to[List]
 
+  /** Issue #15 — Cross-instance durable outbox cursor scan across all tenants (`seq > cursor`, regardless of
+    * `published_at`, so every backend instance receives events committed on peer instances).
+    */
+  def allRowsSince(cursor: Long, limit: Int): ConnectionIO[List[OutboxRow]] =
+    sql"""select id, event_type, aggregate_type, aggregate_id, payload, seq, tenant_id
+          from event_outbox where seq > $cursor order by seq limit $limit"""
+      .query[OutboxRow]
+      .to[List]
+
+  def maxSeq: ConnectionIO[Long] =
+    sql"select coalesce(max(seq), 0) from event_outbox".query[Long].unique
+
   def markPublished(id: UUID): ConnectionIO[Int] =
     sql"update event_outbox set published_at = now() where id = $id".update.run
 }

@@ -110,8 +110,12 @@ object Main extends IOApp.Simple {
                     ).tupled.useForever
                     val relay = log.info("F34 event relay started") *>
                       Relay.run(xa, Consumers.sandbox, 300.millis, hub.publish)
+                    val rtBridge =
+                      log.info("F48/#15 cross-instance realtime bridge started") *>
+                        com.kanzen.realtime.CrossInstanceRealtimeBridge.run(xa, hub)
                     val reconcile =
-                      log.info("NL-2 RAG index reconcile started") *> com.kanzen.index.IndexReconcile.loop(xa)
+                      log.info("NL-2/#17 RAG index reconcile started") *>
+                        com.kanzen.index.IndexReconcile.loopWithStore(xa, Some(store))
                     val calendarSync =
                       log.info("F07 calendar-sync worker started") *>
                         CalendarSyncWorker.run(
@@ -119,16 +123,20 @@ object Main extends IOApp.Simple {
                           new com.kanzen.calendar.StubCalendarSync(new com.kanzen.workspace.StubWorkspaceAuth(xa))
                         )
                     val mailDelivery =
-                      log.info("F46 mail-delivery worker started") *>
-                        com.kanzen.mail.MailDeliveryWorker.run(xa, com.kanzen.mail.StubEmailTransport)
+                      log.info("F46/#15 mail-delivery worker started") *>
+                        com.kanzen.mail.MailDeliveryWorker.run(xa, com.kanzen.mail.SesEmailTransport.fromEnvOrStub)
                     val gmailSend =
                       log.info("W9.4 gmail-send worker started") *>
                         com.kanzen.inbox.GmailSendWorker
                           .run(xa, new com.kanzen.inbox.StubGmailSender(new com.kanzen.workspace.StubWorkspaceAuth(xa)))
                     val pushDelivery =
-                      log.info("F34 push-delivery worker started") *>
-                        com.kanzen.notify.PushDeliveryWorker.run(xa, com.kanzen.notify.StubPushTransport)
-                    val workers = IO.both(calendarSync, IO.both(mailDelivery, IO.both(gmailSend, pushDelivery)))
+                      log.info("F34/#15 push-delivery worker started") *>
+                        com.kanzen.notify.PushDeliveryWorker
+                          .run(xa, com.kanzen.notify.HttpPushTransport.fromEnvOrStub(xa))
+                    val workers = IO.both(
+                      rtBridge,
+                      IO.both(calendarSync, IO.both(mailDelivery, IO.both(gmailSend, pushDelivery)))
+                    )
                     IO.both(servers, IO.both(relay, IO.both(reconcile, workers))).void
                   }
               }

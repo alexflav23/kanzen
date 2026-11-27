@@ -20,12 +20,14 @@ export const AgentActionSchema = z.object({
 export type AgentAction = z.infer<typeof AgentActionSchema>;
 const OkSchema = z.object({ ok: z.boolean() });
 
-/** F28 — a permission-filtered search hit. */
+/** F28 / Issue #17 — a permission- and privacy-filtered hybrid search hit. */
 export const SearchHitSchema = z.object({
   entityType: z.string(),
   entityId: z.string(),
   title: z.string(),
   subtitle: z.string().nullable(),
+  documentId: z.string().nullable().optional(),
+  route: z.string().nullable().optional(),
 });
 export const SearchResultsSchema = z.object({ query: z.string(), hits: z.array(SearchHitSchema) });
 export type SearchHit = z.infer<typeof SearchHitSchema>;
