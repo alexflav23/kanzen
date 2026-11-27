@@ -40,6 +40,7 @@ object Api {
     val devEps = dev.map(Dev.serverEndpoint).toList ++ dev.map(_ => Dev.outboxServerEndpoint(xa)).toList
     val public = interp.toRoutes(
       Blobs.serverEndpoints(store, blobSecret, Some(xa)) ++ Tenants.publicServerEndpoints(xa, mailer, blobSecret)
+        ++ WorkspaceUsers.publicServerEndpoints(auth, xa, dev)
         ++ Calendar.publicServerEndpoints(xa, blobSecret)
     )
     val secured = interp.toRoutes(
@@ -48,7 +49,9 @@ object Api {
         Me.colourServerEndpoint(auth, xa),
         Me.photoServerEndpoint(auth, xa),
         Me.deletePhotoServerEndpoint(auth, xa)
-      ) ++ Properties.serverEndpoints(auth, xa)
+      ) ++ Me.identitiesServerEndpoints(auth, xa)
+        ++ WorkspaceUsers.securedServerEndpoints(auth, xa, mailer)
+        ++ Properties.serverEndpoints(auth, xa)
         ++ Locations.serverEndpoints(auth, xa) ++ Defects.serverEndpoints(auth, xa)
         ++ Assets.serverEndpoints(auth, xa, store) ++ Valuations.serverEndpoints(auth, xa)
         ++ AssetEvents.serverEndpoints(auth, xa, Some(store)) ++ Provenance.serverEndpoints(auth, xa)
@@ -84,7 +87,7 @@ object Api {
     )
     val swagger = List(
       Health.endpoint
-    ) ++ Me.endpoints ++ Tenants.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
+    ) ++ Me.endpoints ++ Tenants.endpoints ++ WorkspaceUsers.endpoints ++ SystemStatus.endpoints ++ Chat.endpoints ++ Blobs.endpoints ++ Properties.endpoints ++
       Locations.endpoints ++ Defects.endpoints ++ Assets.endpoints ++ Valuations.endpoints ++
       AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++ Drive.endpoints ++
       People.endpoints ++ Vendors.endpoints ++ Bank.endpoints ++ Receipts.endpoints ++ Reconciliation.endpoints ++

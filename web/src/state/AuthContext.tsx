@@ -127,7 +127,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [token, claims?.exp, clearSession]);
 
   const setToken = useCallback((t: string | null) => {
-    if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY);
+    if (t) {
+      localStorage.setItem(TOKEN_KEY, t);
+      if (!localStorage.getItem(ADMIN_KEY)) {
+        localStorage.removeItem(PERSONA_KEY);
+        setPersona(null);
+      }
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(PERSONA_KEY);
+      setPersona(null);
+    }
+    setMe(null);
+    setMeLoading(Boolean(t));
     setTokenState(t);
   }, []);
 
@@ -167,9 +179,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [me],
   );
 
-  // The token *is* the identity: decode its claims so the effective role + impersonation state
-  // recalibrate synchronously with the bearer (no lag waiting on /api/me). This is what drives
-  // coarse, role-scoped UI gating; `can()` still uses the authoritative permissions from /api/me.
+  // Federated Cognito ID tokens (Google / Apple / OIDC / SAML) omit `custom:role`, so `me?.role`
+  // supplies the authoritative DB role; native/impersonation tokens carrying `custom:role` resolve synchronously.
   const role = claims?.role ?? me?.role ?? null;
   // userId comes from /api/me (authoritative resolution); the JWT's sub is the email in dev tokens.
   const userId = me?.userId ?? null;

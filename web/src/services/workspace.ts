@@ -98,3 +98,13 @@ export type ConnectWorkspaceReq = {
 
 export const connectWorkspace = (req: ConnectWorkspaceReq, token: string | null) =>
   api("/api/workspace/connect", WorkspaceStatus, { method: "POST", body: req, token });
+
+export const ProvisionMailboxesResultSchema = z.object({
+  mailboxes: z.array(z.string()),
+});
+
+export const provisionWorkspaceMailboxes = (token: string | null) =>
+  api("/api/workspace/mailboxes/provision", ProvisionMailboxesResultSchema, {
+    method: "POST",
+    token,
+  });

@@ -30,7 +30,58 @@ vi.mock("../services/tenants", async () => {
   const actual = await vi.importActual<typeof import("../services/tenants")>("../services/tenants");
   return { ...actual, getSetupState: () => getSetupState(), advanceSetup: (s: string) => advanceSetup(s) };
 });
-vi.mock("../services/properties", () => ({ createProperty: (...a: unknown[]) => createProperty(...a) }));
+vi.mock("../services/properties", () => ({
+  createProperty: (...a: unknown[]) => createProperty(...a),
+  listProperties: vi.fn().mockResolvedValue([]),
+}));
+vi.mock("../services/identities", () => ({
+  getMyIdentities: vi.fn().mockResolvedValue({
+    identities: [
+      {
+        id: "id-1",
+        provider: "cognito_native",
+        providerLabel: "Workspace email",
+        emailAtLink: "founder@kanzen.family",
+        displayLabel: null,
+        emailVerified: true,
+        createdAt: "2026-11-27T00:00:00Z",
+        lastUsedAt: "2026-11-27T00:00:00Z",
+        isCurrent: true,
+      },
+    ],
+    availableProviders: [],
+    canUnlink: false,
+  }),
+  linkMyIdentity: vi.fn(),
+  unlinkMyIdentity: vi.fn(),
+}));
+vi.mock("../services/workspaceUsers", () => ({
+  listWorkspaceUsers: vi.fn().mockResolvedValue([]),
+  inviteWorkspaceUser: vi.fn(),
+  resendWorkspaceInvite: vi.fn(),
+  revokeWorkspaceInvite: vi.fn(),
+}));
+vi.mock("../services/workspace", () => ({
+  getWorkspaceStatus: vi.fn().mockResolvedValue({
+    connected: false,
+    domain: null,
+    validated: false,
+    validationError: null,
+  }),
+  connectWorkspace: vi.fn(),
+  provisionWorkspaceMailboxes: vi.fn(),
+}));
+vi.mock("../services/system", () => ({
+  getTenantPreferences: vi.fn().mockResolvedValue({
+    approvalThresholdGbpMinor: 150000,
+    approvalThresholdSgdMinor: 250000,
+    displayCurrency: "native",
+    varianceFlagPct: 15,
+    billReminderDays: 5,
+    onepasswordVaults: [],
+  }),
+  updateTenantPreferences: vi.fn(),
+}));
 vi.mock("../services/onboarding", async () => {
   const actual = await vi.importActual<typeof import("../services/onboarding")>("../services/onboarding");
   return {

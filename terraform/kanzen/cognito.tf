@@ -5,10 +5,12 @@
 locals {
   enable_google_idp = length(trimspace(var.google_oauth_client_id)) > 0
   enable_apple_idp  = length(trimspace(var.apple_services_id)) > 0
+  oidc_idp_names    = sort(keys(nonsensitive(var.cognito_oidc_providers)))
   supported_idps = concat(
     ["COGNITO"],
     local.enable_google_idp ? ["Google"] : [],
     local.enable_apple_idp ? ["SignInWithApple"] : [],
+    local.oidc_idp_names,
   )
 }
 
@@ -101,6 +103,27 @@ resource "aws_cognito_identity_provider" "apple" {
   }
 }
 
+resource "aws_cognito_identity_provider" "oidc" {
+  for_each      = nonsensitive(var.cognito_oidc_providers)
+  user_pool_id  = aws_cognito_user_pool.main.id
+  provider_name = each.key
+  provider_type = "OIDC"
+
+  provider_details = {
+    authorize_scopes          = each.value.authorize_scopes
+    client_id                 = each.value.client_id
+    client_secret             = var.cognito_oidc_providers[each.key].client_secret
+    oidc_issuer               = each.value.issuer_url
+    attributes_request_method = "GET"
+  }
+
+  attribute_mapping = {
+    email    = "email"
+    name     = "name"
+    username = "sub"
+  }
+}
+
 resource "aws_cognito_user_pool_client" "web" {
   name         = "${local.name}-web"
   user_pool_id = aws_cognito_user_pool.main.id
@@ -110,8 +133,8 @@ resource "aws_cognito_user_pool_client" "web" {
   enable_token_revocation       = true
   prevent_user_existence_errors = "ENABLED"
 
-  callback_urls = ["https://${var.domain_name}/auth/callback"]
-  logout_urls   = ["https://${var.domain_name}/"]
+  callback_urls = distinct(concat(["https://${var.domain_name}/auth/callback"], var.cognito_extra_callback_urls))
+  logout_urls   = distinct(concat(["https://${var.domain_name}/"], var.cognito_extra_logout_urls))
 
   supported_identity_providers         = local.supported_idps
   allowed_oauth_flows                  = ["code"]
@@ -130,6 +153,7 @@ resource "aws_cognito_user_pool_client" "web" {
   depends_on = [
     aws_cognito_identity_provider.google,
     aws_cognito_identity_provider.apple,
+    aws_cognito_identity_provider.oidc,
   ]
 }
 
@@ -162,5 +186,6 @@ resource "aws_cognito_user_pool_client" "mobile" {
   depends_on = [
     aws_cognito_identity_provider.google,
     aws_cognito_identity_provider.apple,
+    aws_cognito_identity_provider.oidc,
   ]
 }

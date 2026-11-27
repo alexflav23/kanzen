@@ -17,6 +17,7 @@ import { RbacBuilder } from "../features/rbac/RbacBuilder";
 import { PermissionsMatrix } from "../features/rbac/PermissionsMatrix";
 import { AuditLog } from "../features/audit/AuditLog";
 import { WorkspaceCard } from "../features/integrations/WorkspaceCard";
+import { Link } from "react-router-dom";
 
 // "" = no explicit rule (the role falls back to default-deny / the '*' wildcard).
 const LEVELS = ["", "none", "read", "write", "admin"] as const;
@@ -277,6 +278,23 @@ export function Settings() {
 
       {tab === "preferences" && (
         <>
+          <div {...stylex.props(styles.prefBlock)}>
+            <Card style={styles.pad}>
+              <div {...stylex.props(styles.cardLabel)}>Account &amp; multi-login sign-in</div>
+              <div {...stylex.props(styles.sysRow)}>
+                <Shield size={16} />
+                <div {...stylex.props(styles.sysName)}>
+                  <div {...stylex.props(styles.sysTitle)}>Connected sign-in methods (Google, Apple, OIDC / SAML)</div>
+                  <div {...stylex.props(styles.sysStatus)}>
+                    Associate multiple login providers with your account so you can sign in with any of them.
+                  </div>
+                </div>
+                <Link to="/account" {...stylex.props(styles.btn)} data-testid="settings-open-account">
+                  Manage logins
+                </Link>
+              </div>
+            </Card>
+          </div>
           <div {...stylex.props(styles.prefBlock)}>
             <ThemePickerCard />
           </div>

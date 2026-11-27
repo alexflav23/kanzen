@@ -51,6 +51,9 @@ const Customization = lazy(() => named(import("./pages/Customization"), "Customi
 const Directory = lazy(() => named(import("./pages/Directory"), "Directory"));
 const Onboard = lazy(() => named(import("./pages/Onboard"), "Onboard"));
 const Verify = lazy(() => named(import("./pages/Verify"), "Verify"));
+const Account = lazy(() => named(import("./pages/Account"), "Account"));
+const AcceptInvite = lazy(() => named(import("./pages/AcceptInvite"), "AcceptInvite"));
+const AuthCallback = lazy(() => named(import("./auth/AuthCallback"), "AuthCallback"));
 const Chat = lazy(() => named(import("./pages/Chat"), "Chat"));
 import { CommandPalette } from "./components/CommandPalette";
 import { NotificationsBell } from "./components/NotificationsBell";
@@ -234,7 +237,7 @@ const styles = stylex.create({
   // account card
   account: { backgroundColor: colors.bgElev, borderRadius: radius.md, padding: "10px 12px", border: `1px solid ${colors.line}`, display: "flex", alignItems: "center", gap: "10px", minWidth: 0 },
   avatar: { width: "28px", height: "28px", borderRadius: "999px", backgroundColor: colors.accent, color: colors.accentInk, display: "grid", placeItems: "center", fontSize: "11px", fontWeight: 600, flexShrink: 0 },
-  who: { flex: 1, minWidth: 0, overflow: "hidden" },
+  who: { flex: 1, minWidth: 0, overflow: "hidden", textDecoration: "none", color: "inherit" },
   whoName: { fontSize: "13px", fontWeight: 500, color: colors.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   whoRole: { fontSize: "11px", color: colors.ink3, textTransform: "capitalize", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
   iconBtn: { width: "30px", height: "30px", display: "inline-grid", placeItems: "center", borderRadius: radius.pill, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", flexShrink: 0, ":hover": { borderColor: colors.lineStrong, color: colors.ink } },
@@ -296,11 +299,17 @@ export function App() {
   const bootReady = !token || (!meLoading && fetching === 0);
   // F46 — the email-verification magic-link must resolve even before sign-in (it's clicked from an email in a fresh
   // browser): the token is the capability, so /verify is public.
-  const onVerify = typeof window !== "undefined" && window.location.pathname === "/verify";
+  const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
+  const onVerify = pathname === "/verify";
+  const onAuthCallback = pathname === "/auth/callback";
+  const onAcceptInvite = pathname === "/accept-invite";
+  const fallback = <div {...stylex.props(styles.routeFallback)} aria-busy="true" />;
   return (
     <>
-      {onVerify ? <BrowserRouter><Suspense fallback={<div {...stylex.props(styles.routeFallback)} aria-busy="true" />}><Verify /></Suspense></BrowserRouter>
-        : token ? <BrowserRouter><Shell /></BrowserRouter>
+      {onVerify ? <BrowserRouter key="verify"><Suspense fallback={fallback}><Verify /></Suspense></BrowserRouter>
+        : onAuthCallback ? <BrowserRouter key="callback"><Suspense fallback={fallback}><AuthCallback /></Suspense></BrowserRouter>
+        : onAcceptInvite ? <BrowserRouter key="invite"><Suspense fallback={fallback}><AcceptInvite /></Suspense></BrowserRouter>
+        : token ? <BrowserRouter key="shell"><Shell /></BrowserRouter>
         : <DevLogin />}
       <BootSplash appReady={bootReady} />
     </>
@@ -408,10 +417,15 @@ function Shell() {
                 await refreshMe();
               }}
             />
-            <div {...stylex.props(styles.who)}>
-              <div {...stylex.props(styles.whoName)}>{persona?.name ?? me?.name ?? "Signed in"}</div>
+            <Link
+              to="/account"
+              {...stylex.props(styles.who)}
+              data-testid="sidebar-account-link"
+              title="Account & sign-in methods"
+            >
+              <div {...stylex.props(styles.whoName)}>{me?.name || persona?.name || "Signed in"}</div>
               <div {...stylex.props(styles.whoRole)}>{role ?? persona?.role}</div>
-            </div>
+            </Link>
             <button type="button" onClick={handleSignOut} {...stylex.props(styles.signout)}>Sign out</button>
           </div>
 
@@ -525,6 +539,7 @@ function Shell() {
                 <Route path="/calendar" element={<Calendar />} />
                 <Route path="/customization" element={<Customization />} />
                 <Route path="/directory" element={<Directory />} />
+                <Route path="/account" element={<Account />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="*" element={<p>Coming soon.</p>} />
               </Routes>

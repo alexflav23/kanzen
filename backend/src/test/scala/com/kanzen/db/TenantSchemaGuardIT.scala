@@ -143,7 +143,8 @@ object TenantSchemaGuardIT extends IOSuite {
     "wealth_entities",
     "wealth_liabilities",
     "workspace_calendar_map",
-    "workspace_integrations"
+    "workspace_integrations",
+    "workspace_invites"
   )
 
   /** All 6 hybrid system-default (`tenant_id IS NULL`) + tenant-override (`tenant_id IS NOT NULL`) tables. */

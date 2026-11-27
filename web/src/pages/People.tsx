@@ -11,9 +11,14 @@ import { createPerson, daysUntil, listPeople, type Person } from "../services/pe
 import { listProperties } from "../services/properties";
 import { useAuth } from "../state/AuthContext";
 import { Loading, EmptyState, ErrorState } from "../components/states";
+import { WorkspaceInvitePanel } from "../features/account/WorkspaceInvitePanel";
 
 const styles = stylex.create({
-  header: { display: "flex", alignItems: "flex-end", justifyContent: "space-between", marginBottom: "24px" },
+  header: { display: "flex", alignItems: "flex-end", justifyContent: "space-between", marginBottom: "24px", gap: "12px", flexWrap: "wrap" },
+  headerBtns: { display: "flex", alignItems: "center", gap: "8px" },
+  inviteCard: { marginBottom: "24px", padding: "20px 22px" },
+  inviteTitle: { fontSize: "16px", fontWeight: 600, color: colors.ink, marginBottom: "6px" },
+  inviteSub: { fontSize: "13px", color: colors.ink3, marginBottom: "14px" },
   eyebrow: { fontSize: "11px", letterSpacing: "0.08em", textTransform: "uppercase", color: colors.ink3, fontWeight: 600 },
   title: { fontSize: "30px", fontWeight: 600, letterSpacing: "-0.02em", color: colors.ink, marginTop: "8px" },
   btn: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "8px 14px", borderRadius: radius.sm, border: 0, backgroundColor: colors.accent, color: colors.accentInk, cursor: "pointer", fontSize: "13px", fontWeight: 500 },
@@ -102,11 +107,13 @@ function AddPersonModal({ token, onClose }: { token: string | null; onClose: () 
 }
 
 export function People() {
-  const { token, role } = useAuth();
+  const { token, role, can } = useAuth();
   const peopleQ = useQuery({ queryKey: ["people", token], queryFn: () => listPeople(token) });
   const propsQ = useQuery({ queryKey: ["properties", token], queryFn: () => listProperties(token) });
   const [showAdd, setShowAdd] = useState(false);
+  const [showInvites, setShowInvites] = useState(false);
   const canManage = role != null && role !== "staff";
+  const canInviteWorkspaceUser = role === "principal" || can("*", "admin");
   const propName = (id: string | null) => propsQ.data?.find((p) => p.id === id)?.name;
 
   const people = peopleQ.data ?? [];
@@ -124,8 +131,35 @@ export function People() {
           <div {...stylex.props(styles.eyebrow)}>Household · team &amp; HR</div>
           <h1 {...stylex.props(styles.title)}>People</h1>
         </div>
-        {canManage && <button type="button" {...stylex.props(styles.btn)} onClick={() => setShowAdd(true)}><Plus size={14} /> Add person</button>}
+        {canManage && (
+          <div {...stylex.props(styles.headerBtns)}>
+            {canInviteWorkspaceUser && (
+              <button
+                type="button"
+                {...stylex.props(styles.ghost)}
+                data-testid="toggle-workspace-invites"
+                onClick={() => setShowInvites((v) => !v)}
+              >
+                {showInvites ? "Hide workspace logins" : "Invite workspace user"}
+              </button>
+            )}
+            <button type="button" {...stylex.props(styles.btn)} onClick={() => setShowAdd(true)}>
+              <Plus size={14} /> Add person
+            </button>
+          </div>
+        )}
       </div>
+
+      {showInvites && canInviteWorkspaceUser && (
+        <Card style={styles.inviteCard}>
+          <div {...stylex.props(styles.inviteTitle)}>Workspace user accounts &amp; invitations</div>
+          <div {...stylex.props(styles.inviteSub)}>
+            Add people as Kanzen users of this workspace. Each person can sign in with Google, Apple, SSO, or workspace
+            email and configure additional logins on their own account later.
+          </div>
+          <WorkspaceInvitePanel />
+        </Card>
+      )}
 
       {peopleQ.isPending ? <Loading label="Loading the team…" />
         : peopleQ.isError ? <ErrorState error={peopleQ.error} />

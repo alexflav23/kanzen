@@ -15,10 +15,17 @@ export const PERSONAS: Persona[] = [
 
 const TokenSchema = z.object({ token: z.string(), note: z.string() });
 
-/** DEV sign-in: ask the backend to mint a local JWT for a persona. Replaced by the
-  * Cognito hosted-UI redirect once a pool exists. */
-export function devToken(email: string, role: string): Promise<string> {
-  return api("/api/dev/token", TokenSchema, { method: "POST", body: { email, role } }).then((r) => r.token);
+/** DEV sign-in: ask the backend to mint a local JWT for a persona or simulated federated Cognito provider.
+  * Replaced by the Cognito hosted-UI redirect once a pool exists. */
+export function devToken(
+  email: string,
+  role: string,
+  opts?: { provider?: string; providerSub?: string },
+): Promise<string> {
+  const body: Record<string, string> = { email, role };
+  if (opts?.provider) body.provider = opts.provider;
+  if (opts?.providerSub) body.providerSub = opts.providerSub;
+  return api("/api/dev/token", TokenSchema, { method: "POST", body }).then((r) => r.token);
 }
 
 /** F02 — one permission rule (resource/field → level), as the backend Authorizer holds it. */

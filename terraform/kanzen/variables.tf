@@ -139,3 +139,27 @@ variable "apple_private_key" {
   default     = ""
   sensitive   = true
 }
+
+variable "cognito_extra_callback_urls" {
+  description = "Optional additional OAuth2 PKCE callback URLs (e.g. localhost or preview hosts) for the Cognito web client (#11)."
+  type        = list(string)
+  default     = []
+}
+
+variable "cognito_extra_logout_urls" {
+  description = "Optional additional OAuth2 sign-out redirect URLs for the Cognito web client (#11)."
+  type        = list(string)
+  default     = []
+}
+
+variable "cognito_oidc_providers" {
+  description = "Optional map of custom OIDC identity providers (e.g. Okta, Microsoft Entra, Google Workspace OIDC) to attach to the Cognito User Pool (#11)."
+  type = map(object({
+    issuer_url       = string
+    client_id        = string
+    client_secret    = string
+    authorize_scopes = optional(string, "openid email profile")
+  }))
+  default   = {}
+  sensitive = true
+}

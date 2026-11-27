@@ -22,6 +22,8 @@ object SensitiveRedactor {
     "secretkey",
     "accesskey",
     "token",
+    "idtoken",
+    "invitetoken",
     "refreshtoken",
     "privatekey",
     "serviceaccountjson",

@@ -6,6 +6,7 @@ import { Pill } from "../../components/Pill";
 import { useAuth } from "../../state/AuthContext";
 import { getRoles } from "../../services/roles";
 import { addUserRole, getEffective, getUserRoles, listUsers, removeUserRole } from "../../services/rbac";
+import { WorkspaceInvitePanel } from "../account/WorkspaceInvitePanel";
 import { rbac } from "./rbacStyles";
 
 /** F02 v2 builder — people: assign additional roles to a user and preview their *effective* permissions (the real
@@ -16,6 +17,7 @@ export function PeoplePanel() {
   const users = useQuery({ queryKey: ["rbac", "users", token], queryFn: () => listUsers(token) });
   const roles = useQuery({ queryKey: ["roles", token], queryFn: () => getRoles(token) });
   const [selected, setSelected] = useState<string | null>(null);
+  const [showInvite, setShowInvite] = useState(false);
   const sel = selected ?? users.data?.[0]?.id ?? null;
   const selUser = users.data?.find((u) => u.id === sel) ?? null;
 
@@ -45,7 +47,23 @@ export function PeoplePanel() {
   const extraSet = new Set(extra.data ?? []);
 
   return (
-    <div {...stylex.props(rbac.twoCol)}>
+    <div>
+      <div {...stylex.props(rbac.previewHead)}>
+        <button
+          type="button"
+          {...stylex.props(rbac.chip, showInvite && rbac.chipOn)}
+          data-testid="rbac-toggle-invite"
+          onClick={() => setShowInvite((v) => !v)}
+        >
+          {showInvite ? "Hide invite form" : "+ Invite workspace user"}
+        </button>
+        <span {...stylex.props(rbac.muted)}>
+          Invited members receive a workspace link and can configure Google, Apple, or SSO logins on their own account.
+        </span>
+      </div>
+      {showInvite && <WorkspaceInvitePanel />}
+
+      <div {...stylex.props(rbac.twoCol, rbac.blockTop)}>
       <aside {...stylex.props(rbac.side)} aria-label="People">
         {users.data.map((u) => (
           <button key={u.id} type="button" {...stylex.props(rbac.sideItem, u.id === sel && rbac.sideItemActive)} aria-current={u.id === sel} onClick={() => setSelected(u.id)}>
@@ -102,6 +120,7 @@ export function PeoplePanel() {
           </>
         )}
       </section>
+      </div>
     </div>
   );
 }

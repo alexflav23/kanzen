@@ -1,6 +1,6 @@
 # Kanzen — Live PostgreSQL Schema & Consolidated Data Model
 
-> **Last reconciled:** 2026-11-27 against Flyway migrations `V1_0_0__baseline.sql` through `V4_23_0__registry_unfurl_calendar_rrule_and_quiet_hours.sql` (`137` migration files, `142` live tables).  
+> **Last reconciled:** 2026-11-27 against Flyway migrations `V1_0_0__baseline.sql` through `V4_24_0__multi_login_identities_and_workspace_invites.sql` (`138` migration files, `143` live tables).  
 > **Authority:** Flyway SQL migrations in `backend/src/main/resources/db/migration/` define the physical schema. Tenant classification is enforced on every test run by `TenantSchemaGuardIT` + `BackupCompleteIT` ([#1](https://github.com/alexflav23/kanzen/issues/1), [#2](https://github.com/alexflav23/kanzen/issues/2), [#3](https://github.com/alexflav23/kanzen/issues/3), [#4](https://github.com/alexflav23/kanzen/issues/4), [#6](https://github.com/alexflav23/kanzen/issues/6)); binding schema decisions live in [`03-decision-register.md`](03-decision-register.md) (`DEC-001`, `DEC-004`, `DEC-005`, `DEC-157`).
 
 ---
@@ -34,7 +34,8 @@
 | Table | Introduced / Altered | Tenancy & PK | Key columns & purpose |
 |---|---|---|---|
 | `users` | `V1_1_0`, `V3_9_0`, `V4_0_0`–`V4_3_0`, `V4_12_0` | `id uuid pk`, `tenant_id not null` | `email citext unique`, `display_name`, `role` (primary display role), `status` (`invited\|active\|suspended`), `colour text` (`V3_9_0` F47 avatar glow), `photo_document_id → documents` (`V4_12_0`), `owner_id`, `deleted_at`. |
-| `login_identities` | `V1_1_0` | `id uuid pk` (via `user_id → users`) | `user_id`, `provider` (`cognito_native\|google\|apple\|passkey`), `cognito_sub`, `email_at_link`, `last_used_at`, `unique(provider, cognito_sub)`. |
+| `login_identities` | `V1_1_0`, `V4_14_0`, `V4_24_0` | `id uuid pk`, `tenant_id not null → tenants` | `user_id → users`, `provider` (`cognito_native\|google\|apple\|oidc:*\|saml:*\|passkey`), `cognito_sub`, `provider_subject`, `display_label`, `email_at_link`, `email_verified`, `last_used_at`, `unique(provider, cognito_sub)` ([#11](https://github.com/alexflav23/kanzen/issues/11)). |
+| `workspace_invites` | `V4_24_0` | `id uuid pk`, `tenant_id not null → tenants` | `user_id → users`, `email citext`, `role`, `property_ids uuid[]`, `token_hash unique`, `invited_by → users`, `expires_at`, `accepted_at`, `revoked_at`. Capability-hashed household & workspace user invitations ([#11](https://github.com/alexflav23/kanzen/issues/11)). |
 | `roles` | `V1_2_0`, `V2_57_0`, `V2_58_0`, `V2_71_0` | `id uuid pk`, `name unique` | `description`, `is_system`, `parent_role → roles(name)` (`V2_71_0` role inheritance). |
 | `permission_rules` | `V1_2_0`, `V4_12_0` | `id uuid pk` | `role_name → roles(name)`, `resource`, `field` (nullable field-strip override), `level` (`none\|read\|write\|admin`), **`property_ids uuid[]`** (`V4_12_0` per-grant property scope; `NULL`/empty = all properties). |
 | `user_property_scopes` | `V2_23_0` | PK `(user_id, property_id)` | Restricts scoped users (e.g. Siti → Singapore) to specific `properties` (`F02`). |

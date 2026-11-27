@@ -17,6 +17,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
     List(Health.endpoint) ++
       Me.endpoints ++
       Tenants.endpoints ++
+      WorkspaceUsers.endpoints ++
       SystemStatus.endpoints ++
       Chat.endpoints ++
       Blobs.endpoints ++
@@ -96,13 +97,19 @@ object AuditCoverageSpec extends SimpleIOSuite {
     * `DomainWriter`, or transactional `AuditRepo.write`. Any newly added write endpoint not listed here fails CI!
     */
   val AuditedMutatingEndpoints: Set[String] = Set(
-    // Me & Tenants & SystemStatus & Workspace
+    // Me & Tenants & WorkspaceUsers & SystemStatus & Workspace
     "PATCH /api/me/colour",
     "PATCH /api/me/photo",
     "DELETE /api/me/photo",
+    "POST /api/me/identities/link",
+    "DELETE /api/me/identities/{id}",
     "POST /api/tenants",
     "POST /api/tenant/verify",
     "POST /api/tenant/setup/advance",
+    "POST /api/workspace/users/invite",
+    "POST /api/workspace/users/{id}/resend-invite",
+    "DELETE /api/workspace/users/{id}/invite",
+    "POST /api/invites/accept",
     "PATCH /api/tenant/preferences",
     "POST /api/workspace/connect",
     "POST /api/workspace/calendar",

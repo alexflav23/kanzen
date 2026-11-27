@@ -1,7 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
 import { useEffect, useMemo, useState } from "react";
 import { colors, radius } from "../styles/tokens.stylex";
-import { PERSONAS, type Persona } from "../services/auth";
+import { getMe, PERSONAS, type Persona } from "../services/auth";
 import {
   buildHostedAuthorizeUrl,
   cognitoEnabled,
@@ -16,6 +16,8 @@ import { createTenant, slugify } from "../services/tenants";
 import { KanzenCrestBadge } from "../components/KanzenCrestBadge";
 import { ThemeQuickBar } from "../components/ThemePicker";
 import { Pill } from "../components/Pill";
+import { FederatedPromptModal, type FederatedModalConfig } from "./FederatedPromptModal";
+import { AppleMark, GoogleMark, SsoKeyMark } from "./ProviderIcons";
 
 const HOSTED_UI_URL = import.meta.env.VITE_COGNITO_HOSTED_URL as string | undefined;
 const AUTH_MODE_KEY = "kanzen.authMode";
@@ -33,7 +35,7 @@ const styles = stylex.create({
   },
   themeCorner: { position: "fixed", top: "18px", right: "20px", zIndex: 10 },
   card: {
-    width: "min(420px, 100%)",
+    width: "min(430px, 100%)",
     border: `1px solid ${colors.line}`,
     borderRadius: radius.lg,
     backgroundColor: colors.bgElev,
@@ -49,7 +51,78 @@ const styles = stylex.create({
     marginBottom: "4px",
   },
   brand: { display: "flex", alignItems: "center", gap: "10px", fontWeight: 600, fontSize: "17px" },
-  sub: { color: colors.ink3, fontSize: "13px", margin: "8px 0 20px", lineHeight: 1.45 },
+  sub: { color: colors.ink3, fontSize: "13px", margin: "8px 0 18px", lineHeight: 1.45 },
+  ssoStack: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "8px",
+    marginBottom: "14px",
+  },
+  ssoRow2: {
+    display: "grid",
+    gridTemplateColumns: "1fr 1fr",
+    gap: "8px",
+  },
+  ssoBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: "8px",
+    width: "100%",
+    boxSizing: "border-box",
+    padding: "10px 12px",
+    borderRadius: radius.md,
+    border: `1px solid ${colors.line}`,
+    backgroundColor: colors.bg,
+    color: colors.ink,
+    fontSize: "13.5px",
+    fontWeight: 600,
+    textAlign: "center",
+    textDecoration: "none",
+    cursor: "pointer",
+    ":hover": {
+      borderColor: colors.lineStrong,
+    },
+    ":disabled": {
+      opacity: 0.55,
+      cursor: "not-allowed",
+    },
+  },
+  ssoSubBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: "7px",
+    width: "100%",
+    boxSizing: "border-box",
+    padding: "8px 12px",
+    borderRadius: radius.md,
+    border: `1px solid ${colors.line}`,
+    backgroundColor: "transparent",
+    color: colors.ink2,
+    fontSize: "12.5px",
+    fontWeight: 500,
+    cursor: "pointer",
+    ":hover": {
+      borderColor: colors.lineStrong,
+      color: colors.ink,
+    },
+  },
+  divider: {
+    display: "flex",
+    alignItems: "center",
+    gap: "10px",
+    margin: "14px 0",
+    color: colors.ink3,
+    fontSize: "11px",
+    textTransform: "uppercase",
+    letterSpacing: "0.08em",
+  },
+  dividerLine: {
+    flex: 1,
+    height: "1px",
+    backgroundColor: colors.line,
+  },
   field: { marginBottom: "12px" },
   label: { display: "block", fontSize: "12px", color: colors.ink3, marginBottom: "5px", fontWeight: 500 },
   input: {
@@ -80,21 +153,6 @@ const styles = stylex.create({
     cursor: "pointer",
     ":disabled": { opacity: 0.55, cursor: "not-allowed" },
   },
-  ssoBtn: {
-    display: "block",
-    width: "100%",
-    boxSizing: "border-box",
-    padding: "10px 14px",
-    marginTop: "8px",
-    borderRadius: radius.md,
-    border: `1px solid ${colors.line}`,
-    backgroundColor: colors.bg,
-    color: colors.ink,
-    fontSize: "13.5px",
-    fontWeight: 500,
-    textAlign: "center",
-    textDecoration: "none",
-  },
   err: {
     marginTop: "12px",
     fontSize: "12.5px",
@@ -120,7 +178,6 @@ const styles = stylex.create({
     fontWeight: 600,
     padding: 0,
   },
-  // Separated Demo Mode box
   demoBox: {
     marginTop: "18px",
     padding: "14px",
@@ -175,11 +232,11 @@ const styles = stylex.create({
 const DEMO_EMAILS = new Set(PERSONAS.map((p) => p.email.toLowerCase()));
 
 /**
- * Unified Cognito-first sign-in + F46 workspace creation + isolated Demo Mode.
- * - Real sign-in uses AWS Cognito SRP (+ TOTP MFA / first-login password setup / optional Hosted SSO) when a pool is configured,
- *   or resolves an existing real workspace account in local dev.
- * - "Create a workspace" (POST /api/tenants) provisions a brand-new, empty, tenant-isolated household in PostgreSQL.
- * - "Demo mode" keeps the seeded sample personas (Flavian / Lorna / Marcia / Siti) strictly isolated in the demo tenant.
+ * Unified Cognito-first sign-in + Federated SSO (Google / Apple / OIDC / SAML) + F46 workspace creation + isolated Demo Mode.
+ * - Supports multi-login identities per Kanzen user: once Google, Apple, or enterprise SSO is linked to an account,
+ *   signing in with any linked provider resolves to that user's workspace & role.
+ * - Creating a workspace (`POST /api/tenants`) launches directly into `/onboard` so the founder can connect sign-in
+ *   methods, add properties, and invite workspace members.
  */
 export function DevLogin() {
   const { signIn, setToken } = useAuth();
@@ -193,6 +250,7 @@ export function DevLogin() {
   const [step, setStep] = useState<"credentials" | "mfa" | "newPassword">("credentials");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fedModal, setFedModal] = useState<FederatedModalConfig | null>(null);
 
   // Real sign-in state
   const [email, setEmail] = useState("");
@@ -207,12 +265,12 @@ export function DevLogin() {
   const [adminEmail, setAdminEmail] = useState("");
   const slug = useMemo(() => slugify(workspace), [workspace]);
 
-  // Handle Cognito Hosted UI OAuth2 PKCE authorization code (`?code=`) or hash token return
+  // Legacy fallback for hash/code tokens if landing directly on `/` instead of `/auth/callback`
   useEffect(() => {
     if (typeof window === "undefined") return;
     const searchParams = new URLSearchParams(window.location.search);
     const authCode = searchParams.get("code");
-    if (authCode && cognitoHostedEnabled) {
+    if (authCode && cognitoHostedEnabled && window.location.pathname !== "/auth/callback") {
       setBusy("sso");
       window.history.replaceState({}, "", "/");
       void exchangeHostedAuthCode(authCode).then((idToken) => {
@@ -233,9 +291,35 @@ export function DevLogin() {
     }
   }, [setToken]);
 
-  const startHostedSso = async (provider?: "Google" | "SignInWithApple") => {
-    const url = await buildHostedAuthorizeUrl(provider);
-    if (url) window.location.assign(url);
+  const startFederatedSignIn = async (provider: "Google" | "SignInWithApple" | "SSO") => {
+    setError(null);
+    if (cognitoHostedEnabled && provider !== "SSO") {
+      const url = await buildHostedAuthorizeUrl(provider, { mode: "signin", returnTo: "/" });
+      if (url) {
+        window.location.assign(url);
+        return;
+      }
+    }
+    if (HOSTED_UI_URL && provider !== "SSO") {
+      window.location.assign(HOSTED_UI_URL);
+      return;
+    }
+    setFedModal({ initialProvider: provider, mode: "signin", defaultEmail: email.trim() || undefined });
+  };
+
+  const handleLocalFederatedSignIn = async (idToken: string) => {
+    try {
+      await getMe(idToken);
+      setFedModal(null);
+      setToken?.(idToken);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        throw new Error(
+          "No Kanzen workspace account is linked to that login yet. Sign in with your workspace email first and connect it under Account, accept an invite link, or create a workspace.",
+        );
+      }
+      throw err;
+    }
   };
 
   const handleCognitoStep = (s: SignInStep) => {
@@ -272,7 +356,6 @@ export function DevLogin() {
       return;
     }
 
-    // Local environment without Cognito pool vars yet: allow signing into any real non-demo workspace user created in Postgres
     if (DEMO_EMAILS.has(cleanEmail)) {
       setError("That address belongs to the sample household — pick it in Demo Mode below, or create a real workspace.");
       setBusy(null);
@@ -284,7 +367,7 @@ export function DevLogin() {
       setError(
         err instanceof ApiError
           ? err.detail
-          : "No active workspace found for that email — create a workspace first or configure AWS Cognito.",
+          : "No active workspace found for that email — create a workspace first or sign in with a linked Google / Apple account.",
       );
       setBusy(null);
     }
@@ -320,6 +403,9 @@ export function DevLogin() {
         principal: { name: adminName.trim(), email: adminEmail.trim() },
       });
       if (!cognitoEnabled) {
+        if (typeof window !== "undefined") {
+          window.history.pushState({}, "", "/onboard");
+        }
         await signIn({ name: adminName.trim(), email: adminEmail.trim(), role: "principal" });
       } else {
         setMode("signin");
@@ -358,8 +444,50 @@ export function DevLogin() {
             {step === "credentials" && (
               <>
                 <div {...stylex.props(styles.sub)}>
-                  Sign in to your household workspace{cognitoEnabled ? " with AWS Cognito." : "."}
+                  Sign in with Google, Apple, SSO, or your household workspace email.
                 </div>
+
+                <div {...stylex.props(styles.ssoStack)}>
+                  <div {...stylex.props(styles.ssoRow2)}>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void startFederatedSignIn("Google")}
+                      {...stylex.props(styles.ssoBtn)}
+                      data-testid="sso-google"
+                    >
+                      <GoogleMark size={16} />
+                      <span>Google</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void startFederatedSignIn("SignInWithApple")}
+                      {...stylex.props(styles.ssoBtn)}
+                      data-testid="sso-apple"
+                    >
+                      <AppleMark size={16} />
+                      <span>Apple</span>
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void startFederatedSignIn("SSO")}
+                    {...stylex.props(styles.ssoSubBtn)}
+                    data-testid="sso-enterprise"
+                  >
+                    <SsoKeyMark size={14} />
+                    <span>Continue with enterprise SSO (OIDC / SAML)</span>
+                  </button>
+                </div>
+
+                <div {...stylex.props(styles.divider)}>
+                  <span {...stylex.props(styles.dividerLine)} />
+                  <span>or workspace email</span>
+                  <span {...stylex.props(styles.dividerLine)} />
+                </div>
+
                 <form onSubmit={onRealSignIn} data-testid="real-signin-form">
                   <div {...stylex.props(styles.field)}>
                     <label htmlFor="si-email" {...stylex.props(styles.label)}>Work or household email</label>
@@ -394,20 +522,6 @@ export function DevLogin() {
                   >
                     {busy === "signin" ? "Signing in…" : cognitoEnabled ? "Sign in" : "Continue with workspace email"}
                   </button>
-                  {cognitoHostedEnabled ? (
-                    <>
-                      <button type="button" onClick={() => void startHostedSso("Google")} {...stylex.props(styles.ssoBtn)} data-testid="sso-google">
-                        Continue with Google Workspace
-                      </button>
-                      <button type="button" onClick={() => void startHostedSso("SignInWithApple")} {...stylex.props(styles.ssoBtn)} data-testid="sso-apple">
-                        Sign in with Apple
-                      </button>
-                    </>
-                  ) : HOSTED_UI_URL ? (
-                    <a href={HOSTED_UI_URL} {...stylex.props(styles.ssoBtn)}>
-                      Continue with Google / Apple SSO
-                    </a>
-                  ) : null}
                 </form>
               </>
             )}
@@ -510,7 +624,7 @@ export function DevLogin() {
         ) : (
           <>
             <div {...stylex.props(styles.sub)}>
-              Create a clean, isolated household workspace in PostgreSQL (zero sample rows).
+              Create a clean, isolated household workspace and launch guided onboarding (link Google/Apple logins, add properties, and invite your team).
             </div>
             <form onSubmit={onSignup} data-testid="signup-form">
               <div {...stylex.props(styles.field)}>
@@ -558,7 +672,7 @@ export function DevLogin() {
                 {...stylex.props(styles.submit)}
                 data-testid="signup-submit"
               >
-                {busy === "signup" ? "Creating…" : "Create workspace"}
+                {busy === "signup" ? "Creating…" : "Create workspace & start onboarding"}
               </button>
             </form>
             {error && (
@@ -583,6 +697,16 @@ export function DevLogin() {
           </>
         )}
       </div>
+
+      {fedModal && (
+        <FederatedPromptModal
+          config={fedModal}
+          onClose={() => setFedModal(null)}
+          onTokenMinted={async (idToken) => {
+            await handleLocalFederatedSignIn(idToken);
+          }}
+        />
+      )}
     </div>
   );
 }

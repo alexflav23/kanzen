@@ -3,9 +3,10 @@ package com.kanzen.api
 import cats.effect.IO
 import cats.syntax.all._
 import com.kanzen.audit.MutationBoundary
-import com.kanzen.auth.{Auth, Principal}
+import com.kanzen.auth.{Auth, JwtVerifier, Principal}
 import com.kanzen.authz.{Authz, Level, PermissionRepo}
 import com.kanzen.docs.DocumentRepo
+import com.kanzen.identity.{LoginIdentityRow, UserRepo}
 import com.kanzen.profile.ColourPalette
 import com.kanzen.property.PropertyRepo
 import com.kanzen.s3.ObjectStore
@@ -22,10 +23,12 @@ import sttp.tapir.generic.auto._
 import sttp.tapir.json.circe._
 import sttp.tapir.server.ServerEndpoint
 
+import java.time.Instant
 import java.util.UUID
 
-/** Phase 0 / F01-F02 / Issue #35 — `GET /api/me` + profile colour & photo lifecycle (`PATCH` + `DELETE /api/me/photo`),
-  * obeying effective-principal document visibility and degrading cleanly to `photoUrl = None` when missing/deleted.
+/** Phase 0 / F01-F02 / Issues #11 & #35 — `GET /api/me`, profile colour & photo lifecycle, and self-service multi-login
+  * identity management (`GET /api/me/identities`, `POST /api/me/identities/link`, `DELETE /api/me/identities/{id}`)
+  * accessible to every authenticated workspace user (Principal, Manager, Staff).
   */
 object Me {
   private val PHOTO_TTL = 3600
@@ -50,6 +53,78 @@ object Me {
   final case class ColourReq(colour: String)
   final case class PhotoReq(documentId: Option[UUID])
   final case class OkResult(ok: Boolean)
+
+  // ── Multi-login self-service DTOs ─────────────────────────────────────────────────────────────
+  final case class IdentityView(
+      id: UUID,
+      provider: String,
+      providerLabel: String,
+      emailAtLink: Option[String],
+      displayLabel: Option[String],
+      emailVerified: Boolean,
+      createdAt: Instant,
+      lastUsedAt: Option[Instant],
+      isCurrent: Boolean
+  )
+  final case class AvailableProviderDto(
+      id: String,
+      cognitoName: String,
+      label: String,
+      kind: String
+  )
+  final case class IdentitiesResp(
+      identities: List[IdentityView],
+      availableProviders: List[AvailableProviderDto],
+      canUnlink: Boolean
+  )
+  final case class LinkIdentityReq(idToken: String, displayLabel: Option[String] = None)
+
+  private val builtInProviders: List[AvailableProviderDto] = List(
+    AvailableProviderDto("google", "Google", "Google", "oauth"),
+    AvailableProviderDto("apple", "SignInWithApple", "Apple", "oauth"),
+    AvailableProviderDto("oidc:microsoft", "Microsoft", "Microsoft Entra ID", "oidc"),
+    AvailableProviderDto("oidc:okta", "Okta", "Okta SSO", "oidc")
+  )
+
+  /** Combines built-in Cognito providers with any custom OIDC/SAML IdPs configured in `KANZEN_COGNITO_IDPS` (format:
+    * `ProviderName:oidc:Display Label,OtherIdP:saml:Enterprise SAML`).
+    */
+  def configuredProviders(rawEnv: Option[String] = sys.env.get("KANZEN_COGNITO_IDPS")): List[AvailableProviderDto] = {
+    val extra = rawEnv
+      .getOrElse("")
+      .split(',')
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .flatMap { entry =>
+        entry.split(":", 3) match {
+          case Array(cogName, kind, label) if cogName.trim.nonEmpty =>
+            val k = kind.trim.toLowerCase
+            val norm = JwtVerifier.normalizeProvider(cogName.trim, Some(k))
+            Some(AvailableProviderDto(norm, cogName.trim, label.trim, k))
+          case Array(cogName) if cogName.trim.nonEmpty =>
+            val norm = JwtVerifier.normalizeProvider(cogName.trim, Some("oidc"))
+            Some(AvailableProviderDto(norm, cogName.trim, cogName.trim, "oidc"))
+          case _ => None
+        }
+      }
+      .toList
+    (builtInProviders ++ extra).foldLeft(List.empty[AvailableProviderDto]) { (acc, item) =>
+      if (acc.exists(_.id == item.id)) acc else acc :+ item
+    }
+  }
+
+  private def toIdentityView(row: LoginIdentityRow, currentSub: String): IdentityView =
+    IdentityView(
+      id = row.id,
+      provider = row.provider,
+      providerLabel = JwtVerifier.providerLabel(row.provider),
+      emailAtLink = row.emailAtLink,
+      displayLabel = row.displayLabel,
+      emailVerified = row.emailVerified,
+      createdAt = row.createdAt,
+      lastUsedAt = row.lastUsedAt,
+      isCurrent = row.cognitoSub == currentSub || row.providerSubject.contains(currentSub)
+    )
 
   val endpoint: Endpoint[String, Unit, (StatusCode, ApiError), MeResponse, Any] =
     sttp.tapir.endpoint.get
@@ -84,6 +159,31 @@ object Me {
       .errorOut(statusCode.and(jsonBody[ApiError]))
       .out(jsonBody[OkResult])
       .summary("Remove your profile avatar photo (retains immutable document original)")
+
+  val identitiesEndpoint: Endpoint[String, Unit, (StatusCode, ApiError), IdentitiesResp, Any] =
+    sttp.tapir.endpoint.get
+      .in("api" / "me" / "identities")
+      .securityIn(auth.bearer[String]())
+      .errorOut(statusCode.and(jsonBody[ApiError]))
+      .out(jsonBody[IdentitiesResp])
+      .summary("List sign-in identities linked to your account and available Cognito providers")
+
+  val linkIdentityEndpoint: Endpoint[String, LinkIdentityReq, (StatusCode, ApiError), IdentityView, Any] =
+    sttp.tapir.endpoint.post
+      .in("api" / "me" / "identities" / "link")
+      .securityIn(auth.bearer[String]())
+      .in(jsonBody[LinkIdentityReq])
+      .errorOut(statusCode.and(jsonBody[ApiError]))
+      .out(jsonBody[IdentityView])
+      .summary("Link an additional Cognito / Google / Apple / OIDC / SAML identity token to your account")
+
+  val unlinkIdentityEndpoint: Endpoint[String, UUID, (StatusCode, ApiError), OkResult, Any] =
+    sttp.tapir.endpoint.delete
+      .in("api" / "me" / "identities" / path[UUID]("id"))
+      .securityIn(auth.bearer[String]())
+      .errorOut(statusCode.and(jsonBody[ApiError]))
+      .out(jsonBody[OkResult])
+      .summary("Remove a linked sign-in identity (prevents removing your last remaining sign-in method)")
 
   def getMe(xa: Transactor[IO], p: Principal, store: Option[ObjectStore] = None): IO[Out[MeResponse]] = {
     val tx = for {
@@ -130,6 +230,139 @@ object Me {
         }
     }
   }
+
+  def getIdentities(xa: Transactor[IO], p: Principal): IO[Out[IdentitiesResp]] =
+    UserRepo
+      .listIdentitiesForUser(p.userId, p.tenantId)
+      .transact(xa)
+      .map { rows =>
+        val views = rows.map(r => toIdentityView(r, p.subject))
+        Right(
+          IdentitiesResp(
+            identities = views,
+            availableProviders = configuredProviders(),
+            canUnlink = views.size > 1
+          )
+        ): Out[IdentitiesResp]
+      }
+
+  def linkIdentity(a: Auth, xa: Transactor[IO], p: Principal, req: LinkIdentityReq): IO[Out[IdentityView]] =
+    if (p.impersonatedBy.isDefined)
+      IO.pure(
+        Left(
+          (
+            StatusCode.Forbidden,
+            ApiError(403, "impersonation_forbidden", "Cannot modify sign-in identities while impersonating a user.")
+          )
+        )
+      )
+    else
+      JwtVerifier.verify(req.idToken.trim, a.jwks, a.issuer, a.audience).flatMap {
+        case Left(err) =>
+          IO.pure(
+            Left((StatusCode.BadRequest, ApiError(400, "invalid_identity_token", s"Invalid identity token: $err")))
+          )
+        case Right(claims) if claims.subject.trim.isEmpty =>
+          IO.pure(
+            Left((StatusCode.BadRequest, ApiError(400, "invalid_identity_token", "Identity token has no subject.")))
+          )
+        case Right(claims) =>
+          val cleanLabel = req.displayLabel.map(_.trim).filter(_.nonEmpty)
+          val tx: ConnectionIO[Out[IdentityView]] =
+            UserRepo.findIdentityOwner(claims.provider, claims.subject, claims.providerSubject).flatMap {
+              case Some((_, otherUser)) if otherUser.id != p.userId =>
+                MutationBoundary.deny[ApiError, IdentityView](
+                  p,
+                  "me.identity.link",
+                  "login_identity",
+                  None,
+                  Json.obj(
+                    "provider" -> claims.provider.asJson,
+                    "emailAtLink" -> claims.email.asJson,
+                    "reason" -> "already_linked_to_other_user".asJson
+                  ),
+                  (
+                    StatusCode.Conflict,
+                    ApiError(
+                      409,
+                      "identity_already_linked",
+                      "That sign-in account is already linked to another Kanzen user."
+                    )
+                  )
+                )
+              case _ =>
+                MutationBoundary
+                  .auditedResult(p, "me.identity.link", "login_identity")(
+                    UserRepo.upsertIdentityForUser(
+                      userId = p.userId,
+                      tenantId = p.tenantId,
+                      provider = claims.provider,
+                      cognitoSub = claims.subject,
+                      emailAtLink = claims.email,
+                      providerSubject = claims.providerSubject,
+                      displayLabel = cleanLabel,
+                      emailVerified = claims.emailVerified
+                    )
+                  )(
+                    targetIdOf = r => Some(r.id),
+                    detailOf = r =>
+                      Json.obj(
+                        "provider" -> r.provider.asJson,
+                        "emailAtLink" -> r.emailAtLink.asJson,
+                        "displayLabel" -> r.displayLabel.asJson
+                      )
+                  )
+                  .map(r => Right(toIdentityView(r, p.subject)): Out[IdentityView])
+            }
+          tx.transact(xa)
+      }
+
+  def unlinkIdentity(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[OkResult]] =
+    if (p.impersonatedBy.isDefined)
+      IO.pure(
+        Left(
+          (
+            StatusCode.Forbidden,
+            ApiError(403, "impersonation_forbidden", "Cannot modify sign-in identities while impersonating a user.")
+          )
+        )
+      )
+    else {
+      val tx: ConnectionIO[Out[OkResult]] = for {
+        targetOpt <- UserRepo.findIdentityForUser(id, p.userId, p.tenantId)
+        total <- UserRepo.countIdentitiesForUser(p.userId, p.tenantId)
+        res <- targetOpt match {
+          case None =>
+            (Left((StatusCode.NotFound, ApiError(404, "not_found", "Sign-in identity not found."))): Out[OkResult])
+              .pure[ConnectionIO]
+          case Some(_) if total <= 1L =>
+            (Left(
+              (
+                StatusCode.Conflict,
+                ApiError(
+                  409,
+                  "last_identity",
+                  "You cannot remove your last remaining sign-in method. Link another login first."
+                )
+              )
+            ): Out[OkResult]).pure[ConnectionIO]
+          case Some(target) =>
+            MutationBoundary
+              .audited(
+                p,
+                "me.identity.unlink",
+                "login_identity",
+                Some(target.id),
+                Json.obj(
+                  "provider" -> target.provider.asJson,
+                  "emailAtLink" -> target.emailAtLink.asJson
+                )
+              )(UserRepo.deleteIdentityForUser(target.id, p.userId, p.tenantId).as(OkResult(true)))
+              .map(Right(_): Out[OkResult])
+        }
+      } yield res
+      tx.transact(xa)
+    }
 
   def setPhoto(xa: Transactor[IO], p: Principal, r: PhotoReq): IO[Out[Unit]] = {
     val tx: ConnectionIO[Out[Unit]] = r.documentId match {
@@ -218,5 +451,26 @@ object Me {
       .serverSecurityLogic(a.securityLogic)
       .serverLogic(p => (_: Unit) => deletePhoto(xa, p))
 
-  val endpoints: List[AnyEndpoint] = List(endpoint, colourEndpoint, photoEndpoint, deletePhotoEndpoint)
+  def identitiesServerEndpoints(a: Auth, xa: Transactor[IO]): List[ServerEndpoint[Any, IO]] =
+    List(
+      identitiesEndpoint
+        .serverSecurityLogic(a.securityLogic)
+        .serverLogic(p => (_: Unit) => getIdentities(xa, p)),
+      linkIdentityEndpoint
+        .serverSecurityLogic(a.securityLogic)
+        .serverLogic(p => (r: LinkIdentityReq) => linkIdentity(a, xa, p, r)),
+      unlinkIdentityEndpoint
+        .serverSecurityLogic(a.securityLogic)
+        .serverLogic(p => (id: UUID) => unlinkIdentity(xa, p, id))
+    )
+
+  val endpoints: List[AnyEndpoint] = List(
+    endpoint,
+    colourEndpoint,
+    photoEndpoint,
+    deletePhotoEndpoint,
+    identitiesEndpoint,
+    linkIdentityEndpoint,
+    unlinkIdentityEndpoint
+  )
 }

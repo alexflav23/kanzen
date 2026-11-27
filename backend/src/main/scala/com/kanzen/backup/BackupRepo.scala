@@ -34,6 +34,7 @@ object BackupRepo {
     "asset_completeness_cache" -> "Derived per-asset completeness score cache invalidated by triggers and recomputed on demand",
     "quality_scan_runs" -> "Operational data-quality scan execution telemetry",
     "login_identities" -> "IdP subject bindings re-linked automatically on Cognito sign-in (#11)",
+    "workspace_invites" -> "Ephemeral capability-token invite links; invited users, roles, and scopes are preserved in users/user_roles/user_property_scopes (#11)",
     "device_tokens" -> "Ephemeral per-device APNs/FCM push tokens re-registered by active mobile clients",
     "notifications" -> "Operational fanout inbox derived from event_outbox",
     "deferred_notifications" -> "Transient operational quiet-hours deferral queue; drained once quiet window ends"
