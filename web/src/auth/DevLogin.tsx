@@ -1,7 +1,7 @@
 import * as stylex from "@stylexjs/stylex";
 import { useEffect, useMemo, useState } from "react";
 import { colors, radius } from "../styles/tokens.stylex";
-import { getMe, PERSONAS, type Persona } from "../services/auth";
+import { PERSONAS, type Persona } from "../services/auth";
 import {
   buildHostedAuthorizeUrl,
   cognitoEnabled,
@@ -16,7 +16,6 @@ import { createTenant, slugify } from "../services/tenants";
 import { KanzenCrestBadge } from "../components/KanzenCrestBadge";
 import { ThemeQuickBar } from "../components/ThemePicker";
 import { Pill } from "../components/Pill";
-import { FederatedPromptModal, type FederatedModalConfig } from "./FederatedPromptModal";
 import { AppleMark, GoogleMark, SsoKeyMark } from "./ProviderIcons";
 
 const HOSTED_UI_URL = import.meta.env.VITE_COGNITO_HOSTED_URL as string | undefined;
@@ -232,11 +231,10 @@ const styles = stylex.create({
 const DEMO_EMAILS = new Set(PERSONAS.map((p) => p.email.toLowerCase()));
 
 /**
- * Unified Cognito-first sign-in + Federated SSO (Google / Apple / OIDC / SAML) + F46 workspace creation + isolated Demo Mode.
- * - Supports multi-login identities per Kanzen user: once Google, Apple, or enterprise SSO is linked to an account,
- *   signing in with any linked provider resolves to that user's workspace & role.
- * - Creating a workspace (`POST /api/tenants`) launches directly into `/onboard` so the founder can connect sign-in
- *   methods, add properties, and invite workspace members.
+ * Unified Cognito-first sign-in + Federated OAuth2 PKCE redirect (Google Account Chooser / Apple / OIDC / SAML)
+ * + F46 workspace creation + isolated Demo Mode.
+ * Clicking Google, Apple, or SSO redirects the browser immediately via OAuth2 PKCE (`prompt=select_account`) —
+ * never prompting for an email inside Kanzen.
  */
 export function DevLogin() {
   const { signIn, setToken } = useAuth();
@@ -250,7 +248,6 @@ export function DevLogin() {
   const [step, setStep] = useState<"credentials" | "mfa" | "newPassword">("credentials");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [fedModal, setFedModal] = useState<FederatedModalConfig | null>(null);
 
   // Real sign-in state
   const [email, setEmail] = useState("");
@@ -293,33 +290,18 @@ export function DevLogin() {
 
   const startFederatedSignIn = async (provider: "Google" | "SignInWithApple" | "SSO") => {
     setError(null);
-    if (cognitoHostedEnabled && provider !== "SSO") {
-      const url = await buildHostedAuthorizeUrl(provider, { mode: "signin", returnTo: "/" });
-      if (url) {
-        window.location.assign(url);
-        return;
-      }
+    setBusy(`sso:${provider}`);
+    const url = await buildHostedAuthorizeUrl(provider, { mode: "signin", returnTo: "/" });
+    if (url) {
+      window.location.assign(url);
+      return;
     }
-    if (HOSTED_UI_URL && provider !== "SSO") {
+    if (HOSTED_UI_URL) {
       window.location.assign(HOSTED_UI_URL);
       return;
     }
-    setFedModal({ initialProvider: provider, mode: "signin", defaultEmail: email.trim() || undefined });
-  };
-
-  const handleLocalFederatedSignIn = async (idToken: string) => {
-    try {
-      await getMe(idToken);
-      setFedModal(null);
-      setToken?.(idToken);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        throw new Error(
-          "No Kanzen workspace account is linked to that login yet. Sign in with your workspace email first and connect it under Account, accept an invite link, or create a workspace.",
-        );
-      }
-      throw err;
-    }
+    setBusy(null);
+    setError("Cognito Hosted UI domain is not configured yet (set VITE_COGNITO_HOSTED_DOMAIN).");
   };
 
   const handleCognitoStep = (s: SignInStep) => {
@@ -367,7 +349,7 @@ export function DevLogin() {
       setError(
         err instanceof ApiError
           ? err.detail
-          : "No active workspace found for that email — create a workspace first or sign in with a linked Google / Apple account.",
+          : "No active workspace found for that email — create a workspace first or sign in with Google / Apple.",
       );
       setBusy(null);
     }
@@ -697,16 +679,6 @@ export function DevLogin() {
           </>
         )}
       </div>
-
-      {fedModal && (
-        <FederatedPromptModal
-          config={fedModal}
-          onClose={() => setFedModal(null)}
-          onTokenMinted={async (idToken) => {
-            await handleLocalFederatedSignIn(idToken);
-          }}
-        />
-      )}
     </div>
   );
 }

@@ -37,11 +37,15 @@ object Api {
     val calSync: com.kanzen.calendar.CalendarSync =
       if (dev.isDefined) new com.kanzen.calendar.StubCalendarSync(wsAuth)
       else new com.kanzen.calendar.HttpCalendarSync(xa, wsAuth)
-    val devEps = dev.map(Dev.serverEndpoint).toList ++ dev.map(_ => Dev.outboxServerEndpoint(xa)).toList
+    val devEps =
+      dev.map(Dev.serverEndpoint).toList ++
+        dev.map(_ => Dev.outboxServerEndpoint(xa)).toList ++
+        dev.toList.flatMap(d => Dev.oauthServerEndpoints(d, xa))
     val public = interp.toRoutes(
       Blobs.serverEndpoints(store, blobSecret, Some(xa)) ++ Tenants.publicServerEndpoints(xa, mailer, blobSecret)
         ++ WorkspaceUsers.publicServerEndpoints(auth, xa, dev)
         ++ Calendar.publicServerEndpoints(xa, blobSecret)
+        ++ devEps
     )
     val secured = interp.toRoutes(
       List(
@@ -83,7 +87,7 @@ object Api {
         ++ Groups.serverEndpoints(auth, xa) ++ Brands.serverEndpoints(auth, xa)
         ++ Tenants.securedServerEndpoints(auth, xa) ++ Chat.serverEndpoints(auth, xa, Some(store))
         ++ SystemStatus.serverEndpoints(auth, xa, cfg, dev.isDefined)
-        ++ Workspace.serverEndpoints(auth, xa, wsAuth, Some(calSync), wsSecret) ++ devEps
+        ++ Workspace.serverEndpoints(auth, xa, wsAuth, Some(calSync), wsSecret)
     )
     val swagger = List(
       Health.endpoint

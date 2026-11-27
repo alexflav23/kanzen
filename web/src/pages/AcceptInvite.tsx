@@ -7,17 +7,12 @@ import { KanzenCrestBadge } from "../components/KanzenCrestBadge";
 import { ThemeQuickBar } from "../components/ThemePicker";
 import { Mail } from "../components/icons";
 import { useAuth } from "../state/AuthContext";
-import {
-  buildHostedAuthorizeUrl,
-  cognitoEnabled,
-  cognitoHostedEnabled,
-} from "../services/cognito";
+import { buildHostedAuthorizeUrl, cognitoEnabled } from "../services/cognito";
 import {
   acceptWorkspaceInvite,
   previewWorkspaceInvite,
 } from "../services/workspaceUsers";
 import { ApiError } from "../services/http";
-import { FederatedPromptModal, type FederatedModalConfig } from "../auth/FederatedPromptModal";
 import { AppleMark, GoogleMark, SsoKeyMark } from "../auth/ProviderIcons";
 
 const styles = stylex.create({
@@ -32,11 +27,11 @@ const styles = stylex.create({
   },
   themeCorner: { position: "fixed", top: "18px", right: "20px", zIndex: 10 },
   card: {
-    width: "min(450px, 100%)",
+    width: "min(460px, 100%)",
     backgroundColor: colors.bgElev,
     border: `1px solid ${colors.line}`,
     borderRadius: radius.lg,
-    padding: "34px 30px",
+    padding: "36px 32px",
     boxShadow: colors.shadow2,
     boxSizing: "border-box",
   },
@@ -55,20 +50,20 @@ const styles = stylex.create({
     fontSize: "17px",
   },
   title: {
-    fontSize: "22px",
+    fontSize: "24px",
     fontWeight: 600,
-    letterSpacing: "-0.015em",
+    letterSpacing: "-0.02em",
     color: colors.ink,
     marginBottom: "6px",
   },
   body: {
-    fontSize: "13.5px",
+    fontSize: "14px",
     color: colors.ink3,
     lineHeight: 1.5,
     marginBottom: "18px",
   },
   inviteMeta: {
-    padding: "12px 14px",
+    padding: "13px 15px",
     borderRadius: radius.md,
     backgroundColor: colors.bgSunken,
     border: `1px solid ${colors.line}`,
@@ -76,7 +71,7 @@ const styles = stylex.create({
     fontSize: "13px",
     display: "flex",
     flexDirection: "column",
-    gap: "6px",
+    gap: "7px",
   },
   metaLine: {
     display: "flex",
@@ -89,20 +84,21 @@ const styles = stylex.create({
   field: { marginBottom: "16px" },
   label: {
     display: "block",
-    fontSize: "12px",
+    fontSize: "12.5px",
     color: colors.ink3,
-    marginBottom: "5px",
+    marginBottom: "6px",
     fontWeight: 500,
   },
   input: {
     width: "100%",
     boxSizing: "border-box",
-    padding: "10px 12px",
+    height: "48px",
+    padding: "0 14px",
     borderRadius: radius.md,
     border: `1px solid ${colors.line}`,
     backgroundColor: colors.bg,
     color: colors.ink,
-    fontSize: "14px",
+    fontSize: "15px",
     outline: "none",
     ":focus": { borderColor: colors.accent },
   },
@@ -115,14 +111,15 @@ const styles = stylex.create({
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    gap: "9px",
+    gap: "10px",
     width: "100%",
-    padding: "11px 14px",
+    height: "48px",
+    padding: "0 16px",
     borderRadius: radius.md,
     border: `1px solid ${colors.line}`,
     backgroundColor: colors.bg,
     color: colors.ink,
-    fontSize: "13.5px",
+    fontSize: "14px",
     fontWeight: 600,
     cursor: "pointer",
     ":hover": {
@@ -139,12 +136,13 @@ const styles = stylex.create({
     justifyContent: "center",
     gap: "9px",
     width: "100%",
-    padding: "11px 14px",
+    height: "48px",
+    padding: "0 16px",
     borderRadius: radius.md,
     border: 0,
     backgroundColor: colors.accent,
     color: colors.accentInk,
-    fontSize: "13.5px",
+    fontSize: "14px",
     fontWeight: 600,
     cursor: "pointer",
     textDecoration: "none",
@@ -172,8 +170,8 @@ const styles = stylex.create({
 
 /**
  * `/accept-invite?token=...` — Public workspace invitation landing & initial login binding flow.
- * Allows an invited person to join their household/workspace with Google, Apple, SSO, or workspace email,
- * then lands them on `/account?welcome=1` so they can configure additional sign-in providers anytime.
+ * Clicking Google, Apple, or SSO redirects straight to the OAuth2 Account Chooser (`prompt=select_account`),
+ * exchanges the code on `/auth/callback`, activates the member, and lands on `/account?welcome=1`.
  */
 export function AcceptInvite() {
   const { setToken } = useAuth();
@@ -190,7 +188,6 @@ export function AcceptInvite() {
   const [displayName, setDisplayName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [modalCfg, setModalCfg] = useState<FederatedModalConfig | null>(null);
 
   useEffect(() => {
     if (previewQ.data && !displayName) {
@@ -200,34 +197,28 @@ export function AcceptInvite() {
 
   const startFederatedAccept = async (provider: "Google" | "SignInWithApple" | "SSO") => {
     setError(null);
-    if (cognitoHostedEnabled && provider !== "SSO") {
-      const url = await buildHostedAuthorizeUrl(provider, {
-        mode: "invite",
-        inviteToken: rawToken,
-        returnTo: "/account",
-      });
-      if (url) {
-        window.location.assign(url);
-        return;
-      }
-    }
-    setModalCfg({
-      initialProvider: provider,
+    setBusy(true);
+    const url = await buildHostedAuthorizeUrl(provider, {
       mode: "invite",
-      defaultEmail: previewQ.data?.email,
+      inviteToken: rawToken,
+      returnTo: "/account",
     });
+    if (url) {
+      window.location.assign(url);
+      return;
+    }
+    setBusy(false);
+    setError("Cognito Hosted UI domain is not configured yet.");
   };
 
-  const completeAcceptWithToken = async (idToken?: string) => {
+  const completeAcceptWithWorkspaceEmail = async () => {
     setBusy(true);
     setError(null);
     try {
       const res = await acceptWorkspaceInvite({
         token: rawToken,
         displayName: displayName.trim() || undefined,
-        idToken,
       });
-      setModalCfg(null);
       if (res.sessionToken) {
         window.history.replaceState({}, "", "/account?welcome=1");
         setToken(res.sessionToken);
@@ -237,7 +228,6 @@ export function AcceptInvite() {
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : "Could not accept this invitation.");
       setBusy(false);
-      throw err;
     }
   };
 
@@ -300,8 +290,8 @@ export function AcceptInvite() {
           <>
             <div {...stylex.props(styles.title)}>Join {inv.tenantName}</div>
             <div {...stylex.props(styles.body)}>
-              Choose how you'd like to sign in. You can attach additional logins (Google, Apple, or SSO) from your
-              Account page at any time.
+              Choose your sign-in provider to activate your workspace access. You can attach additional logins from your
+              Account page anytime.
             </div>
 
             <div {...stylex.props(styles.inviteMeta)}>
@@ -372,9 +362,7 @@ export function AcceptInvite() {
                   disabled={busy}
                   {...stylex.props(styles.primaryBtn)}
                   data-testid="accept-with-email"
-                  onClick={() => {
-                    void completeAcceptWithToken(undefined).catch(() => undefined);
-                  }}
+                  onClick={() => void completeAcceptWithWorkspaceEmail()}
                 >
                   <Mail size={15} />
                   <span>{busy ? "Joining workspace…" : `Accept with ${inv.email}`}</span>
@@ -389,22 +377,12 @@ export function AcceptInvite() {
             )}
 
             <div {...stylex.props(styles.hint)}>
-              Your Google or Apple login doesn't have to match <strong>{inv.email}</strong> — accepting binds whichever
-              account you choose directly to your workspace profile.
+              Clicking Google or Apple opens the provider's account chooser directly — your personal Gmail or Apple Hide
+              My Email will bind to <strong>{inv.email}</strong> automatically.
             </div>
           </>
         )}
       </div>
-
-      {modalCfg && (
-        <FederatedPromptModal
-          config={modalCfg}
-          onClose={() => setModalCfg(null)}
-          onTokenMinted={async (idToken) => {
-            await completeAcceptWithToken(idToken);
-          }}
-        />
-      )}
     </div>
   );
 }

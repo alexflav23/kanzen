@@ -4,9 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getMyIdentities = vi.fn();
-const linkMyIdentity = vi.fn();
 const unlinkMyIdentity = vi.fn();
-const devToken = vi.fn();
 const listWorkspaceUsers = vi.fn();
 const inviteWorkspaceUser = vi.fn();
 const previewWorkspaceInvite = vi.fn();
@@ -18,7 +16,14 @@ vi.mock("../state/AuthContext", () => ({
     token: "tok-1",
     role: "principal",
     impersonating: false,
-    me: { userId: "u1", name: "Flavian", email: "flavian@workspace.test", role: "principal", colour: "indigo", permissions: [] },
+    me: {
+      userId: "u1",
+      name: "Flavian",
+      email: "flavian@workspace.test",
+      role: "principal",
+      colour: "indigo",
+      permissions: [],
+    },
     persona: null,
     can: () => true,
     setToken,
@@ -26,17 +31,9 @@ vi.mock("../state/AuthContext", () => ({
   }),
 }));
 
-vi.mock("../services/auth", async (orig) => {
-  const actual = await orig<typeof import("../services/auth")>();
-  return {
-    ...actual,
-    devToken: (...args: unknown[]) => devToken(...args),
-  };
-});
-
 vi.mock("../services/identities", () => ({
   getMyIdentities: (...args: unknown[]) => getMyIdentities(...args),
-  linkMyIdentity: (...args: unknown[]) => linkMyIdentity(...args),
+  linkMyIdentity: vi.fn(),
   unlinkMyIdentity: (...args: unknown[]) => unlinkMyIdentity(...args),
 }));
 
@@ -57,7 +54,7 @@ import { SignInMethodsCard } from "../features/account/SignInMethodsCard";
 import { WorkspaceInvitePanel } from "../features/account/WorkspaceInvitePanel";
 import { AcceptInvite } from "../pages/AcceptInvite";
 import { ThemeProvider } from "../theme/ThemeContext";
-import { consumeOAuthState } from "../services/cognito";
+import { buildHostedAuthorizeUrl, consumeOAuthState } from "../services/cognito";
 
 function renderWithProviders(node: React.ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -70,13 +67,11 @@ function renderWithProviders(node: React.ReactNode) {
   );
 }
 
-describe("Multi-login identities, OAuth state guard, and workspace invitations", () => {
+describe("Multi-login OAuth2 PKCE redirects, CSRF state guard, and workspace invitations", () => {
   beforeEach(() => {
     sessionStorage.clear();
     getMyIdentities.mockReset();
-    linkMyIdentity.mockReset();
     unlinkMyIdentity.mockReset();
-    devToken.mockReset();
     listWorkspaceUsers.mockReset();
     inviteWorkspaceUser.mockReset();
     previewWorkspaceInvite.mockReset();
@@ -84,26 +79,27 @@ describe("Multi-login identities, OAuth state guard, and workspace invitations",
     setToken.mockReset();
   });
 
-  it("consumeOAuthState enforces CSRF state matching and preserves link/invite flow metadata", () => {
-    sessionStorage.setItem(
-      "kanzen.oauth.state",
-      JSON.stringify({ state: "csrf-123", mode: "link", provider: "Google", returnTo: "/account" }),
-    );
-    expect(consumeOAuthState("wrong-state")).toBeNull();
+  it("buildHostedAuthorizeUrl includes PKCE S256, state, identity_provider=Google, and prompt=select_account", async () => {
+    const urlStr = await buildHostedAuthorizeUrl("Google", { mode: "link", returnTo: "/onboard" });
+    expect(urlStr).toBeTruthy();
+    const u = new URL(urlStr!);
+    expect(u.pathname).toMatch(/\/oauth2\/authorize$/);
+    expect(u.searchParams.get("identity_provider")).toBe("Google");
+    expect(u.searchParams.get("prompt")).toBe("select_account");
+    expect(u.searchParams.get("code_challenge_method")).toBe("S256");
+    const state = u.searchParams.get("state");
+    expect(state).toBeTruthy();
 
-    sessionStorage.setItem(
-      "kanzen.oauth.state",
-      JSON.stringify({ state: "csrf-456", mode: "link", provider: "Google", returnTo: "/account" }),
-    );
-    expect(consumeOAuthState("csrf-456")).toEqual({
-      state: "csrf-456",
-      mode: "link",
-      provider: "Google",
-      returnTo: "/account",
-    });
+    expect(consumeOAuthState("forged-state")).toBeNull();
   });
 
-  it("disables Remove when only one sign-in method exists, and allows linking Google + Apple", async () => {
+  it("disables Remove when only one sign-in method exists, and Connect Google triggers immediate OAuth redirect without an email modal", async () => {
+    const assignSpy = vi.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...window.location, origin: "http://localhost:23020", pathname: "/onboard", assign: assignSpy },
+    });
+
     getMyIdentities.mockResolvedValue({
       identities: [
         {
@@ -121,40 +117,19 @@ describe("Multi-login identities, OAuth state guard, and workspace invitations",
       availableProviders: [],
       canUnlink: false,
     });
-    devToken.mockResolvedValue("minted.google.jwt");
-    linkMyIdentity.mockResolvedValue({
-      id: "li-2",
-      provider: "google",
-      providerLabel: "Google",
-      emailAtLink: "flavian.personal@gmail.com",
-      displayLabel: "Personal Gmail",
-      emailVerified: true,
-      createdAt: "2026-11-27T09:05:00Z",
-      lastUsedAt: "2026-11-27T09:05:00Z",
-      isCurrent: false,
-    });
 
-    renderWithProviders(<SignInMethodsCard />);
+    renderWithProviders(<SignInMethodsCard variant="glass" />);
 
     const removeNative = await screen.findByTestId("unlink-identity-cognito_native");
     expect(removeNative).toBeDisabled();
 
     fireEvent.click(screen.getByTestId("link-google"));
-    const emailInput = await screen.findByTestId("federated-email-input");
-    fireEvent.change(emailInput, { target: { value: "flavian.personal@gmail.com" } });
-    fireEvent.change(screen.getByTestId("federated-label-input"), { target: { value: "Personal Gmail" } });
-    fireEvent.click(screen.getByTestId("federated-submit"));
-
-    await waitFor(() =>
-      expect(devToken).toHaveBeenCalledWith("flavian.personal@gmail.com", "staff", { provider: "Google" }),
-    );
-    await waitFor(() =>
-      expect(linkMyIdentity).toHaveBeenCalledWith("tok-1", {
-        idToken: "minted.google.jwt",
-        displayLabel: "Personal Gmail",
-      }),
-    );
-    expect(await screen.findByTestId("identity-notice")).toHaveTextContent("Connected Google");
+    await waitFor(() => expect(assignSpy).toHaveBeenCalledTimes(1));
+    const redirectTarget = String(assignSpy.mock.calls[0][0]);
+    expect(redirectTarget).toContain("/oauth2/authorize?");
+    expect(redirectTarget).toContain("identity_provider=Google");
+    expect(redirectTarget).toContain("prompt=select_account");
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
   it("invites a workspace user and surfaces a copyable invite link", async () => {
@@ -189,7 +164,7 @@ describe("Multi-login identities, OAuth state guard, and workspace invitations",
       expiresAt: "2026-12-04T09:00:00Z",
     });
 
-    renderWithProviders(<WorkspaceInvitePanel />);
+    renderWithProviders(<WorkspaceInvitePanel variant="glass" />);
     expect(await screen.findByTestId("workspace-member-flavian@workspace.test")).toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId("invite-name-input"), { target: { value: "Clara Vance" } });
@@ -209,8 +184,19 @@ describe("Multi-login identities, OAuth state guard, and workspace invitations",
     expect(await screen.findByTestId("latest-invite-path")).toHaveTextContent("/accept-invite?token=inv-tok-abc");
   });
 
-  it("previews an invitation and accepts via Google federated sign-in", async () => {
-    window.history.pushState({}, "", "/accept-invite?token=tok-xyz");
+  it("previews an invitation and redirects to Google Account Chooser when clicking Accept with Google", async () => {
+    const assignSpy = vi.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: {
+        ...window.location,
+        origin: "http://localhost:23020",
+        pathname: "/accept-invite",
+        search: "?token=tok-xyz",
+        assign: assignSpy,
+      },
+    });
+
     previewWorkspaceInvite.mockResolvedValue({
       tenantName: "Vance Estate",
       tenantSlug: "vance-estate",
@@ -220,32 +206,13 @@ describe("Multi-login identities, OAuth state guard, and workspace invitations",
       status: "pending",
       expiresAt: "2026-12-04T09:00:00Z",
     });
-    devToken.mockResolvedValue("clara.google.jwt");
-    acceptWorkspaceInvite.mockResolvedValue({
-      accepted: true,
-      userId: "u-clara",
-      email: "clara@vance.family",
-      role: "manager",
-      tenantName: "Vance Estate",
-      linkedProvider: "google",
-      sessionToken: "clara.google.jwt",
-    });
 
     renderWithProviders(<AcceptInvite />);
     expect(await screen.findByText("Join Vance Estate")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("accept-with-google"));
-    const fedEmail = await screen.findByTestId("federated-email-input");
-    fireEvent.change(fedEmail, { target: { value: "clara.personal@gmail.com" } });
-    fireEvent.click(screen.getByTestId("federated-submit"));
-
-    await waitFor(() =>
-      expect(acceptWorkspaceInvite).toHaveBeenCalledWith({
-        token: "tok-xyz",
-        displayName: "Clara Vance",
-        idToken: "clara.google.jwt",
-      }),
-    );
-    expect(setToken).toHaveBeenCalledWith("clara.google.jwt");
+    await waitFor(() => expect(assignSpy).toHaveBeenCalledTimes(1));
+    expect(String(assignSpy.mock.calls[0][0])).toContain("identity_provider=Google");
+    expect(String(assignSpy.mock.calls[0][0])).toContain("prompt=select_account");
   });
 });

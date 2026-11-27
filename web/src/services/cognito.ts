@@ -5,9 +5,13 @@ import {
   type CognitoUserSession,
   type IAuthenticationCallback,
 } from "amazon-cognito-identity-js";
+import { API_URL } from "./http";
 
-// F01 / #11 — real Cognito sign-in, Hosted OAuth2 PKCE (Google / Apple / arbitrary OIDC & SAML SSO),
+// F01 / #11 — AWS Cognito SRP + Hosted OAuth2 PKCE (Google Account Chooser, Sign in with Apple, OIDC/SAML SSO),
 // multi-login account-linking state preservation, silent refresh, and global revocation.
+// When `VITE_COGNITO_HOSTED_DOMAIN` is configured (staging/prod), redirects straight to AWS Cognito Hosted UI
+// (`prompt=select_account` for Google Account Chooser). In local dev without an AWS Cognito domain yet, routes
+// the exact same OAuth2 PKCE redirect + `/auth/callback` exchange through `/api/dev/oauth2/*`.
 const POOL_ID = import.meta.env.VITE_COGNITO_USER_POOL_ID as string | undefined;
 const CLIENT_ID = import.meta.env.VITE_COGNITO_CLIENT_ID as string | undefined;
 const HOSTED_DOMAIN = import.meta.env.VITE_COGNITO_HOSTED_DOMAIN as string | undefined;
@@ -19,6 +23,18 @@ const OAUTH_REFRESH_KEY = "kanzen.oauth.refreshToken";
 
 export const cognitoEnabled = !!(POOL_ID && CLIENT_ID);
 export const cognitoHostedEnabled = !!(HOSTED_DOMAIN && CLIENT_ID);
+
+function resolveOAuthEndpoint(): { baseUrl: string; clientId: string } | null {
+  if (HOSTED_DOMAIN && CLIENT_ID) {
+    const base = HOSTED_DOMAIN.startsWith("http") ? HOSTED_DOMAIN : `https://${HOSTED_DOMAIN}`;
+    return { baseUrl: base.replace(/\/$/, ""), clientId: CLIENT_ID };
+  }
+  // In local / non-Cognito dev builds, use the backend's real OAuth2 PKCE redirect Account Chooser
+  if (!cognitoEnabled) {
+    return { baseUrl: `${API_URL.replace(/\/$/, "")}/api/dev`, clientId: "kanzen-local-web" };
+  }
+  return null;
+}
 
 export type FederatedProviderOption = {
   id: string;
@@ -114,7 +130,10 @@ function base64Url(bytes: Uint8Array): string {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-/** Build a PKCE S256 Hosted UI authorization URL for Google, Sign in with Apple, or any Cognito OIDC/SAML IdP. */
+/**
+ * Build a PKCE S256 OAuth2 authorization URL for Google (`prompt=select_account`), Sign in with Apple,
+ * or any Cognito OIDC/SAML IdP — redirecting the browser immediately to the provider's Account Chooser.
+ */
 export async function buildHostedAuthorizeUrl(
   provider?: string,
   opts?: {
@@ -124,7 +143,8 @@ export async function buildHostedAuthorizeUrl(
     displayLabel?: string;
   },
 ): Promise<string | null> {
-  if (!cognitoHostedEnabled || typeof window === "undefined") return null;
+  const cfg = resolveOAuthEndpoint();
+  if (!cfg || typeof window === "undefined") return null;
   const verifierBytes = crypto.getRandomValues(new Uint8Array(32));
   const verifier = base64Url(verifierBytes);
   const state = base64Url(crypto.getRandomValues(new Uint8Array(18)));
@@ -142,18 +162,18 @@ export async function buildHostedAuthorizeUrl(
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   const challenge = base64Url(new Uint8Array(digest));
   const redirectUri = `${window.location.origin}/auth/callback`;
-  const base = HOSTED_DOMAIN!.startsWith("https://") ? HOSTED_DOMAIN! : `https://${HOSTED_DOMAIN!}`;
   const params = new URLSearchParams({
     response_type: "code",
-    client_id: CLIENT_ID!,
+    client_id: cfg.clientId,
     redirect_uri: redirectUri,
     scope: "openid email profile",
     code_challenge_method: "S256",
     code_challenge: challenge,
     state,
+    prompt: "select_account",
   });
   if (provider && provider !== "COGNITO") params.set("identity_provider", provider);
-  return `${base.replace(/\/$/, "")}/oauth2/authorize?${params.toString()}`;
+  return `${cfg.baseUrl}/oauth2/authorize?${params.toString()}`;
 }
 
 /** Validate and consume the stashed CSRF state + flow context (`signin` | `link` | `invite`). */
@@ -162,7 +182,6 @@ export function consumeOAuthState(returnedState: string | null): OAuthFlowContex
   const raw = sessionStorage.getItem(OAUTH_STATE_KEY);
   sessionStorage.removeItem(OAUTH_STATE_KEY);
   if (!raw) {
-    // Allow legacy state-less callback only when neither side set a state parameter
     return returnedState ? null : { state: "", mode: "signin" };
   }
   try {
@@ -174,25 +193,25 @@ export function consumeOAuthState(returnedState: string | null): OAuthFlowContex
   }
 }
 
-/** Exchange an OAuth2 authorization code returned from the Cognito Hosted UI using the stashed PKCE verifier. */
+/** Exchange an OAuth2 authorization code returned at `/auth/callback` using the stashed PKCE S256 verifier. */
 export async function exchangeHostedAuthCode(
   code: string,
   opts?: { storeRefreshToken?: boolean },
 ): Promise<string | null> {
-  if (!cognitoHostedEnabled || typeof window === "undefined") return null;
+  const cfg = resolveOAuthEndpoint();
+  if (!cfg || typeof window === "undefined") return null;
   const verifier = sessionStorage.getItem(PKCE_VERIFIER_KEY);
   sessionStorage.removeItem(PKCE_VERIFIER_KEY);
   if (!verifier) return null;
-  const base = HOSTED_DOMAIN!.startsWith("https://") ? HOSTED_DOMAIN! : `https://${HOSTED_DOMAIN!}`;
   const redirectUri = `${window.location.origin}/auth/callback`;
   const body = new URLSearchParams({
     grant_type: "authorization_code",
-    client_id: CLIENT_ID!,
+    client_id: cfg.clientId,
     code,
     redirect_uri: redirectUri,
     code_verifier: verifier,
   });
-  const res = await fetch(`${base.replace(/\/$/, "")}/oauth2/token`, {
+  const res = await fetch(`${cfg.baseUrl}/oauth2/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(),
@@ -205,7 +224,7 @@ export async function exchangeHostedAuthCode(
   return tok.id_token ?? null;
 }
 
-/** Silently refresh the active Cognito session (SRP SDK session or Hosted OAuth refresh token). Returns null on expiry/revocation. */
+/** Silently refresh the active Cognito session (SRP SDK session or OAuth refresh token). Returns null on expiry/revocation. */
 export async function refreshCognitoSession(): Promise<string | null> {
   if (cognitoEnabled) {
     const user = pool().getCurrentUser();
@@ -226,15 +245,15 @@ export async function refreshCognitoSession(): Promise<string | null> {
     }
   }
   const oauthRefresh = typeof localStorage !== "undefined" ? localStorage.getItem(OAUTH_REFRESH_KEY) : null;
-  if (cognitoHostedEnabled && oauthRefresh) {
-    const base = HOSTED_DOMAIN!.startsWith("https://") ? HOSTED_DOMAIN! : `https://${HOSTED_DOMAIN!}`;
+  const cfg = resolveOAuthEndpoint();
+  if (cfg && oauthRefresh) {
     const body = new URLSearchParams({
       grant_type: "refresh_token",
-      client_id: CLIENT_ID!,
+      client_id: cfg.clientId,
       refresh_token: oauthRefresh,
     });
     try {
-      const res = await fetch(`${base.replace(/\/$/, "")}/oauth2/token`, {
+      const res = await fetch(`${cfg.baseUrl}/oauth2/token`, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: body.toString(),

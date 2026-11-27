@@ -70,7 +70,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
       Groups.endpoints ++
       Brands.endpoints ++
       Workspace.endpoints ++
-      List(Dev.endpoint, Dev.outboxEndpoint)
+      List(Dev.endpoint, Dev.outboxEndpoint, Dev.oauthAuthorizeEndpoint, Dev.oauthTokenEndpoint)
 
   private val mutatingMethods: Set[Method] = Set(Method.POST, Method.PUT, Method.PATCH, Method.DELETE)
 
@@ -90,7 +90,8 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/products/forecast",
     "POST /api/nl/query",
     "POST /api/backup/validate",
-    "POST /api/dev/token"
+    "POST /api/dev/token",
+    "POST /api/dev/oauth2/token"
   )
 
   /** Every state-changing endpoint across the entire `/api` surface, each wired through `MutationBoundary`,
