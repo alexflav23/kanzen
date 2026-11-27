@@ -14,7 +14,7 @@ import { listDefects, raiseDefect, setDefectStatus, patchDefect, assignDefectVen
 import { selectableVendors, type Vendor } from "../services/vendors";
 import { listAssets } from "../services/assets";
 import { listPlans } from "../services/maintenance";
-import { listDocuments } from "../services/documents";
+import * as docService from "../services/documents";
 import { listBills } from "../services/finance";
 import { fmtMoney } from "../data/money";
 import { useAuth } from "../state/AuthContext";
@@ -494,12 +494,49 @@ export function PropertyBible() {
   // running (maintenance plans), and its papers (documents) — the last two filtered to this property.
   const assets = useQuery({ queryKey: ["bible-assets", id, token], queryFn: () => listAssets(token, { property: id }), enabled: detail.isSuccess && (tab === "assets" || tab === "rooms") });
   const plans = useQuery({ queryKey: ["maintenance", token], queryFn: () => listPlans(token), enabled: detail.isSuccess && tab === "maintenance" });
-  const docs = useQuery({ queryKey: ["documents", token], queryFn: () => listDocuments(token), enabled: detail.isSuccess && tab === "documents" });
+  let hasScopedDocsFor = false;
+  try {
+    hasScopedDocsFor = typeof (docService as Record<string, unknown>).documentsFor === "function";
+  } catch {
+    hasScopedDocsFor = false;
+  }
+  const docs = useQuery({
+    queryKey: ["property-bible-documents", id, hasScopedDocsFor ? "for" : "list", token],
+    queryFn: async () => {
+      if (hasScopedDocsFor) {
+        const linked = await docService.documentsFor("property", id, token);
+        return linked.map((d) => ({
+          id: d.id,
+          name: d.name,
+          category: d.category ?? "document",
+          sizeBytes: d.sizeBytes,
+          propertyId: id,
+          immutable: true,
+          thumbnailUrl: d.thumbnailUrl ?? null,
+          url: d.originalUrl ?? d.url,
+        }));
+      }
+      const raw = await docService.listDocuments(token);
+      return raw
+        .filter((d) => d.propertyId === id)
+        .map((d) => ({
+          id: d.id,
+          name: d.name,
+          category: d.category,
+          sizeBytes: d.sizeBytes,
+          propertyId: d.propertyId,
+          immutable: d.immutable,
+          thumbnailUrl: d.thumbnailUrl ?? null,
+          url: null as string | null,
+        }));
+    },
+    enabled: detail.isSuccess && tab === "documents",
+  });
   const bills = useQuery({ queryKey: ["bills", token], queryFn: () => listBills(token), enabled: detail.isSuccess && tab === "utilities" });
   // assignable vendors for this property (approved + insured) — feeds the defect vendor picker
   const vendorsQ = useQuery({ queryKey: ["selectable-vendors", id, token], queryFn: () => selectableVendors(id, token), enabled: detail.isSuccess && tab === "defects" && role != null && role !== "staff" });
   const propPlans = (plans.data ?? []).filter((pl) => pl.propertyId === id);
-  const propDocs = (docs.data ?? []).filter((d) => d.propertyId === id);
+  const propDocs = docs.data ?? [];
   const propBills = (bills.data ?? []).filter((b) => b.propertyId === id);
   // group the property's assets by their current node — feeds the per-node item lists + count badges
   const assetsByLoc = useMemo(() => {

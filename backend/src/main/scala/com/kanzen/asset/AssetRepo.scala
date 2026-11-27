@@ -170,6 +170,13 @@ object AssetRepo {
          a.acquisition_cost_minor, a.acquisition_currency, a.acquisition_date, a.ownership_status, a.location_id,
          a.attributes, a.custody_status, a.hero_document_id, loc.property_id"""
 
+  final case class HeroMeta(
+      s3Key: Option[String],
+      visibility: Option[String],
+      ownerId: Option[UUID],
+      propertyId: Option[UUID]
+  )
+
   /** Faceted list for the Inventory grid, strictly constrained to `tenantId`. */
   def list(
       tenantId: UUID,
@@ -181,20 +188,30 @@ object AssetRepo {
       status: Option[String] = None,
       ownerId: Option[UUID] = None,
       tag: Option[UUID] = None,
-      locationId: Option[UUID] = None
-  ): ConnectionIO[List[(Asset, Option[UUID], Option[String])]] = {
+      locationId: Option[UUID] = None,
+      withPhoto: Option[Boolean] = None
+  ): ConnectionIO[List[(Asset, Option[UUID], HeroMeta)]] = {
     val collJoin =
       collectionId
         .map(_ => fr"join collection_members cm on cm.asset_id = a.id and cm.tenant_id = $tenantId")
         .getOrElse(Fragment.empty)
-    val tagJoin =
-      tag
-        .map(t =>
-          fr"join entity_tags et on et.entity_type = 'asset' and et.entity_id = a.id and et.tag_id = $t and et.tenant_id = $tenantId"
-        )
-        .getOrElse(Fragment.empty)
+    val tagCond =
+      tag.map { t =>
+        fr"""exists (
+               select 1 from entity_tags et
+               where et.entity_type = 'asset' and et.entity_id = a.id and et.tag_id = $t and et.tenant_id = $tenantId
+               union all
+               select 1 from asset_tags atg
+               where atg.asset_id = a.id and atg.tag_id = $t and atg.tenant_id = $tenantId
+             )"""
+      }
     val heroJoin =
       fr"left join documents hd on hd.id = a.hero_document_id and hd.tenant_id = $tenantId and hd.deleted_at is null"
+    val photoCond = withPhoto match {
+      case Some(true) => Some(fr"hd.s3_key is not null and hd.s3_key <> ''")
+      case Some(false) => Some(fr"(hd.s3_key is null or hd.s3_key = '')")
+      case None => None
+    }
     val conds: List[Fragment] = List(
       Some(fr"a.deleted_at is null"),
       Some(fr"a.tenant_id = $tenantId"),
@@ -205,14 +222,42 @@ object AssetRepo {
       collectionId.map(cid => fr"cm.collection_id = $cid"),
       status.map(s => fr"a.ownership_status = $s"),
       ownerId.map(oid => fr"a.owner_id = $oid"),
+      tagCond,
+      photoCond,
       q.map(s => fr"(a.title ilike ${"%" + s + "%"} or a.maker ilike ${"%" + s + "%"})")
     ).flatten
     val where = conds.reduce((x, y) => x ++ fr"and" ++ y)
-    (fr"select" ++ cardCols ++ fr", hd.s3_key from assets a left join locations loc on loc.id = a.location_id and loc.tenant_id = $tenantId" ++
-      heroJoin ++ collJoin ++ tagJoin ++ fr"where" ++ where ++ fr"order by a.title")
-      .query[(Asset, Option[UUID], Option[String])]
+    (fr"select" ++ cardCols ++ fr", hd.s3_key, hd.visibility, hd.owner_id, hd.property_id from assets a left join locations loc on loc.id = a.location_id and loc.tenant_id = $tenantId" ++
+      heroJoin ++ collJoin ++ fr"where" ++ where ++ fr"order by a.title")
+      .query[(Asset, Option[UUID], HeroMeta)]
       .to[List]
   }
+
+  /** Batch-resolve `(tag_id, tag_name)` pills for a list of assets in `tenantId` (zero N+1 queries). */
+  def tagsForAssets(assetIds: List[UUID], tenantId: UUID): ConnectionIO[Map[UUID, List[(UUID, String)]]] =
+    NonEmptyList.fromList(assetIds.distinct) match {
+      case None => FC.pure(Map.empty[UUID, List[(UUID, String)]])
+      case Some(nel) =>
+        val q =
+          fr"""select u.asset_id, t.id, t.name
+               from (
+                 select et.entity_id as asset_id, et.tag_id
+                 from entity_tags et
+                 where et.tenant_id = $tenantId and et.entity_type = 'asset' and""" ++ Fragments.in(
+            fr"et.entity_id",
+            nel
+          ) ++
+            fr"""union
+                 select atg.asset_id, atg.tag_id
+                 from asset_tags atg
+                 where atg.tenant_id = $tenantId and""" ++ Fragments.in(fr"atg.asset_id", nel) ++
+            fr""") u
+               join tags t on t.id = u.tag_id and t.tenant_id = $tenantId
+               order by t.name"""
+        q.query[(UUID, UUID, String)]
+          .to[List]
+          .map(_.groupMap(_._1) { case (_, tid, tname) => (tid, tname) })
+    }
 
   /** The creator of an asset (for F02 v2 Own-scope checks on the detail/single-record path). */
   def ownerOf(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[UUID]] =

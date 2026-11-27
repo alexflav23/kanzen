@@ -2,25 +2,36 @@ package com.kanzen.tasks
 
 import cats.data.NonEmptyList
 import cats.syntax.all._
+import com.kanzen.calendar.{CalendarTimezone, RRuleEngine}
 import com.kanzen.people.AssigneeScope
 import com.kanzen.tenant.Tenant
 import doobie._
 import doobie.implicits._
 import doobie.postgres.implicits._
+import doobie.postgres.circe.jsonb.implicits._
+import io.circe.Json
+import io.circe.syntax._
 
 import java.time.LocalDate
 import java.util.UUID
 
-/** F06 — recurrence: completing a recurring task spawns the next occurrence. */
+/** F06 / Issue #34 — task recurrence: supports both legacy frequencies (`daily`, `weekly`, `fortnightly`, `monthly`,
+  * `quarterly`) and full RFC 5545 `RRULE` + `EXDATE` + `this | future | series` editing.
+  */
 object TaskService {
-  def nextDue(current: LocalDate, freq: String): LocalDate = freq match {
-    case "daily" => current.plusDays(1)
-    case "weekly" => current.plusWeeks(1)
-    case "fortnightly" => current.plusWeeks(2)
-    case "monthly" => current.plusMonths(1)
-    case "quarterly" => current.plusMonths(3)
-    case _ => current.plusWeeks(1)
-  }
+  def nextDue(current: LocalDate, freqOrRRule: String, exdates: List[String] = Nil): LocalDate =
+    freqOrRRule.trim.toLowerCase match {
+      case "daily" if exdates.isEmpty => current.plusDays(1)
+      case "weekly" if exdates.isEmpty => current.plusWeeks(1)
+      case "fortnightly" if exdates.isEmpty => current.plusWeeks(2)
+      case "monthly" if exdates.isEmpty => current.plusMonths(1)
+      case "quarterly" if exdates.isEmpty => current.plusMonths(3)
+      case _ =>
+        RRuleEngine.nextDateAfter(current, freqOrRRule, exdates).getOrElse(current.plusWeeks(1))
+    }
+
+  def nextDueOpt(current: LocalDate, freqOrRRule: String, exdates: List[String] = Nil): Option[LocalDate] =
+    RRuleEngine.nextDateAfter(current, freqOrRRule, exdates)
 }
 
 final case class Task(id: UUID, title: String, status: String, recurrence: Option[String])
@@ -34,10 +45,50 @@ final case class TaskRow(
     dueOn: Option[LocalDate],
     recurrence: Option[String],
     priority: String,
-    assigneeId: Option[UUID]
+    assigneeId: Option[UUID],
+    rrule: Option[String] = None,
+    exdates: List[String] = Nil,
+    timeZone: String = "Europe/London",
+    recurrenceMasterId: Option[UUID] = None,
+    originalOccurrenceOn: Option[LocalDate] = None
 )
 
 object TaskRepo {
+
+  private type RawTaskRow = (
+      UUID,
+      Option[UUID],
+      String,
+      String,
+      Option[LocalDate],
+      Option[String],
+      String,
+      Option[UUID],
+      Option[String],
+      Json,
+      String,
+      Option[UUID],
+      Option[LocalDate]
+  )
+
+  private def parseExdates(j: Json): List[String] =
+    j.asArray.map(_.flatMap(_.asString).map(_.trim).filter(_.nonEmpty).toList).getOrElse(Nil)
+
+  private def toTaskRow(r: RawTaskRow): TaskRow = {
+    val (id, pid, title, st, due, rec, prio, assId, rr, exJ, tz, masterId, origOn) = r
+    TaskRow(id, pid, title, st, due, rec, prio, assId, rr, parseExdates(exJ), tz, masterId, origOn)
+  }
+
+  private val taskRowColsT =
+    fr"""t.id, t.project_id, t.title, t.status, t.due_on, t.recurrence, t.priority, t.assignee_id,
+         t.rrule, t.exdates, coalesce(nullif(t.time_zone, ''), 'Europe/London'),
+         t.recurrence_master_id, t.original_occurrence_on"""
+
+  private val taskRowCols =
+    fr"""id, project_id, title, status, due_on, recurrence, priority, assignee_id,
+         rrule, exdates, coalesce(nullif(time_zone, ''), 'Europe/London'),
+         recurrence_master_id, original_occurrence_on"""
+
   def createProject(
       name: String,
       propertyId: Option[UUID],
@@ -72,14 +123,23 @@ object TaskRepo {
       scope: Option[AssigneeScope] = None
   ): ConnectionIO[List[TaskRow]] = {
     val base =
-      fr"""select t.id, t.project_id, t.title, t.status, t.due_on, t.recurrence, t.priority, t.assignee_id
-           from tasks t left join task_projects pr on pr.id = t.project_id and pr.tenant_id = $tenantId
-           where t.status <> 'cancelled' and t.tenant_id = $tenantId"""
+      fr"select" ++ taskRowColsT ++
+        fr"""from tasks t left join task_projects pr on pr.id = t.project_id and pr.tenant_id = $tenantId
+             where t.status <> 'cancelled' and t.tenant_id = $tenantId"""
     val proj = projectId.fold(Fragment.empty)(pid => fr"and t.project_id = $pid")
     (base ++ proj ++ scopePred(scope) ++
       fr"""order by case t.priority when 'urgent' then 0 when 'high' then 1 when 'normal' then 2 else 3 end,
-           t.due_on nulls last, t.created_at desc""").query[TaskRow].to[List]
+           t.due_on nulls last, t.created_at desc""")
+      .query[RawTaskRow]
+      .to[List]
+      .map(_.map(toTaskRow))
   }
+
+  def findRow(taskId: UUID, tenantId: UUID): ConnectionIO[Option[TaskRow]] =
+    (fr"select" ++ taskRowCols ++ fr"from tasks where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'")
+      .query[RawTaskRow]
+      .option
+      .map(_.map(toTaskRow))
 
   def inScope(
       taskId: UUID,
@@ -99,11 +159,26 @@ object TaskRepo {
       dueOn: Option[LocalDate],
       recurrence: Option[String],
       priority: String = "normal",
-      assigneeId: Option[UUID] = None
-  ): ConnectionIO[Task] =
-    sql"""insert into tasks (tenant_id, project_id, title, due_on, recurrence, priority, assignee_id)
-          values ($tenantId, $projectId, $title, $dueOn, $recurrence, $priority, $assigneeId)
+      assigneeId: Option[UUID] = None,
+      rrule: Option[String] = None,
+      exdates: List[String] = Nil,
+      timeZone: String = "Europe/London",
+      recurrenceMasterId: Option[UUID] = None,
+      originalOccurrenceOn: Option[LocalDate] = None
+  ): ConnectionIO[Task] = {
+    val effectiveRRule = rrule.orElse(
+      recurrence.filter(_.trim.nonEmpty).flatMap(r => RRuleEngine.fromLegacyOrRRule(r).toOption.map(RRuleEngine.format))
+    )
+    val exJson = exdates.distinct.asJson
+    val tz = CalendarTimezone.validZone(timeZone).getId
+    sql"""insert into tasks
+            (tenant_id, project_id, title, due_on, recurrence, rrule, exdates, time_zone,
+             recurrence_master_id, original_occurrence_on, priority, assignee_id)
+          values
+            ($tenantId, $projectId, $title, $dueOn, $recurrence, $effectiveRRule, $exJson, $tz,
+             $recurrenceMasterId, $originalOccurrenceOn, $priority, $assigneeId)
           returning id, title, status, recurrence""".query[Task].unique
+  }
 
   def createUnfiled(
       tenantId: UUID,
@@ -118,24 +193,47 @@ object TaskRepo {
 
   /** Safe tenant-scoped completion returning `None` if missing/other-tenant, `Some(nextOccurrenceOpt)` if completed. */
   def completeOpt(taskId: UUID, tenantId: UUID): ConnectionIO[Option[Option[UUID]]] =
-    sql"""select recurrence, due_on, project_id, title, assignee_id, priority from tasks
+    sql"""select recurrence, rrule, exdates, time_zone, due_on, project_id, title, assignee_id, priority
+          from tasks
           where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'"""
-      .query[(Option[String], Option[LocalDate], Option[UUID], String, Option[UUID], String)]
+      .query[
+        (Option[String], Option[String], Json, String, Option[LocalDate], Option[UUID], String, Option[UUID], String)
+      ]
       .option
       .flatMap {
         case None => Option.empty[Option[UUID]].pure[ConnectionIO]
-        case Some((rec, dueOn, projId, title, assignee, prio)) =>
+        case Some((rec, rrOpt, exJson, tz, dueOn, projId, title, assignee, prio)) =>
+          val exdates = parseExdates(exJson)
+          val activeRule = rrOpt.filter(_.nonEmpty).orElse(rec.filter(_.nonEmpty))
           for {
             _ <-
               sql"update tasks set status = 'done', completed_at = now() where id = $taskId and tenant_id = $tenantId".update.run
-            next <- rec match {
-              case Some(freq) =>
-                val nd = dueOn.map(d => TaskService.nextDue(d, freq))
-                sql"""insert into tasks (tenant_id, project_id, title, due_on, recurrence, assignee_id, priority)
-                      values ($tenantId, $projId, $title, $nd, $freq, $assignee, $prio) returning id"""
-                  .query[UUID]
-                  .unique
-                  .map(id => Some(Some(id)))
+            next <- activeRule match {
+              case Some(ruleStr) =>
+                val baseDate = dueOn.getOrElse(LocalDate.now())
+                val nextDateOpt = TaskService.nextDueOpt(baseDate, ruleStr, exdates)
+                // Decrement COUNT if present so bounded task series terminate cleanly!
+                val decrementedRRuleOpt = RRuleEngine.fromLegacyOrRRule(ruleStr).toOption.flatMap { parsed =>
+                  parsed.count match {
+                    case Some(c) if c <= 1 => None
+                    case Some(c) => Some(RRuleEngine.format(parsed.copy(count = Some(c - 1))))
+                    case None => Some(RRuleEngine.format(parsed))
+                  }
+                }
+                (nextDateOpt, decrementedRRuleOpt) match {
+                  case (Some(nd), Some(nextRr)) =>
+                    val nextLegacy = rec.orElse(Some(nextRr))
+                    sql"""insert into tasks
+                            (tenant_id, project_id, title, due_on, recurrence, rrule, exdates, time_zone, assignee_id, priority)
+                          values
+                            ($tenantId, $projId, $title, $nd, $nextLegacy, $nextRr, $exJson, $tz, $assignee, $prio)
+                          returning id"""
+                      .query[UUID]
+                      .unique
+                      .map(id => Some(Some(id)))
+                  case _ =>
+                    Some(Option.empty[UUID]).pure[ConnectionIO]
+                }
               case None => Some(Option.empty[UUID]).pure[ConnectionIO]
             }
           } yield next
@@ -155,17 +253,92 @@ object TaskRepo {
       dueOn: Option[LocalDate],
       recurrence: Option[String],
       priority: String,
-      assigneeId: Option[UUID]
+      assigneeId: Option[UUID],
+      rrule: Option[String] = None,
+      exdatesOpt: Option[List[String]] = None,
+      timeZoneOpt: Option[String] = None
+  ): ConnectionIO[Option[TaskRow]] = {
+    val effectiveRRule = rrule.orElse(
+      recurrence.filter(_.trim.nonEmpty).flatMap(r => RRuleEngine.fromLegacyOrRRule(r).toOption.map(RRuleEngine.format))
+    )
+    for {
+      _ <- exdatesOpt.traverse_ { exs =>
+        val j = exs.distinct.asJson
+        sql"update tasks set exdates = $j where id = $taskId and tenant_id = $tenantId".update.run.void
+      }
+      rowOpt <- (fr"""update tasks
+                      set project_id = $projectId,
+                          title = $title,
+                          due_on = $dueOn,
+                          recurrence = $recurrence,
+                          rrule = $effectiveRRule,
+                          time_zone = coalesce($timeZoneOpt, time_zone),
+                          priority = $priority,
+                          assignee_id = $assigneeId
+                      where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'
+                      returning""" ++ taskRowCols)
+        .query[RawTaskRow]
+        .option
+        .map(_.map(toTaskRow))
+    } yield rowOpt
+  }
+
+  def appendExdateAndAdvanceIfAtCurrent(
+      taskId: UUID,
+      tenantId: UUID,
+      excludedDate: LocalDate
   ): ConnectionIO[Option[TaskRow]] =
-    sql"""update tasks set project_id = $projectId, title = $title, due_on = $dueOn, recurrence = $recurrence,
-            priority = $priority, assignee_id = $assigneeId
-          where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'
-          returning id, project_id, title, status, due_on, recurrence, priority, assignee_id"""
-      .query[TaskRow]
-      .option
+    findRow(taskId, tenantId).flatMap {
+      case None => Option.empty[TaskRow].pure[ConnectionIO]
+      case Some(row) =>
+        val nextExs = (row.exdates :+ excludedDate.toString).distinct
+        val exJson = nextExs.asJson
+        val activeRule = row.rrule.orElse(row.recurrence)
+        if (row.dueOn.contains(excludedDate)) {
+          val nextDueOpt = activeRule.flatMap(r => TaskService.nextDueOpt(excludedDate, r, nextExs))
+          val nextRRuleOpt: Option[String] = activeRule.flatMap { ruleStr =>
+            RRuleEngine.fromLegacyOrRRule(ruleStr).toOption.flatMap { parsed =>
+              parsed.count match {
+                case Some(c) if c <= 1 => None
+                case Some(c) => Some(RRuleEngine.format(parsed.copy(count = Some(c - 1))))
+                case None => Some(RRuleEngine.format(parsed))
+              }
+            }
+          }
+          (nextDueOpt, nextRRuleOpt) match {
+            case (Some(nd), Some(nextRr)) =>
+              val nextLegacy = row.recurrence.map(_ => nextRr)
+              (fr"""update tasks
+                    set exdates = $exJson, due_on = $nd, rrule = $nextRr, recurrence = coalesce($nextLegacy, recurrence)
+                    where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'
+                    returning""" ++ taskRowCols)
+                .query[RawTaskRow]
+                .option
+                .map(_.map(toTaskRow))
+            case _ =>
+              cancel(taskId, tenantId).as(Option.empty[TaskRow])
+          }
+        } else {
+          (fr"""update tasks
+                set exdates = $exJson
+                where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'
+                returning""" ++ taskRowCols)
+            .query[RawTaskRow]
+            .option
+            .map(_.map(toTaskRow))
+        }
+    }
 
   def cancel(taskId: UUID, tenantId: UUID): ConnectionIO[Int] =
     sql"update tasks set status = 'cancelled' where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'".update.run
+
+  def cancelSeries(masterId: UUID, tenantId: UUID): ConnectionIO[Int] =
+    for {
+      n1 <- cancel(masterId, tenantId)
+      n2 <- sql"""update tasks
+                  set status = 'cancelled'
+                  where recurrence_master_id = $masterId and tenant_id = $tenantId and status <> 'cancelled'""".update.run
+    } yield n1 + n2
 
   def get(taskId: UUID, tenantId: UUID): ConnectionIO[Option[Task]] =
     sql"select id, title, status, recurrence from tasks where id = $taskId and tenant_id = $tenantId and status <> 'cancelled'"

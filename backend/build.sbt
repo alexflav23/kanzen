@@ -44,6 +44,7 @@ lazy val root = (project in file("."))
       "org.flywaydb" % "flyway-core" % V.flyway,
       "org.postgresql" % "postgresql" % V.postgres,
       "com.github.jwt-scala" %% "jwt-circe" % V.jwt,
+      "net.coobird" % "thumbnailator" % "0.4.20",
       // S3 object store (LocalStack in dev, real S3 in prod) — url-connection-client = light sync HTTP, no netty
       ("software.amazon.awssdk" % "s3" % V.awssdk).exclude("software.amazon.awssdk", "netty-nio-client"),
       "software.amazon.awssdk" % "url-connection-client" % V.awssdk,

@@ -86,6 +86,7 @@ object Collab {
     "email_thread" -> "inbox:view",
     "asset" -> "asset:view",
     "vehicle" -> "asset:view",
+    "collection" -> "asset:view",
     "task" -> "task:view",
     "property" -> "property:view",
     "vendor" -> "vendor:view",
@@ -93,12 +94,14 @@ object Collab {
     "calendar" -> "calendar:view",
     "list" -> "list:view",
     "person" -> "person:view",
-    "document" -> "document:view"
+    "document" -> "document:view",
+    "product" -> "product:view"
   )
   private val writeAction: Map[String, String] = Map(
     "email_thread" -> "thread:comment",
     "asset" -> "asset:edit",
     "vehicle" -> "asset:edit",
+    "collection" -> "asset:edit",
     "task" -> "task:edit",
     "property" -> "property:edit",
     "vendor" -> "vendor:edit",
@@ -106,7 +109,8 @@ object Collab {
     "calendar" -> "calendar:edit",
     "list" -> "list:edit",
     "person" -> "person:edit",
-    "document" -> "document:edit"
+    "document" -> "document:edit",
+    "product" -> "product:edit"
   )
 
   private def staffScope(p: Principal): ConnectionIO[Option[AssigneeScope]] =
@@ -188,15 +192,35 @@ object Collab {
       case "document" =>
         if (!authz.can(Actions.byKey("document:view"))) Option.empty[String].pure[ConnectionIO]
         else
-          sql"""select name, visibility, property_id from documents
+          sql"""select name, visibility, owner_id, property_id from documents
                 where id = $targetId and tenant_id = ${p.tenantId} and deleted_at is null"""
-            .query[(String, String, Option[UUID])]
+            .query[(String, String, Option[UUID], Option[UUID])]
             .option
             .map(_.collect {
-              case (name, vis, propOpt)
-                  if (vis != "principal_private" || p.role == "principal") && propOpt.forall(scopedProps.contains) =>
+              case (name, vis, ownOpt, propOpt)
+                  if com.kanzen.docs.DocumentRepo.canAccessVisibility(p, authz, vis, ownOpt) &&
+                    propOpt.forall(scopedProps.contains) =>
                 name
             })
+      case "collection" =>
+        if (!authz.can(Actions.byKey("asset:view"))) Option.empty[String].pure[ConnectionIO]
+        else
+          sql"select name from collections where id = $targetId and tenant_id = ${p.tenantId} and deleted_at is null"
+            .query[String]
+            .option
+      case "person" =>
+        if (!authz.can(Actions.byKey("person:view"))) Option.empty[String].pure[ConnectionIO]
+        else
+          sql"select display_name from users where id = $targetId and tenant_id = ${p.tenantId} and status <> 'removed'"
+            .query[String]
+            .option
+      case "product" =>
+        if (!authz.can(Actions.byKey("product:view"))) Option.empty[String].pure[ConnectionIO]
+        else
+          sql"select name, property_id from products where id = $targetId and tenant_id = ${p.tenantId} and deleted_at is null"
+            .query[(String, Option[UUID])]
+            .option
+            .map(_.collect { case (name, propOpt) if propOpt.forall(scopedProps.contains) => name })
       case "email_thread" =>
         if (!authz.can(Actions.byKey("inbox:view"))) Option.empty[String].pure[ConnectionIO]
         else
@@ -309,18 +333,39 @@ object Collab {
         else List.empty[LinkTargetCandidate].pure[ConnectionIO]
       docs <-
         if (want("document") && authz.can(Actions.byKey("document:view")))
-          sql"""select id, name, category, visibility, property_id from documents
+          sql"""select id, name, category, visibility, owner_id, property_id from documents
                 where tenant_id = ${p.tenantId} and deleted_at is null and name ilike $like
                 order by created_at desc limit 10"""
-            .query[(UUID, String, String, String, Option[UUID])]
+            .query[(UUID, String, String, String, Option[UUID], Option[UUID])]
             .to[List]
             .map(_.collect {
-              case (id, name, cat, vis, propOpt)
-                  if (vis != "principal_private" || p.role == "principal") && propOpt.forall(scopedProps.contains) =>
+              case (id, name, cat, vis, ownOpt, propOpt)
+                  if com.kanzen.docs.DocumentRepo.canAccessVisibility(p, authz, vis, ownOpt) &&
+                    propOpt.forall(scopedProps.contains) =>
                 LinkTargetCandidate("document", id, name, Some(cat))
             })
         else List.empty[LinkTargetCandidate].pure[ConnectionIO]
-    } yield Right(assets ++ tasks ++ properties ++ vendors ++ docs): Out[List[LinkTargetCandidate]]).transact(xa)
+      collections <-
+        if (want("collection") && authz.can(Actions.byKey("asset:view")))
+          sql"""select id, name, description from collections
+                where tenant_id = ${p.tenantId} and deleted_at is null and name ilike $like
+                order by name limit 10"""
+            .query[(UUID, String, Option[String])]
+            .to[List]
+            .map(_.map { case (id, name, desc) => LinkTargetCandidate("collection", id, name, desc) })
+        else List.empty[LinkTargetCandidate].pure[ConnectionIO]
+      people <-
+        if (want("person") && authz.can(Actions.byKey("person:view")))
+          sql"""select id, display_name, role from users
+                where tenant_id = ${p.tenantId} and status <> 'removed' and display_name ilike $like
+                order by display_name limit 10"""
+            .query[(UUID, String, String)]
+            .to[List]
+            .map(_.map { case (id, name, role) => LinkTargetCandidate("person", id, name, Some(role)) })
+        else List.empty[LinkTargetCandidate].pure[ConnectionIO]
+    } yield Right(
+      assets ++ tasks ++ properties ++ vendors ++ docs ++ collections ++ people
+    ): Out[List[LinkTargetCandidate]]).transact(xa)
   }
 
   def addEntityLink(

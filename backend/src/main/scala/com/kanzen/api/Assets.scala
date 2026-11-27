@@ -17,6 +17,7 @@ import com.kanzen.events.Events
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Actions, Authz, Scope}
 import com.kanzen.docs.DocumentRepo
+import com.kanzen.media.Thumbnails
 import com.kanzen.property.PropertyRepo
 import com.kanzen.s3.ObjectStore
 import doobie.ConnectionIO
@@ -48,6 +49,8 @@ object Assets {
   private val MODES = Set("unique", "grouped_quantity", "structured_set")
   private val STATUSES = Set("owned", "sold", "gifted", "lost", "stolen", "archived")
 
+  final case class TagRef(id: UUID, name: String)
+
   final case class AssetView(
       id: UUID,
       title: String,
@@ -61,7 +64,9 @@ object Assets {
       propertyId: Option[UUID],
       locationId: Option[UUID] = None,
       heroUrl: Option[String] = None,
-      attributes: Json = Json.obj()
+      attributes: Json = Json.obj(),
+      tags: List[TagRef] = Nil,
+      hasPhoto: Boolean = false
   )
   final case class AssetDetail(
       id: UUID,
@@ -84,7 +89,8 @@ object Assets {
       propertyName: Option[String] = None,
       marketValueMinor: Option[Long] = None,
       insuredValueMinor: Option[Long] = None,
-      valuationCurrency: Option[String] = None
+      valuationCurrency: Option[String] = None,
+      heroUrl: Option[String] = None
   )
   final case class CategoryView(id: UUID, name: String, parentId: Option[UUID])
   final case class MoveReq(locationId: Option[UUID], note: Option[String])
@@ -128,7 +134,12 @@ object Assets {
       attributes: Option[Json] = None
   )
 
-  private def view(a: Asset, propertyId: Option[UUID], heroUrl: Option[String]): AssetView =
+  private def view(
+      a: Asset,
+      propertyId: Option[UUID],
+      heroUrl: Option[String],
+      tags: List[TagRef] = Nil
+  ): AssetView =
     AssetView(
       a.id,
       a.title,
@@ -142,7 +153,9 @@ object Assets {
       propertyId,
       a.locationId,
       heroUrl,
-      a.attributes
+      a.attributes,
+      tags,
+      heroUrl.isDefined
     )
   private def detailOf(a: Asset): AssetDetail =
     AssetDetail(
@@ -185,15 +198,36 @@ object Assets {
       collection: Option[UUID] = None,
       status: Option[String] = None,
       tag: Option[UUID] = None,
-      location: Option[UUID] = None
+      location: Option[UUID] = None,
+      withPhoto: Option[Boolean] = None
   ): IO[Out[List[AssetView]]] = {
-    type Rows = List[(Asset, Option[UUID], Option[String])]
+    type Rows = (
+        com.kanzen.authz.Authorizer,
+        Set[UUID],
+        List[(Asset, Option[UUID], AssetRepo.HeroMeta)],
+        Map[UUID, List[(UUID, String)]]
+    )
     val tx: ConnectionIO[Out[Rows]] = Authz.forUser(p.userId, p.role, p.tenantId).flatMap { authz =>
       val owner = if (authz.scopeFor(viewA) == Scope.Own) Some(p.userId) else None
       def run(cats: Option[NonEmptyList[UUID]]) =
-        AssetRepo
-          .list(p.tenantId, cats, q, vertical, property, collection, status, owner, tag, location)
-          .map(Right(_): Out[Rows])
+        for {
+          scopedProps <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
+          rows <- AssetRepo.list(
+            p.tenantId,
+            cats,
+            q,
+            vertical,
+            property,
+            collection,
+            status,
+            owner,
+            tag,
+            location,
+            withPhoto
+          )
+          tagsMap <- AssetRepo.tagsForAssets(rows.map(_._1.id), p.tenantId)
+        } yield Right((authz, scopedProps, rows, tagsMap)): Out[Rows]
+
       if (!authz.can(viewA)) (Left(forbidden): Out[Rows]).pure[ConnectionIO]
       else
         category match {
@@ -201,7 +235,9 @@ object Assets {
           case Some(cid) =>
             AssetRepo.categoryDescendants(cid, p.tenantId).flatMap { ds =>
               NonEmptyList.fromList(ds) match {
-                case None => (Right(List.empty[(Asset, Option[UUID], Option[String])]): Out[Rows]).pure[ConnectionIO]
+                case None =>
+                  (Right((authz, Set.empty[UUID], Nil, Map.empty[UUID, List[(UUID, String)]])): Out[Rows])
+                    .pure[ConnectionIO]
                 case Some(nel) => run(Some(nel))
               }
             }
@@ -209,14 +245,29 @@ object Assets {
     }
     tx.transact(xa).flatMap {
       case Left(e) => IO.pure(Left(e))
-      case Right(rows) =>
+      case Right((authz, scopedProps, rows, tagsMap)) =>
         rows
-          .traverse { case (a, propId, heroKey) =>
-            heroKey
-              .fold(IO.pure(Option.empty[String]))(k => store.presignGet(k, HERO_TTL).map(Some(_)))
-              .map(view(a, propId, _))
+          .traverse { case (a, propId, heroMeta) =>
+            val heroAllowed = heroMeta.s3Key.filter(_.nonEmpty).filter { _ =>
+              val vis = heroMeta.visibility.getOrElse("household")
+              DocumentRepo.canAccessVisibility(p, authz, vis, heroMeta.ownerId) &&
+              heroMeta.propertyId.forall(scopedProps.contains)
+            }
+            val tags = tagsMap.getOrElse(a.id, Nil).map { case (tid, tname) => TagRef(tid, tname) }
+            heroAllowed
+              .fold(IO.pure(Option.empty[String]))(k =>
+                store.presignGet(k, HERO_TTL).map(u => Some(Thumbnails.appendSizeParam(u, "medium")))
+              )
+              .map(hUrl => view(a, propId, hUrl, tags))
           }
-          .map(vs => Right(vs): Out[List[AssetView]])
+          .map { vs =>
+            val filtered = withPhoto match {
+              case Some(true) => vs.filter(_.hasPhoto)
+              case Some(false) => vs.filterNot(_.hasPhoto)
+              case None => vs
+            }
+            Right(filtered): Out[List[AssetView]]
+          }
     }
   }
 
@@ -267,8 +318,34 @@ object Assets {
         }
     }
 
-  def detail(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[AssetDetail]] =
-    loadDetail(p, id).transact(xa)
+  def detail(
+      xa: Transactor[IO],
+      p: Principal,
+      id: UUID,
+      storeOpt: Option[ObjectStore] = None
+  ): IO[Out[AssetDetail]] =
+    loadDetail(p, id).transact(xa).flatMap {
+      case Left(e) => IO.pure(Left(e))
+      case Right(det) =>
+        (storeOpt, det.heroDocumentId) match {
+          case (Some(st), Some(hDocId)) =>
+            (for {
+              authz <- Authz.forUser(p.userId, p.role, p.tenantId)
+              scoped <- PropertyRepo.listForPrincipal(p.tenantId, p.userId).map(_.map(_.id).toSet)
+              docOpt <- DocumentRepo.find(hDocId, p.tenantId)
+            } yield docOpt.filter(d => DocumentRepo.canAccessDocument(p, authz, scoped, d)).flatMap(_.s3Key))
+              .transact(xa)
+              .flatMap {
+                case Some(k) if k.nonEmpty =>
+                  st.presignGet(k, HERO_TTL)
+                    .map(u => Right(det.copy(heroUrl = Some(Thumbnails.appendSizeParam(u, "large")))))
+                case _ =>
+                  IO.pure(Right(det))
+              }
+          case _ =>
+            IO.pure(Right(det))
+        }
+    }
 
   def create(xa: Transactor[IO], p: Principal, req: CreateReq): IO[Out[AssetDetail]] = {
     if (!MODES.contains(req.trackingMode))
@@ -526,7 +603,8 @@ object Assets {
         Option[UUID],
         Option[String],
         Option[UUID],
-        Option[UUID]
+        Option[UUID],
+        Option[Boolean]
     ),
     (StatusCode, ApiError),
     List[AssetView],
@@ -543,9 +621,10 @@ object Assets {
       .in(query[Option[String]]("status"))
       .in(query[Option[UUID]]("tag"))
       .in(query[Option[UUID]]("location"))
+      .in(query[Option[Boolean]]("withPhoto"))
       .errorOut(err)
       .out(jsonBody[List[AssetView]])
-      .summary("List assets (Principal-private; tenant-scoped)")
+      .summary("List assets (Principal-private; tenant-scoped; batch hero medium URLs + tag pills)")
 
   val detailEndpoint: Endpoint[String, UUID, (StatusCode, ApiError), AssetDetail, Any] =
     sttp.tapir.endpoint.get
@@ -619,10 +698,12 @@ object Assets {
   def serverEndpoints(a: Auth, xa: Transactor[IO], store: ObjectStore): List[ServerEndpoint[Any, IO]] = List(
     listEndpoint
       .serverSecurityLogic(a.securityLogic)
-      .serverLogic(p => { case (cat, q, vert, prop, coll, st, tag, loc) =>
-        list(xa, p, store, cat, q, vert, prop, coll, st, tag, loc)
+      .serverLogic(p => { case (cat, q, vert, prop, coll, st, tag, loc, wp) =>
+        list(xa, p, store, cat, q, vert, prop, coll, st, tag, loc, wp)
       }),
-    detailEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => detail(xa, p, id)),
+    detailEndpoint
+      .serverSecurityLogic(a.securityLogic)
+      .serverLogic(p => (id: UUID) => detail(xa, p, id, Some(store))),
     createEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: CreateReq) => create(xa, p, r)),
     patchEndpoint
       .serverSecurityLogic(a.securityLogic)

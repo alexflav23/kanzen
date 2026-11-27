@@ -38,7 +38,7 @@ object Api {
       else new com.kanzen.calendar.HttpCalendarSync(xa, wsAuth)
     val devEps = dev.map(Dev.serverEndpoint).toList ++ dev.map(_ => Dev.outboxServerEndpoint(xa)).toList
     val public = interp.toRoutes(
-      Blobs.serverEndpoints(store, blobSecret) ++ Tenants.publicServerEndpoints(xa, mailer, blobSecret)
+      Blobs.serverEndpoints(store, blobSecret, Some(xa)) ++ Tenants.publicServerEndpoints(xa, mailer, blobSecret)
         ++ Calendar.publicServerEndpoints(xa, blobSecret)
     )
     val secured = interp.toRoutes(
@@ -50,7 +50,7 @@ object Api {
       ) ++ Properties.serverEndpoints(auth, xa)
         ++ Locations.serverEndpoints(auth, xa) ++ Defects.serverEndpoints(auth, xa)
         ++ Assets.serverEndpoints(auth, xa, store) ++ Valuations.serverEndpoints(auth, xa)
-        ++ AssetEvents.serverEndpoints(auth, xa) ++ Provenance.serverEndpoints(auth, xa)
+        ++ AssetEvents.serverEndpoints(auth, xa, Some(store)) ++ Provenance.serverEndpoints(auth, xa)
         ++ Templates.serverEndpoints(auth, xa) ++ Documents.serverEndpoints(auth, xa, store)
         ++ People.serverEndpoints(auth, xa, Some(store)) ++ Vendors.serverEndpoints(auth, xa, Some(store))
         ++ Bank.serverEndpoints(auth, xa) ++ Receipts.serverEndpoints(auth, xa, Some(store))
@@ -64,10 +64,12 @@ object Api {
         ++ Restructure.serverEndpoints(auth, xa) ++ Onboarding.serverEndpoints(auth, xa)
         ++ Calendar.serverEndpoints(auth, xa, blobSecret)
         ++ Agent.serverEndpoints(auth, xa) ++ Inbox.serverEndpoints(auth, xa, Some(store))
-        ++ Collab.serverEndpoints(auth, xa) ++ Drive.serverEndpoints(auth, xa, store, driveClient)
+        ++ Collab.serverEndpoints(auth, xa) ++ Unfurl.serverEndpoints(auth, xa, Some(store))
+        ++ Drive.serverEndpoints(auth, xa, store, driveClient)
         ++ Search.serverEndpoints(
           auth,
-          xa
+          xa,
+          Some(store)
         ) ++ NlQuery.serverEndpoints(auth, xa)
         ++ Backup.serverEndpoints(auth, xa, Some(store))
         ++ Wealth.serverEndpoints(auth, xa) ++ Investments.serverEndpoints(auth, xa)
@@ -85,7 +87,7 @@ object Api {
       Locations.endpoints ++ Defects.endpoints ++ Assets.endpoints ++ Valuations.endpoints ++
       AssetEvents.endpoints ++ Provenance.endpoints ++ Templates.endpoints ++ Documents.endpoints ++ Drive.endpoints ++
       People.endpoints ++ Vendors.endpoints ++ Bank.endpoints ++ Receipts.endpoints ++ Reconciliation.endpoints ++
-      Ledger.endpoints ++ Expenses.endpoints ++ Tax.endpoints ++ Finance.endpoints ++ Dashboard.endpoints ++ Tasks.endpoints ++ Lists.endpoints ++ Maintenance.endpoints ++ Products.endpoints ++ Notifications.endpoints ++ Extensibility.endpoints ++ DataQuality.endpoints ++ Fx.endpoints ++ Restructure.endpoints ++ Onboarding.endpoints ++ Calendar.endpoints ++ Agent.endpoints ++ Inbox.endpoints ++ Collab.endpoints ++ Search.endpoints ++ NlQuery.endpoints ++ Backup.endpoints ++ Wealth.endpoints ++ Investments.endpoints ++ Insights.endpoints ++ Impersonate.endpoints ++ Roles.endpoints ++ RbacAdmin.endpoints ++ Audit.endpoints ++ Collections.endpoints ++ Groups.endpoints ++ Brands.endpoints ++ Workspace.endpoints ++ dev
+      Ledger.endpoints ++ Expenses.endpoints ++ Tax.endpoints ++ Finance.endpoints ++ Dashboard.endpoints ++ Tasks.endpoints ++ Lists.endpoints ++ Maintenance.endpoints ++ Products.endpoints ++ Notifications.endpoints ++ Extensibility.endpoints ++ DataQuality.endpoints ++ Fx.endpoints ++ Restructure.endpoints ++ Onboarding.endpoints ++ Calendar.endpoints ++ Agent.endpoints ++ Inbox.endpoints ++ Collab.endpoints ++ Unfurl.endpoints ++ Search.endpoints ++ NlQuery.endpoints ++ Backup.endpoints ++ Wealth.endpoints ++ Investments.endpoints ++ Insights.endpoints ++ Impersonate.endpoints ++ Roles.endpoints ++ RbacAdmin.endpoints ++ Audit.endpoints ++ Collections.endpoints ++ Groups.endpoints ++ Brands.endpoints ++ Workspace.endpoints ++ dev
         .map(_ => Dev.endpoint)
         .toList
     val docs = interp.toRoutes(SwaggerInterpreter().fromEndpoints[IO](swagger, "Kanzen API", "0.1.0"))

@@ -35,10 +35,11 @@ object BackupRepo {
     "quality_scan_runs" -> "Operational data-quality scan execution telemetry",
     "login_identities" -> "IdP subject bindings re-linked automatically on Cognito sign-in (#11)",
     "device_tokens" -> "Ephemeral per-device APNs/FCM push tokens re-registered by active mobile clients",
-    "notifications" -> "Operational fanout inbox derived from event_outbox"
+    "notifications" -> "Operational fanout inbox derived from event_outbox",
+    "deferred_notifications" -> "Transient operational quiet-hours deferral queue; drained once quiet window ends"
   )
 
-  /** Dependency order across all 89 durable tenant-owned + tenant-custom hybrid tables: parents before children.
+  /** Dependency order across all durable tenant-owned + tenant-custom hybrid tables: parents before children.
     * Self-referencing and cyclic nullable FKs ([[deferredUuidCols]] / [[deferredTextCols]]) are nulled in Pass 1 and
     * applied in Pass 2 so arbitrary hierarchies and mutual links restore cleanly without superuser trigger bypasses.
     */
@@ -46,8 +47,10 @@ object BackupRepo {
     "users",
     "tenant_setup",
     "tenant_preferences",
+    "tenant_notification_policies",
     "trust_settings",
     "notification_subscriptions",
+    "user_notification_preferences",
     "workspace_integrations",
     "workspace_calendar_map",
     "roles",
@@ -175,7 +178,9 @@ object BackupRepo {
     "teams" -> List("parent_team_id"),
     "wealth_entities" -> List("parent_entity_id"),
     "gl_transactions" -> List("reverses_transaction_id"),
-    "receipt_parse_runs" -> List("superseded_by_run_id")
+    "receipt_parse_runs" -> List("superseded_by_run_id"),
+    "calendar_event_refs" -> List("recurrence_master_id"),
+    "tasks" -> List("recurrence_master_id")
   )
 
   /** Nullable text self-FK on `roles(name)`. */
@@ -183,6 +188,8 @@ object BackupRepo {
 
   /** Foreign-key columns in archive tables pointing to tenant-owned parent tables with `id` UUID PKs. */
   private val fkChecks: Map[String, List[(String, String)]] = Map(
+    "tenant_notification_policies" -> List("updated_by" -> "users"),
+    "user_notification_preferences" -> List("user_id" -> "users"),
     "properties" -> List("owner_id" -> "users", "task_project_id" -> "task_projects"),
     "locations" -> List("owner_id" -> "users", "property_id" -> "properties", "parent_id" -> "locations"),
     "assets" -> List(
@@ -220,7 +227,8 @@ object BackupRepo {
     ),
     "bills" -> List("property_id" -> "properties"),
     "expenses" -> List("property_id" -> "properties", "category_id" -> "categories"),
-    "tasks" -> List("project_id" -> "task_projects"),
+    "tasks" -> List("project_id" -> "task_projects", "recurrence_master_id" -> "tasks"),
+    "calendar_event_refs" -> List("property_id" -> "properties", "recurrence_master_id" -> "calendar_event_refs"),
     "shopping_lists" -> List("property_id" -> "properties"),
     "list_items" -> List("list_id" -> "shopping_lists", "product_id" -> "products"),
     "products" -> List(
@@ -295,6 +303,7 @@ object BackupRepo {
   private val tablesWithoutUuidId: Set[String] = Set(
     "tenant_setup",
     "tenant_preferences",
+    "tenant_notification_policies",
     "trust_settings",
     "roles",
     "role_sets",

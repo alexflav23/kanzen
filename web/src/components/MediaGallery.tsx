@@ -84,7 +84,7 @@ export function MediaGallery({
 
   const accept = (list: FileList | null) => {
     if (!list) return;
-    const files = Array.from(list).filter((f) => f.type.startsWith("image/") || f.type === "application/pdf");
+    const files = Array.from(list).filter((f) => f.type.startsWith("image/"));
     if (files.length) upload.mutate(files);
   };
   const isImg = (ct: string | null) => !!ct && ct.startsWith("image/");
@@ -104,10 +104,10 @@ export function MediaGallery({
           <div {...stylex.props(styles.thumb, hoverReveal.group)} key={d.id}>
             {isImg(d.contentType) ? (
               <button type="button" {...stylex.props(styles.viewBtn)} aria-label={`View ${d.name}`} onClick={() => setViewer(images.indexOf(d))}>
-                <img {...stylex.props(styles.img)} src={d.url} alt={d.name} loading="lazy" />
+                <img {...stylex.props(styles.img)} src={d.thumbnailUrl ?? d.url} alt={d.name} loading="lazy" />
               </button>
             ) : (
-              <a {...stylex.props(styles.fileLink)} href={d.url} target="_blank" rel="noreferrer" aria-label={`Open ${d.name}`} data-testid="file-tile">
+              <a {...stylex.props(styles.fileLink)} href={d.originalUrl ?? d.url} target="_blank" rel="noreferrer" aria-label={`Open ${d.name}`} data-testid="file-tile">
                 <DocIcon size={20} />
                 <span {...stylex.props(styles.fileName)}>{d.name.split(".").pop()?.slice(0, 4) ?? "file"}</span>
               </a>

@@ -21,6 +21,7 @@ const styles = stylex.create({
   input: { width: "100%", padding: "16px 18px", border: 0, borderBottom: `1px solid ${colors.line}`, fontSize: "16px", color: colors.ink, backgroundColor: colors.bgElev, outline: "none", boxSizing: "border-box" },
   list: { maxHeight: "54vh", overflowY: "auto" },
   row: { display: "flex", alignItems: "center", gap: "10px", padding: "12px 18px", borderBottom: `1px solid ${colors.line}`, cursor: "pointer" },
+  hitThumb: { width: "28px", height: "28px", borderRadius: radius.sm, objectFit: "cover", flexShrink: 0, backgroundColor: colors.bgSunken, border: `1px solid ${colors.line}` },
   grow: { flex: 1, minWidth: 0 },
   title: { fontSize: "14px", fontWeight: 500, color: colors.ink },
   sub: { fontSize: "12px", color: colors.ink3 },
@@ -335,6 +336,15 @@ function CommandPaletteBody({ onNavigate }: { onNavigate: (route: string) => voi
                 data-testid="cmdk-result"
                 onClick={() => handleHitClick(h)}
               >
+                {h.thumbnailUrl && (
+                  <img
+                    {...stylex.props(styles.hitThumb)}
+                    src={h.thumbnailUrl}
+                    alt=""
+                    loading="lazy"
+                    data-testid="cmdk-thumb"
+                  />
+                )}
                 <div {...stylex.props(styles.grow)}>
                   <div {...stylex.props(styles.title)}>{h.title}</div>
                   {h.subtitle && <div {...stylex.props(styles.sub)}>{h.subtitle}</div>}

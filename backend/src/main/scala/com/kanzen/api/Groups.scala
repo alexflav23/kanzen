@@ -30,6 +30,7 @@ object Groups {
 
   final case class GroupView(id: UUID, name: String, kind: String, notes: Option[String], memberCount: Int)
   final case class GroupRef(id: UUID, name: String, kind: String)
+  final case class GroupMemberView(assetId: UUID, title: String)
   final case class CreateReq(name: String, kind: String, notes: Option[String])
   final case class AddReq(groupId: UUID)
   final case class Ok(ok: Boolean)
@@ -50,6 +51,24 @@ object Groups {
             .map(gs =>
               Right(gs.map(g => GroupView(g.id, g.name, g.kind, g.notes, g.memberCount))): Out[List[GroupView]]
             )
+      }
+      .transact(xa)
+
+  def members(xa: Transactor[IO], p: Principal, groupId: UUID): IO[Out[List[GroupMemberView]]] =
+    Authz
+      .forUser(p.userId, p.role, p.tenantId)
+      .flatMap { authz =>
+        if (!authz.can(Actions.byKey("asset:view"))) (Left(forbidden): Out[List[GroupMemberView]]).pure[ConnectionIO]
+        else
+          GroupRepo.exists(groupId, p.tenantId).flatMap {
+            case false => (Left(notFound): Out[List[GroupMemberView]]).pure[ConnectionIO]
+            case true =>
+              GroupRepo
+                .members(groupId, p.tenantId)
+                .map(ms =>
+                  Right(ms.map { case (aid, title) => GroupMemberView(aid, title) }): Out[List[GroupMemberView]]
+                )
+          }
       }
       .transact(xa)
 
@@ -203,8 +222,17 @@ object Groups {
       .out(jsonBody[Ok])
       .summary("Remove an asset from a group (Manager+)")
 
+  val membersEndpoint: Endpoint[String, UUID, (StatusCode, ApiError), List[GroupMemberView], Any] =
+    sttp.tapir.endpoint.get
+      .securityIn(auth.bearer[String]())
+      .in("api" / "asset-groups" / path[UUID]("id") / "members")
+      .errorOut(err)
+      .out(jsonBody[List[GroupMemberView]])
+      .summary("List assets belonging to an asset group")
+
   def serverEndpoints(a: Auth, xa: Transactor[IO]): List[ServerEndpoint[Any, IO]] = List(
     listEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (_: Unit) => list(xa, p)),
+    membersEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => members(xa, p, id)),
     createEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (r: CreateReq) => create(xa, p, r)),
     forAssetEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => (id: UUID) => forAsset(xa, p, id)),
     addEndpoint.serverSecurityLogic(a.securityLogic).serverLogic(p => { case (id, r) => addToGroup(xa, p, id, r) }),
@@ -213,5 +241,6 @@ object Groups {
       .serverLogic(p => { case (id, gid) => removeFromGroup(xa, p, id, gid) })
   )
 
-  val endpoints: List[AnyEndpoint] = List(listEndpoint, createEndpoint, forAssetEndpoint, addEndpoint, removeEndpoint)
+  val endpoints: List[AnyEndpoint] =
+    List(listEndpoint, membersEndpoint, createEndpoint, forAssetEndpoint, addEndpoint, removeEndpoint)
 }

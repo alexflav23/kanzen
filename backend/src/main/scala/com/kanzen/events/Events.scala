@@ -30,6 +30,14 @@ object Events {
     val Scheduled = "maintenance.scheduled"
     val Completed = "maintenance.completed"
   }
+  object Product {
+    val Low = "product.low"
+    val LowStock = "product.low_stock"
+    val OutOfStock = "product.out_of_stock"
+  }
+  object Replenishment {
+    val Suggested = "replenishment.suggested"
+  }
   object Person {
     val Created = "person.created"
     val Updated = "person.updated"

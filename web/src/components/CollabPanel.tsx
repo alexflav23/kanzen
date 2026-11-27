@@ -17,15 +17,16 @@ import {
   type CLinkCandidate,
 } from "../services/collabInbox";
 import { listPeople } from "../services/people";
+import { splitKanzenUrls } from "../services/unfurl";
+import { LinkPreview } from "./LinkPreview";
 
-/** W9.4b-ii / Issue #39 — Reusable Collab panel (§11a):
-  *   - Internal comments + emojis + @mentions + click-to-edit + live presence
-  *   - Authorized generic cross-entity links picker (searching tenant-authorized assets, tasks, properties, vendors,
-  *     and documents).
+/** W9.4b-ii + W9.4b-iii / Issues #39 & #28 — Reusable Collab panel (§11a):
+  *   - Internal comments + emojis + @mentions + click-to-edit + live presence + authorized `<LinkPreview>` URL unfurling
+  *   - Authorized generic cross-entity links picker (assets, tasks, properties, vendors, documents, collections, people).
   * Internal-only — comment bodies never leave Kanzen.
   */
 const EMOJIS = ["😀", "😊", "👍", "🙏", "🎉", "✨", "❤️", "🔥", "✅", "❌", "⚠️", "🥂", "💡", "📌", "📅", "💰", "🏠", "🚗", "🛒", "☕", "📞", "📷", "🙂", "🫡"];
-const LINK_TYPES = ["all", "asset", "task", "property", "vendor", "document"] as const;
+const LINK_TYPES = ["all", "asset", "task", "property", "vendor", "document", "collection", "person"] as const;
 
 const ago = (iso: string) => {
   const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -49,6 +50,12 @@ const routeForTarget = (targetType: string, targetId: string): string => {
       return "/vendors";
     case "document":
       return "/documents";
+    case "collection":
+      return "/collections";
+    case "person":
+      return "/people";
+    case "product":
+      return "/products";
     case "email_thread":
       return `/inbox?thread=${targetId}`;
     default:
@@ -224,9 +231,22 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
       if (match) { out.push({ kind: "m", v: match }); i = at + 1 + match.length; }
       else { out.push({ kind: "t", v: "@" }); i = at + 1; }
     }
-    return out.map((p, k) => p.kind === "m"
-      ? <span key={k} {...stylex.props(styles.mention)}>@{p.v}</span>
-      : <span key={k}>{p.v}</span>);
+    return out.map((p, k) => {
+      if (p.kind === "m") {
+        return <span key={k} {...stylex.props(styles.mention)}>@{p.v}</span>;
+      }
+      const segs = splitKanzenUrls(p.v);
+      if (segs.length === 1 && segs[0].kind === "text") {
+        return <span key={k}>{p.v}</span>;
+      }
+      return (
+        <span key={k}>
+          {segs.map((s, si) =>
+            s.kind === "url" ? <LinkPreview key={`${k}-${si}`} url={s.url} /> : <span key={`${k}-${si}`}>{s.value}</span>,
+          )}
+        </span>
+      );
+    });
   };
 
   const filtered = mentionPicker

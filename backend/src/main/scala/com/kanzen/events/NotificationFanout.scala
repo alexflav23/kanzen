@@ -4,15 +4,31 @@ import cats.syntax.all._
 import com.kanzen.auth.Principal
 import com.kanzen.authz.{Authorizer, Authz}
 import com.kanzen.docs.{Document, DocumentRepo}
-import com.kanzen.notify.{NotificationRepo, Subscription, SubscriptionRepo}
+import com.kanzen.mail.OutboundEmailRepo
+import com.kanzen.notify.{
+  DeferredNotificationRepo,
+  NotificationPreferencesRepo,
+  NotificationRepo,
+  QuietHoursPolicy,
+  Subscription,
+  SubscriptionRepo,
+  TenantNotificationPolicy
+}
 import doobie.ConnectionIO
+import doobie.free.{connection => conn}
+import doobie.implicits._
+import doobie.postgres.implicits._
+import io.circe.Json
+import io.circe.syntax._
 
+import java.time.Instant
 import java.util.UUID
 
-/** F34 / Issue #20 — fans a domain event out to in-app notifications (+ push/email channels) for every matching
-  * subscription **in the same tenant**, **honouring F02 and document visibility (`hr_private` / `principal_private` /
-  * `private`) at delivery** (AC5): a recipient is never told about a subject they cannot read, and events never cross
-  * tenant boundaries.
+/** F34 / Issues #20 & #36 — fans a domain event out to notifications (`in_app`, `email`, `push`) for every matching
+  * subscription **in the same tenant**, **honouring F02, document visibility (`hr_private` / `principal_private` /
+  * `private`), tenant administrator channel/mandatory-event policies, and user IANA-timezone quiet hours** (deferring
+  * non-urgent deliveries during quiet hours into `deferred_notifications` while allowing urgent events to bypass
+  * immediately).
   */
 object NotificationFanout extends Consumer {
   val name = "NotificationFanout"
@@ -25,7 +41,8 @@ object NotificationFanout extends Consumer {
       case "bill" | "expense" | "reconciliation" | "ledger" | "payment" | "bank" =>
         Some("bill") // finance family — Staff have none
       case "asset" => Some("asset")
-      case "product" => Some("product")
+      case "product" | "replenishment" => Some("product")
+      case "list" => Some("list")
       case "task" => Some("task")
       case "document" => Some("document")
       case "person" | "leave" | "offboarding" => Some("person")
@@ -37,13 +54,21 @@ object NotificationFanout extends Consumer {
     case "task.assigned" => "Task assigned to you"
     case "task.comment.added" => "New comment on a task"
     case "product.out_of_stock" => "A product has run out"
-    case "product.low" => "A product is running low"
+    case "product.low" | "product.low_stock" => "A product is running low"
+    case "replenishment.suggested" => "Replenishment suggestion ready for review"
+    case "list.item_proposed" => "Purchase request awaiting review"
     case "bill.variance_flagged" => "A bill is outside its expected range"
     case "document.uploaded" => "Document uploaded"
+    case "security.alert" => "Security alert"
+    case "defect.urgent" => "Urgent property defect"
     case other => other
   }
 
-  def handle(evt: EventRepo.OutboxRow): ConnectionIO[Unit] = {
+  def handle(evt: EventRepo.OutboxRow): ConnectionIO[Unit] =
+    conn.delay(Instant.now()).flatMap(now => handleAt(evt, now))
+
+  /** Deterministic clock entrypoint for timezone/DST quiet-hours integration tests as well as live relay delivery. */
+  def handleAt(evt: EventRepo.OutboxRow, now: Instant): ConnectionIO[Unit] = {
     val c = evt.payload.hcursor
     val ownerId = c.get[UUID]("owner_id").toOption
     val subjType = c.downField("subject").get[String]("type").toOption
@@ -60,6 +85,9 @@ object NotificationFanout extends Consumer {
       case Some(owner) =>
         for {
           subs <- SubscriptionRepo.matching(evt.eventType, evt.tenantId)
+          policy <-
+            if (subs.nonEmpty) NotificationPreferencesRepo.getPolicy(evt.tenantId)
+            else NotificationPreferencesRepo.defaultPolicy(evt.tenantId).pure[ConnectionIO]
           docOpt <- (subjType, subjId) match {
             case (Some("document"), Some(did)) => DocumentRepo.find(did, evt.tenantId)
             case _ => Option.empty[Document].pure[ConnectionIO]
@@ -67,19 +95,23 @@ object NotificationFanout extends Consumer {
           authzBySub <- subs
             .traverse(s => Authz.forUser(s.userId, s.role, evt.tenantId).map(s.userId -> _))
             .map(_.toMap)
-          _ <- subs.traverse_(s => fanOne(evt, owner, subjType, subjId, gate, docOpt, payloadVisibility, s, authzBySub))
+          _ <- subs.traverse_(s =>
+            fanOne(evt, now, owner, subjType, subjId, gate, docOpt, payloadVisibility, policy, s, authzBySub)
+          )
         } yield ()
     }
   }
 
   private def fanOne(
       evt: EventRepo.OutboxRow,
+      now: Instant,
       owner: UUID,
       subjType: Option[String],
       subjId: Option[UUID],
       gate: Option[String],
       docOpt: Option[Document],
       payloadVisibility: Option[String],
+      policy: TenantNotificationPolicy,
       s: Subscription,
       authzBySub: Map[UUID, Authorizer]
   ): ConnectionIO[Unit] = {
@@ -96,26 +128,101 @@ object NotificationFanout extends Consumer {
     }
 
     if (!resourceOk || !visibilityOk) ().pure[ConnectionIO]
-    else
-      NotificationRepo
-        .insert(
-          s.userId,
-          owner,
-          evt.id,
-          evt.eventType,
-          title(evt.eventType),
-          None,
-          subjType,
-          subjId,
-          s.channels,
-          evt.tenantId
-        )
-        .void
+    else {
+      val subChannels = s.channels.asArray
+        .map(_.flatMap(_.asString).toSet)
+        .filter(_.nonEmpty)
+        .getOrElse(Set("in_app"))
+
+      NotificationPreferencesRepo.getUserPreferences(evt.tenantId, s.userId).flatMap { prefs =>
+        val effChannels = QuietHoursPolicy.effectiveChannelsForEvent(evt.eventType, subChannels, prefs, policy)
+        if (effChannels.isEmpty) ().pure[ConnectionIO]
+        else {
+          val notifTitle = title(evt.eventType)
+          val urgent = QuietHoursPolicy.isUrgent(evt.eventType, evt.payload, policy)
+          val quietEndOpt = if (urgent) None else QuietHoursPolicy.quietWindowEnd(now, prefs)
+
+          quietEndOpt match {
+            case Some(deliverAfter) =>
+              val deferPayload = Json.obj(
+                "eventId" -> evt.id.asJson,
+                "ownerId" -> owner.asJson,
+                "eventPayload" -> evt.payload
+              )
+              effChannels.toList.sorted.traverse_ { ch =>
+                DeferredNotificationRepo
+                  .enqueueIdempotent(
+                    tenantId = evt.tenantId,
+                    userId = s.userId,
+                    channel = ch,
+                    eventType = evt.eventType,
+                    title = notifTitle,
+                    body = None,
+                    entityType = subjType,
+                    entityId = subjId,
+                    payload = deferPayload,
+                    dedupeKey = s"${evt.id}:$ch",
+                    deliverAfter = deliverAfter
+                  )
+                  .void
+              }
+
+            case None =>
+              val inAppAndPush = (effChannels & Set("in_app", "push")).toList.sorted
+              val insertNotif =
+                if (inAppAndPush.nonEmpty)
+                  NotificationRepo
+                    .insert(
+                      s.userId,
+                      owner,
+                      evt.id,
+                      evt.eventType,
+                      notifTitle,
+                      None,
+                      subjType,
+                      subjId,
+                      Json.fromValues(inAppAndPush.map(Json.fromString)),
+                      evt.tenantId
+                    )
+                    .void
+                else ().pure[ConnectionIO]
+
+              val recordEmail =
+                if (effChannels.contains("email"))
+                  sql"select email from users where id = ${s.userId} and tenant_id = ${evt.tenantId}"
+                    .query[String]
+                    .option
+                    .flatMap {
+                      case Some(email) if email.trim.nonEmpty =>
+                        OutboundEmailRepo
+                          .recordIdempotent(
+                            Some(evt.tenantId),
+                            email.trim,
+                            notifTitle,
+                            notifTitle,
+                            "notification",
+                            Some(s"notif:${evt.id}:${s.userId}")
+                          )
+                          .void
+                      case _ => ().pure[ConnectionIO]
+                    }
+                else ().pure[ConnectionIO]
+
+              insertNotif *> recordEmail
+          }
+        }
+      }
+    }
   }
 }
 
 /** The standard sandbox consumer set wired into the relay. */
 object Consumers {
   val sandbox: List[Consumer] =
-    List(NotificationFanout, com.kanzen.index.IndexConsumer, com.kanzen.calendar.CalendarSyncConsumer)
+    List(
+      PurchaseRequestConsumer,
+      NotificationFanout,
+      com.kanzen.index.IndexConsumer,
+      com.kanzen.calendar.CalendarSyncConsumer
+    )
 }
