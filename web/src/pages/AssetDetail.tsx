@@ -13,6 +13,7 @@ import { Timeline } from "../components/Timeline";
 import { Bar } from "../components/Bar";
 import { ActivityFeed } from "../features/audit/ActivityFeed";
 import { LinkedEmails } from "../components/LinkedEmails";
+import { CollabPanel } from "../components/CollabPanel";
 import { ProvenanceParties } from "../components/ProvenanceParties";
 import {
   changeCustody, editAsset, getAsset, getAssetHistory, getAssetTimeline, getInsurance, getValuations, listAssets,
@@ -472,6 +473,14 @@ export function AssetDetail() {
       </div>
 
       <LinkedEmails targetType="asset" targetId={id} />
+
+      <div {...stylex.props(styles.section)}>
+        <CollabPanel
+          entityType="asset"
+          entityId={id}
+          helper="Internal asset notes, @mentions, and cross-record links stay private to household members."
+        />
+      </div>
 
       <div {...stylex.props(styles.layout)}>
         <Card>

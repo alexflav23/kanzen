@@ -11,7 +11,8 @@ import { AgentRibbon } from "../components/AgentRibbon";
 import { ProposalReviewModal } from "../components/ProposalReviewModal";
 import { ReplyComposer } from "../components/ReplyComposer";
 import { CollabPanel } from "../components/CollabPanel";
-import { Check, Inbox as InboxIcon, Documents, Mail, Tasks } from "../components/icons";
+import { InboxTour, INBOX_TOUR_STORAGE_KEY } from "../components/InboxTour";
+import { Check, Inbox as InboxIcon, Documents, Mail, Shield, Tasks } from "../components/icons";
 import { useAuth } from "../state/AuthContext";
 import { useRealtime } from "../realtime/RealtimeProvider";
 import { Loading, EmptyState, ErrorState } from "../components/states";
@@ -37,10 +38,11 @@ type RailSel = Folder | "mine";
 const FOLDERS: [Folder, string][] = [["inbox", "Inbox"], ["sent", "Sent"], ["spam", "Spam"], ["archive", "Archived"]];
 
 const styles = stylex.create({
-  header: { marginBottom: "16px" },
+  header: { marginBottom: "16px", display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" },
   eyebrow: { fontSize: "11px", letterSpacing: "0.08em", textTransform: "uppercase", color: colors.ink3, marginBottom: "8px", fontWeight: 600 },
   title: { fontSize: "30px", fontWeight: 600, letterSpacing: "-0.02em", color: colors.ink },
   desc: { color: colors.ink3, marginTop: "6px", fontSize: "14px", maxWidth: "560px" },
+  tourBtn: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "6px 12px", borderRadius: radius.pill, border: `1px solid ${colors.line}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", fontSize: "12px", fontFamily: "inherit" },
   mailboxBar: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px" },
   mailboxTabs: { display: "flex", flexWrap: "wrap", gap: "4px", flex: 1, minWidth: 0 },
   syncBtn: { display: "inline-flex", alignItems: "center", padding: "7px 13px", borderRadius: radius.pill, border: `1px solid ${colors.line}`, backgroundColor: colors.bg, color: colors.ink3, cursor: "pointer", fontSize: "12.5px", fontFamily: "inherit", flexShrink: 0, ":hover": { color: colors.ink } },
@@ -105,6 +107,7 @@ const styles = stylex.create({
   empty: { display: "grid", placeItems: "center", color: colors.ink3, fontSize: "13.5px", padding: "60px 20px" },
   attachRow: { display: "flex", flexWrap: "wrap", gap: "8px", borderTop: `1px solid ${colors.line}`, paddingTop: "14px" },
   attach: { display: "inline-flex", alignItems: "center", gap: "6px", padding: "5px 10px", borderRadius: radius.sm, backgroundColor: colors.bgSunken, color: colors.ink2, fontSize: "12px", border: `1px solid ${colors.line}` },
+  attachQuarantined: { borderColor: colors.danger, backgroundColor: colors.dangerSoft, color: colors.danger },
   toast: { position: "fixed", bottom: "24px", left: "50%", transform: "translateX(-50%)", zIndex: 80, backgroundColor: colors.ink, color: colors.bgElev, padding: "10px 18px", borderRadius: radius.md, fontSize: "13px", fontWeight: 500, boxShadow: colors.shadowPop },
 });
 
@@ -118,6 +121,13 @@ export function Inbox() {
   const [toast, setToast] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState<string | null>(null); // proposal id under review
   const [replying, setReplying] = useState(false);
+  const [tourOpen, setTourOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(INBOX_TOUR_STORAGE_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  });
   const draftTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const canReassign = role != null && role !== "staff";
 
@@ -175,10 +185,27 @@ export function Inbox() {
   return (
     <div>
       <header {...stylex.props(styles.header)}>
-        <div {...stylex.props(styles.eyebrow)}>Operations · Inbox</div>
-        <h1 {...stylex.props(styles.title)}>Inbox</h1>
-        <div {...stylex.props(styles.desc)}>Household mail, triaged by the agent into proposed actions — assign a thread, discuss it, turn it into a task, and mark it done.</div>
+        <div>
+          <div {...stylex.props(styles.eyebrow)}>Operations · Inbox</div>
+          <h1 {...stylex.props(styles.title)}>Inbox</h1>
+          <div {...stylex.props(styles.desc)}>Household mail, triaged by the agent into proposed actions — assign a thread, discuss it, turn it into a task, and mark it done.</div>
+        </div>
+        {!tourOpen && (
+          <button
+            type="button"
+            {...stylex.props(styles.tourBtn)}
+            data-testid="inbox-tour-reopen"
+            onClick={() => {
+              try { localStorage.removeItem(INBOX_TOUR_STORAGE_KEY); } catch { /* noop */ }
+              setTourOpen(true);
+            }}
+          >
+            Guided tour
+          </button>
+        )}
       </header>
+
+      <InboxTour open={tourOpen} onReopenChange={setTourOpen} />
 
       {inboxesQ.isPending ? <Loading /> : inboxesQ.isError ? <ErrorState error={inboxesQ.error} /> : (<>
         <div {...stylex.props(styles.mailboxBar)}>
@@ -280,9 +307,21 @@ export function Inbox() {
 
                   {detail.attachments.length > 0 && (
                     <div {...stylex.props(styles.attachRow)} data-testid="thread-attachments">
-                      {detail.attachments.map((a) => (
-                        <span key={a.id} {...stylex.props(styles.attach)} title={a.filename}><Documents size={13} /> {a.filename}</span>
-                      ))}
+                      {detail.attachments.map((a) => {
+                        const qStatus = a.quarantineStatus ?? "clean";
+                        const unsafe = qStatus !== "clean";
+                        return (
+                          <span
+                            key={a.id}
+                            {...stylex.props(styles.attach, unsafe && styles.attachQuarantined)}
+                            title={unsafe ? `${a.filename} — ${qStatus}${a.quarantineReason ? `: ${a.quarantineReason}` : ""}` : a.filename}
+                            data-testid={unsafe ? "attachment-quarantined" : "attachment-clean"}
+                          >
+                            {unsafe ? <Shield size={13} /> : <Documents size={13} />} {a.filename}
+                            {unsafe && <Pill tone="danger">{qStatus}</Pill>}
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
 

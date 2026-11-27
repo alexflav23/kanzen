@@ -4,6 +4,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Card, CardHeader, CardTitle, CardRow } from "../components/Card";
+import { CollabPanel } from "../components/CollabPanel";
 import { Pill, type PillTone } from "../components/Pill";
 import { Box, Plus, Check, X, Alert, Wrench, Documents as DocIcon, ChevronRight, ChevronDown, Move, Trash, Tasks, Receipt } from "../components/icons";
 import { getProperty, patchProperty, archiveProperty, type PropertyDetail } from "../services/properties";
@@ -588,6 +589,13 @@ export function PropertyBible() {
               </div>
             </div>
           </Card>
+          <div {...stylex.props(styles.full)}>
+            <CollabPanel
+              entityType="property"
+              entityId={p.id}
+              helper="Property operational notes, @mentions, and linked records stay private inside Kanzen."
+            />
+          </div>
         </div>
         </>
       )}

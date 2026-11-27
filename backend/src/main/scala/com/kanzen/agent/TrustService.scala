@@ -12,14 +12,17 @@ import java.util.UUID
   */
 object TrustService {
   val financialCategories: Set[String] = Set("Bill / Invoice", "Receipt", "Asset")
+  val lockedActionTypes: Set[String] = Set("create_receipt", "reconcile_bill", "propose_asset")
 
   def locked(category: String): Boolean = financialCategories.contains(category)
+
+  def lockedAction(actionType: String): Boolean = lockedActionTypes.contains(actionType)
 
   def effectiveRouting(category: String, requested: String): String =
     if (locked(category)) "review" else requested
 
-  def canAutoExecute(category: String, requestedRouting: String): Boolean =
-    !locked(category) && effectiveRouting(category, requestedRouting) == "auto"
+  def canAutoExecute(category: String, requestedRouting: String, actionType: Option[String] = None): Boolean =
+    !locked(category) && !actionType.exists(lockedAction) && effectiveRouting(category, requestedRouting) == "auto"
 }
 
 object TrustRepo {

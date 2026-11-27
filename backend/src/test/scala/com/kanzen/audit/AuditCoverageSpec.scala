@@ -29,6 +29,7 @@ object AuditCoverageSpec extends SimpleIOSuite {
       Provenance.endpoints ++
       Templates.endpoints ++
       Documents.endpoints ++
+      Drive.endpoints ++
       People.endpoints ++
       Vendors.endpoints ++
       Bank.endpoints ++
@@ -101,6 +102,9 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "PATCH /api/tenant/preferences",
     "POST /api/workspace/connect",
     "POST /api/workspace/calendar",
+    "POST /api/workspace/queues/retry",
+    "POST /api/workspace/mailboxes/provision",
+    "POST /api/workspace/calendar/sync",
     // Properties, Locations, Defects
     "POST /api/properties",
     "PATCH /api/properties/{id}",
@@ -139,12 +143,14 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/data-quality/scan",
     "POST /api/data-quality/{flagId}/resolve",
     "POST /api/data-quality/{flagId}/dismiss",
-    // Documents
+    // Documents & Drive
     "POST /api/documents",
     "POST /api/documents/{id}/links",
     "DELETE /api/documents/{id}/links/{targetType}/{targetId}",
     "DELETE /api/documents/{id}/from/{targetType}/{targetId}",
     "DELETE /api/documents/{id}",
+    "POST /api/drive/import",
+    "POST /api/drive/export",
     // People & Vendors & Brands
     "POST /api/people",
     "POST /api/people/{id}/photo",
@@ -222,8 +228,11 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/inbox/threads/{id}/task",
     "POST /api/inbox/proposals/{id}/confirm",
     "POST /api/inbox/proposals/{id}/reject",
+    "POST /api/inbox/ingest-eml",
     "POST /api/comments",
     "PATCH /api/comments/{id}",
+    "POST /api/collab/links",
+    "DELETE /api/collab/links/{id}",
     "POST /api/chats",
     // Backup, Wealth, Investments
     "POST /api/backup/export",

@@ -1,18 +1,31 @@
 import * as stylex from "@stylexjs/stylex";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { colors, radius } from "../styles/tokens.stylex";
 import { Avatar } from "./Avatar";
-import { Check, X } from "./icons";
+import { Check, Plus, X } from "./icons";
 import { useAuth } from "../state/AuthContext";
 import { useRealtime, usePresence } from "../realtime/RealtimeProvider";
-import { addComment, editComment, getComments, type CCollabComment } from "../services/collabInbox";
+import * as collabService from "../services/collabInbox";
+import {
+  addComment,
+  editComment,
+  getComments,
+  type CCollabComment,
+  type CEntityLink,
+  type CLinkCandidate,
+} from "../services/collabInbox";
 import { listPeople } from "../services/people";
 
-/** W9.4b-ii — the reusable Collab panel (§11a). Comments + emojis + @mentions + click-to-edit. Mounted on the inbox
- *  thread today; droppable onto any entity (asset, task, property, …) with one line. Internal-only — comment bodies
- *  never leave Kanzen (V2-AC7). */
+/** W9.4b-ii / Issue #39 — Reusable Collab panel (§11a):
+  *   - Internal comments + emojis + @mentions + click-to-edit + live presence
+  *   - Authorized generic cross-entity links picker (searching tenant-authorized assets, tasks, properties, vendors,
+  *     and documents).
+  * Internal-only — comment bodies never leave Kanzen.
+  */
 const EMOJIS = ["😀", "😊", "👍", "🙏", "🎉", "✨", "❤️", "🔥", "✅", "❌", "⚠️", "🥂", "💡", "📌", "📅", "💰", "🏠", "🚗", "🛒", "☕", "📞", "📷", "🙂", "🫡"];
+const LINK_TYPES = ["all", "asset", "task", "property", "vendor", "document"] as const;
 
 const ago = (iso: string) => {
   const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -23,6 +36,26 @@ const ago = (iso: string) => {
   return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 };
 
+const routeForTarget = (targetType: string, targetId: string): string => {
+  switch (targetType) {
+    case "asset":
+    case "vehicle":
+      return `/inventory/${targetId}`;
+    case "property":
+      return `/properties/${targetId}`;
+    case "task":
+      return "/tasks";
+    case "vendor":
+      return "/vendors";
+    case "document":
+      return "/documents";
+    case "email_thread":
+      return `/inbox?thread=${targetId}`;
+    default:
+      return "/";
+  }
+};
+
 export function CollabPanel({ entityType, entityId, title = "Internal notes", helper }: {
   entityType: string;
   entityId: string;
@@ -31,15 +64,25 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
 }) {
   const { token, userId } = useAuth();
   const qc = useQueryClient();
-  const commentsQ = useQuery({ queryKey: ["collab-comments", entityType, entityId, token], queryFn: () => getComments(entityType, entityId, token) });
+  const isChat = entityType === "chat";
+  const hasLinksApi = !isChat && typeof collabService.listCollabLinks === "function";
+
+  const commentsQ = useQuery({
+    queryKey: ["collab-comments", entityType, entityId, token],
+    queryFn: () => getComments(entityType, entityId, token),
+  });
+  const linksQ = useQuery({
+    queryKey: ["collab-links", entityType, entityId, token],
+    queryFn: () => collabService.listCollabLinks(entityType, entityId, token),
+    enabled: hasLinksApi && Boolean(entityId),
+  });
   const peopleQ = useQuery({ queryKey: ["people", token], queryFn: () => listPeople(token) });
-  // user id → display name (only people who *are* users; you can only mention real users)
+
   const mentionable = useMemo(
     () => (peopleQ.data ?? []).flatMap((p) => (p.userId ? [{ userId: p.userId, name: p.name, colour: p.colour }] : [])),
     [peopleQ.data],
   );
   const usersById = useMemo(() => new Map(mentionable.map((u) => [u.userId, u.name])), [mentionable]);
-  // F47 — userId → identity colour, used to glow the comment author avatar so the eye tracks "who" without reading text
   const coloursByUser = useMemo(() => new Map(mentionable.map((u) => [u.userId, u.colour ?? null])), [mentionable]);
 
   const [body, setBody] = useState("");
@@ -47,10 +90,22 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showEmoji, setShowEmoji] = useState(false);
   const [mentionPicker, setMentionPicker] = useState<{ atIdx: number; prefix: string } | null>(null);
+
+  const [showLinkPicker, setShowLinkPicker] = useState(false);
+  const [linkQuery, setLinkQuery] = useState("");
+  const [linkType, setLinkType] = useState<string>("all");
+
+  const candidatesQ = useQuery({
+    queryKey: ["collab-link-targets", linkQuery, linkType, token],
+    queryFn: () =>
+      collabService.searchCollabLinkTargets(linkQuery, linkType === "all" ? null : linkType, token),
+    enabled: showLinkPicker && typeof collabService.searchCollabLinkTargets === "function",
+  });
+
   const taRef = useRef<HTMLTextAreaElement>(null);
   const invalidate = () => qc.invalidateQueries({ queryKey: ["collab-comments", entityType, entityId] });
+  const invalidateLinks = () => qc.invalidateQueries({ queryKey: ["collab-links", entityType, entityId] });
 
-  // F48 — someone else's comment/edit on THIS entity lands without a refresh (the realtime push invalidates the query).
   useRealtime((ev) => {
     if (
       (ev.eventType === "comment.created" || ev.eventType === "comment.edited") &&
@@ -59,9 +114,11 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
     ) {
       invalidate();
     }
+    if (ev.eventType === "link.created" || ev.eventType === "link.deleted") {
+      invalidateLinks();
+    }
   });
 
-  // F48 RT.3 — who else is looking at this entity right now (live presence dots in the header).
   const presentUsers = usePresence(entityType, entityId);
 
   const addM = useMutation({
@@ -72,6 +129,23 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
     mutationFn: (id: string) => editComment(id, body.trim(), mentions, token),
     onSuccess: () => { setEditingId(null); setBody(""); setMentions([]); invalidate(); },
   });
+  const addLinkM = useMutation({
+    mutationFn: (cand: CLinkCandidate) =>
+      collabService.addCollabLink(
+        { entityType, entityId, targetType: cand.targetType, targetId: cand.targetId },
+        token,
+      ),
+    onSuccess: () => {
+      setShowLinkPicker(false);
+      setLinkQuery("");
+      invalidateLinks();
+    },
+  });
+  const removeLinkM = useMutation({
+    mutationFn: (linkId: string) => collabService.removeCollabLink(linkId, token),
+    onSuccess: () => invalidateLinks(),
+  });
+
   const isEdit = editingId != null;
   const submit = () => { if (isEdit) editM.mutate(editingId!); else addM.mutate(); };
 
@@ -89,7 +163,6 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
     });
   };
 
-  // @mention autocomplete — triggered by an @ followed by word chars at the caret
   const onBodyChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const v = e.target.value;
     setBody(v);
@@ -124,15 +197,19 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
   };
   const cancelEdit = () => { setEditingId(null); setBody(""); setMentions([]); };
 
-  // close emoji picker on Esc / outside click
   useEffect(() => {
-    if (!showEmoji && !mentionPicker) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setShowEmoji(false); setMentionPicker(null); } };
+    if (!showEmoji && !mentionPicker && !showLinkPicker) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowEmoji(false);
+        setMentionPicker(null);
+        setShowLinkPicker(false);
+      }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showEmoji, mentionPicker]);
+  }, [showEmoji, mentionPicker, showLinkPicker]);
 
-  // render a comment body — @Name segments matching a known mention become chips
   const renderBody = (c: CCollabComment) => {
     const names = c.mentions.map((u) => usersById.get(u)).filter(Boolean) as string[];
     const out: Array<{ kind: "t"; v: string } | { kind: "m"; v: string }> = [];
@@ -154,19 +231,103 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
     ? mentionable.filter((m) => m.name.toLowerCase().startsWith(mentionPicker.prefix)).slice(0, 6)
     : [];
 
+  const linkedItems: CEntityLink[] = linksQ.data ?? [];
+  const linkedKeySet = new Set(linkedItems.map((l) => `${l.targetType}:${l.targetId}`));
+  const candidateItems = (candidatesQ.data ?? []).filter(
+    (c) => !(c.targetType === entityType && c.targetId === entityId) && !linkedKeySet.has(`${c.targetType}:${c.targetId}`),
+  );
+
   return (
     <section {...stylex.props(styles.surface)} aria-label={title} data-testid="collab-panel">
       <div {...stylex.props(styles.head)}>
         <span>{title}</span>
-        {presentUsers.length > 0 && (
-          <span {...stylex.props(styles.presence)} data-testid="presence" title={`${presentUsers.length} also viewing`}>
-            {presentUsers.slice(0, 3).map((uid) => (
-              <Avatar key={uid} name={usersById.get(uid) ?? "Someone"} size={18} colour={coloursByUser.get(uid) ?? null} />
-            ))}
-            <span {...stylex.props(styles.presenceLabel)}>{presentUsers.length === 1 ? "1 here" : `${presentUsers.length} here`}</span>
-          </span>
-        )}
+        <div {...stylex.props(styles.headRight)}>
+          {presentUsers.length > 0 && (
+            <span {...stylex.props(styles.presence)} data-testid="presence" title={`${presentUsers.length} also viewing`}>
+              {presentUsers.slice(0, 3).map((uid) => (
+                <Avatar key={uid} name={usersById.get(uid) ?? "Someone"} size={18} colour={coloursByUser.get(uid) ?? null} />
+              ))}
+              <span {...stylex.props(styles.presenceLabel)}>{presentUsers.length === 1 ? "1 here" : `${presentUsers.length} here`}</span>
+            </span>
+          )}
+          {hasLinksApi && (
+            <button
+              type="button"
+              {...stylex.props(styles.linkOpenBtn)}
+              data-testid="collab-link-open"
+              onClick={() => setShowLinkPicker((s) => !s)}
+            >
+              <Plus size={11} /> Link record
+            </button>
+          )}
+        </div>
       </div>
+
+      {hasLinksApi && linkedItems.length > 0 && (
+        <div {...stylex.props(styles.linksBar)} data-testid="collab-links-bar">
+          {linkedItems.map((l) => (
+            <span key={l.id} {...stylex.props(styles.linkChip)} data-testid="collab-link-chip">
+              <Link to={routeForTarget(l.targetType, l.targetId)} {...stylex.props(styles.linkAnchor)}>
+                <span {...stylex.props(styles.linkBadge)}>{l.targetType}</span>
+                <span>{l.label}</span>
+              </Link>
+              <button
+                type="button"
+                {...stylex.props(styles.linkRemoveBtn)}
+                aria-label={`Unlink ${l.label}`}
+                data-testid={`collab-unlink-${l.id}`}
+                onClick={() => removeLinkM.mutate(l.id)}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {hasLinksApi && showLinkPicker && (
+        <div {...stylex.props(styles.linkPicker)} data-testid="collab-link-picker">
+          <div {...stylex.props(styles.linkSearchRow)}>
+            <input
+              {...stylex.props(styles.linkInput)}
+              aria-label="Search records to link"
+              placeholder="Search assets, tasks, properties, vendors, documents…"
+              value={linkQuery}
+              onChange={(e) => setLinkQuery(e.target.value)}
+            />
+            <select
+              {...stylex.props(styles.linkSelect)}
+              aria-label="Filter link type"
+              value={linkType}
+              onChange={(e) => setLinkType(e.target.value)}
+            >
+              {LINK_TYPES.map((t) => (
+                <option key={t} value={t}>{t === "all" ? "All types" : t}</option>
+              ))}
+            </select>
+          </div>
+          <div {...stylex.props(styles.linkResults)}>
+            {candidateItems.length === 0 ? (
+              <div {...stylex.props(styles.linkEmpty)}>No matching authorized records.</div>
+            ) : (
+              candidateItems.slice(0, 8).map((cand) => (
+                <button
+                  key={`${cand.targetType}:${cand.targetId}`}
+                  type="button"
+                  {...stylex.props(styles.linkOption)}
+                  data-testid="collab-link-option"
+                  onClick={() => addLinkM.mutate(cand)}
+                >
+                  <span {...stylex.props(styles.linkBadge)}>{cand.targetType}</span>
+                  <span {...stylex.props(styles.linkOptionLabel)}>{cand.label}</span>
+                  {cand.subtitle && <span {...stylex.props(styles.linkOptionSub)}>{cand.subtitle}</span>}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
       {commentsQ.data?.map((c) => {
         const isMine = c.authorId === userId;
         return (
@@ -233,8 +394,24 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
 const styles = stylex.create({
   surface: { backgroundColor: colors.note, border: `1px solid ${colors.noteLine}`, borderRadius: radius.md, padding: "14px 16px", marginTop: "4px", display: "flex", flexDirection: "column", gap: "6px" },
   head: { fontSize: "11px", letterSpacing: "0.06em", textTransform: "uppercase", color: colors.ink3, fontWeight: 700, marginBottom: "4px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" },
+  headRight: { display: "flex", alignItems: "center", gap: "8px" },
   presence: { display: "flex", alignItems: "center", gap: "4px" },
   presenceLabel: { fontSize: "10px", letterSpacing: "0.02em", textTransform: "none", color: colors.accent, fontWeight: 600 },
+  linkOpenBtn: { display: "inline-flex", alignItems: "center", gap: "4px", padding: "3px 8px", borderRadius: radius.sm, border: `1px solid ${colors.noteLine}`, backgroundColor: colors.bgElev, color: colors.ink2, cursor: "pointer", fontSize: "11px", fontWeight: 500, textTransform: "none", letterSpacing: "normal", fontFamily: "inherit" },
+  linksBar: { display: "flex", flexWrap: "wrap", gap: "6px", marginBottom: "4px" },
+  linkChip: { display: "inline-flex", alignItems: "center", gap: "5px", padding: "3px 7px 3px 8px", borderRadius: radius.pill, border: `1px solid ${colors.noteLine}`, backgroundColor: colors.bgElev, fontSize: "12px", color: colors.ink },
+  linkAnchor: { display: "inline-flex", alignItems: "center", gap: "5px", color: colors.ink, textDecoration: "none", ":hover": { color: colors.accent } },
+  linkBadge: { fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.04em", color: colors.ink3, fontWeight: 600 },
+  linkRemoveBtn: { display: "inline-grid", placeItems: "center", border: 0, backgroundColor: "transparent", color: colors.ink3, cursor: "pointer", padding: 0 },
+  linkPicker: { border: `1px solid ${colors.noteLine}`, borderRadius: radius.sm, backgroundColor: colors.bgElev, padding: "8px", display: "flex", flexDirection: "column", gap: "6px" },
+  linkSearchRow: { display: "flex", gap: "6px" },
+  linkInput: { flex: 1, padding: "6px 8px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bg, color: colors.ink, fontSize: "12.5px" },
+  linkSelect: { padding: "6px 8px", borderRadius: radius.sm, border: `1px solid ${colors.line}`, backgroundColor: colors.bg, color: colors.ink, fontSize: "12px", textTransform: "capitalize" },
+  linkResults: { maxHeight: "150px", overflowY: "auto", display: "flex", flexDirection: "column", gap: "2px" },
+  linkEmpty: { fontSize: "12px", color: colors.ink3, padding: "6px 4px" },
+  linkOption: { display: "flex", alignItems: "center", gap: "8px", padding: "6px 8px", border: 0, borderRadius: radius.sm, backgroundColor: "transparent", color: colors.ink, fontSize: "12.5px", fontFamily: "inherit", textAlign: "left", cursor: "pointer", ":hover": { backgroundColor: colors.bgSunken } },
+  linkOptionLabel: { fontWeight: 500, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  linkOptionSub: { fontSize: "11px", color: colors.ink3 },
   row: { display: "flex", gap: "10px", alignItems: "flex-start", padding: "6px 0" },
   rowMain: { flex: 1, minWidth: 0 },
   meta: { display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" },

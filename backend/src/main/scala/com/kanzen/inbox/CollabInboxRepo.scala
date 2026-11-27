@@ -60,7 +60,15 @@ final case class CommentRow(
     createdAt: Instant,
     updatedAt: Option[Instant]
 )
-final case class AttachmentRow(id: UUID, filename: String, contentType: Option[String], sizeBytes: Option[Long])
+final case class AttachmentRow(
+    id: UUID,
+    filename: String,
+    contentType: Option[String],
+    sizeBytes: Option[Long],
+    quarantineStatus: String = "clean",
+    quarantineReason: Option[String] = None,
+    documentId: Option[UUID] = None
+)
 
 /** A proposal with its action type + extracted payload, for execution on confirm. */
 final case class ProposalFull(
@@ -204,10 +212,22 @@ object CollabInboxRepo {
       .unique
 
   def attachments(threadId: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[List[AttachmentRow]] =
-    sql"""select at.id, at.filename, at.content_type, at.size_bytes
+    sql"""select at.id, at.filename, at.content_type, at.size_bytes,
+                 at.quarantine_status, at.quarantine_reason, at.document_id
           from email_attachments at join email_messages m on m.id = at.message_id
           where m.thread_id = $threadId and m.tenant_id = $tenantId and at.tenant_id = $tenantId
           order by at.filename""".query[AttachmentRow].to[List]
+
+  def attachmentWithThread(
+      attachmentId: UUID,
+      tenantId: UUID
+  ): ConnectionIO[Option[(AttachmentRow, UUID)]] =
+    sql"""select at.id, at.filename, at.content_type, at.size_bytes,
+                 at.quarantine_status, at.quarantine_reason, at.document_id, m.thread_id
+          from email_attachments at join email_messages m on m.id = at.message_id
+          where at.id = $attachmentId and at.tenant_id = $tenantId and m.tenant_id = $tenantId"""
+      .query[(AttachmentRow, UUID)]
+      .option
 
   def proposal(id: UUID, tenantId: UUID = Tenant.DefaultId): ConnectionIO[Option[ProposalFull]] =
     sql"select id, thread_id, action_type, status, payload from agent_actions where id = $id and tenant_id = $tenantId"

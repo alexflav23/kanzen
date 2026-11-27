@@ -5,7 +5,7 @@ import cats.syntax.all._
 import com.kanzen.audit.MutationBoundary
 import com.kanzen.auth.{Auth, Principal}
 import com.kanzen.authz.{Action, Actions, Authz}
-import com.kanzen.calendar.{CalEvent, CalendarFeed, CalendarRepo}
+import com.kanzen.calendar.{CalEvent, CalendarFeed, CalendarRepo, CalendarTimezone}
 import com.kanzen.events.{DomainWriter, Events, Subject}
 import com.kanzen.identity.UserRepo
 import doobie.ConnectionIO
@@ -36,7 +36,8 @@ object Calendar {
       endTime: Option[LocalTime],
       category: String,
       source: String,
-      readOnly: Boolean
+      readOnly: Boolean,
+      timezone: String = "Europe/London"
   )
   final case class CreateReq(
       title: String,
@@ -44,14 +45,16 @@ object Calendar {
       category: Option[String],
       propertyId: Option[UUID],
       startTime: Option[LocalTime],
-      endTime: Option[LocalTime]
+      endTime: Option[LocalTime],
+      timezone: Option[String] = None
   )
   final case class UpdateReq(
       title: String,
       on: LocalDate,
       category: String,
       startTime: Option[LocalTime],
-      endTime: Option[LocalTime]
+      endTime: Option[LocalTime],
+      timezone: Option[String] = None
   )
   final case class Ok(ok: Boolean)
   final case class FeedUrl(path: String)
@@ -64,7 +67,8 @@ object Calendar {
     c.endTime,
     c.category,
     c.source,
-    readOnly = c.source == "task" || c.source == "maintenance"
+    readOnly = c.source == "task" || c.source == "maintenance",
+    timezone = c.timezone
   )
 
   private val forbidden: (StatusCode, ApiError) =
@@ -95,6 +99,8 @@ object Calendar {
     val cat = r.category.getOrElse("manual")
     if (r.title.trim.isEmpty) IO.pure(Left(badReq("title required")))
     else if (!CATEGORIES.contains(cat)) IO.pure(Left(badReq(s"category must be one of ${CATEGORIES.mkString(", ")}")))
+    else if (r.timezone.exists(tz => !CalendarTimezone.isValidZoneId(tz)))
+      IO.pure(Left(badReq("invalid IANA timezone")))
     else
       Authz
         .forUser(p.userId, p.role, p.tenantId)
@@ -108,78 +114,99 @@ object Calendar {
               err = forbidden
             )
           else
-            DomainWriter
-              .writeForPrincipal(
-                p = p,
-                action = "calendar.create",
-                eventType = Events.Calendar.Created,
-                propertyId = r.propertyId
-              )(
-                CalendarRepo.createNative(
-                  p.userId,
-                  p.tenantId,
-                  r.title,
-                  r.on,
-                  cat,
-                  r.propertyId,
-                  "manual",
-                  None,
-                  r.startTime,
-                  r.endTime
-                )
-              )(
-                subjectOf = id => Subject("calendar_event", id),
-                payloadOf = id =>
-                  Json.obj(
-                    "id" -> id.asJson,
-                    "title" -> r.title.asJson,
-                    "on" -> r.on.toString.asJson,
-                    "category" -> cat.asJson,
-                    "startTime" -> r.startTime.map(_.toString).asJson,
-                    "endTime" -> r.endTime.map(_.toString).asJson
+            for {
+              resolvedTz <- r.timezone.map(_.trim).filter(_.nonEmpty) match {
+                case Some(tz) => tz.pure[ConnectionIO]
+                case None => CalendarRepo.defaultTimezoneForProperty(r.propertyId, p.tenantId)
+              }
+              id <- DomainWriter
+                .writeForPrincipal(
+                  p = p,
+                  action = "calendar.create",
+                  eventType = Events.Calendar.Created,
+                  propertyId = r.propertyId
+                )(
+                  CalendarRepo.createNative(
+                    p.userId,
+                    p.tenantId,
+                    r.title,
+                    r.on,
+                    cat,
+                    r.propertyId,
+                    "manual",
+                    None,
+                    r.startTime,
+                    r.endTime,
+                    Some(resolvedTz)
                   )
+                )(
+                  subjectOf = id => Subject("calendar_event", id),
+                  payloadOf = id =>
+                    Json.obj(
+                      "id" -> id.asJson,
+                      "title" -> r.title.asJson,
+                      "on" -> r.on.toString.asJson,
+                      "category" -> cat.asJson,
+                      "startTime" -> r.startTime.map(_.toString).asJson,
+                      "endTime" -> r.endTime.map(_.toString).asJson,
+                      "timezone" -> resolvedTz.asJson
+                    )
+                )
+            } yield Right(
+              EventView(
+                id,
+                r.title,
+                Some(r.on),
+                r.startTime,
+                r.endTime,
+                cat,
+                "manual",
+                readOnly = false,
+                timezone = resolvedTz
               )
-              .map(id =>
-                Right(
-                  EventView(id, r.title, Some(r.on), r.startTime, r.endTime, cat, "manual", readOnly = false)
-                ): Out[EventView]
-              )
+            ): Out[EventView]
         }
         .transact(xa)
   }
 
-  def update(xa: Transactor[IO], p: Principal, id: UUID, r: UpdateReq): IO[Out[Ok]] = {
-    val tx = for {
-      a <- Authz.forUser(p.userId, p.role, p.tenantId)
-      exists <- CalendarRepo.exists(id, p.tenantId)
-      res <-
-        if (!a.can(editA))
-          MutationBoundary.deny[ApiError, Ok](p, "calendar.update", "calendar_event", Some(id), err = forbidden)
-        else if (!exists) (Left(notFound): Out[Ok]).pure[ConnectionIO]
-        else
-          DomainWriter
-            .writeForPrincipal(
-              p = p,
-              action = "calendar.update",
-              eventType = Events.Calendar.Updated
-            )(
-              CalendarRepo.update(id, p.tenantId, r.title, r.on, r.category, r.startTime, r.endTime).map(n => Ok(n > 0))
-            )(
-              subjectOf = _ => Subject("calendar_event", id),
-              payloadOf = _ =>
-                Json.obj(
-                  "id" -> id.asJson,
-                  "title" -> r.title.asJson,
-                  "on" -> r.on.toString.asJson,
-                  "category" -> r.category.asJson,
-                  "startTime" -> r.startTime.map(_.toString).asJson,
-                  "endTime" -> r.endTime.map(_.toString).asJson
-                )
-            )
-            .map(ok => Right(ok): Out[Ok])
-    } yield res
-    tx.transact(xa)
-  }
+  def update(xa: Transactor[IO], p: Principal, id: UUID, r: UpdateReq): IO[Out[Ok]] =
+    if (r.timezone.exists(tz => !CalendarTimezone.isValidZoneId(tz)))
+      IO.pure(Left(badReq("invalid IANA timezone")))
+    else {
+      val tx = for {
+        a <- Authz.forUser(p.userId, p.role, p.tenantId)
+        exists <- CalendarRepo.exists(id, p.tenantId)
+        res <-
+          if (!a.can(editA))
+            MutationBoundary.deny[ApiError, Ok](p, "calendar.update", "calendar_event", Some(id), err = forbidden)
+          else if (!exists) (Left(notFound): Out[Ok]).pure[ConnectionIO]
+          else
+            DomainWriter
+              .writeForPrincipal(
+                p = p,
+                action = "calendar.update",
+                eventType = Events.Calendar.Updated
+              )(
+                CalendarRepo
+                  .update(id, p.tenantId, r.title, r.on, r.category, r.startTime, r.endTime, r.timezone)
+                  .map(n => Ok(n > 0))
+              )(
+                subjectOf = _ => Subject("calendar_event", id),
+                payloadOf = _ =>
+                  Json.obj(
+                    "id" -> id.asJson,
+                    "title" -> r.title.asJson,
+                    "on" -> r.on.toString.asJson,
+                    "category" -> r.category.asJson,
+                    "startTime" -> r.startTime.map(_.toString).asJson,
+                    "endTime" -> r.endTime.map(_.toString).asJson,
+                    "timezone" -> r.timezone.asJson
+                  )
+              )
+              .map(ok => Right(ok): Out[Ok])
+      } yield res
+      tx.transact(xa)
+    }
 
   def delete(xa: Transactor[IO], p: Principal, id: UUID): IO[Out[Ok]] = {
     val tx = for {

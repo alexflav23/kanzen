@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthProvider } from "../state/AuthContext";
+import { INBOX_TOUR_STORAGE_KEY } from "../components/InboxTour";
 
 vi.mock("../services/collabInbox", () => ({
   listInboxes: async () => [{ id: "i1", address: "groceries@kanzen.family", label: "Groceries", kind: "shared", propertyId: null, openCount: 1 }],
@@ -14,9 +15,29 @@ vi.mock("../services/collabInbox", () => ({
     messages: [{ id: "m1", direction: "inbound", fromAddr: "orders@ocado.com", sentAt: new Date().toISOString(), bodyText: "Your order totalling £142.50 will be delivered Friday.", bodyHtml: null }],
     proposals: [{ id: "p1", actionType: "create_receipt", status: "proposed", title: "Log the Ocado receipt + expense", summary: "£142.50 grocery receipt → expense + add to the Grocery list.", confidence: 0.93 }],
     comments: [],
-    attachments: [{ id: "at1", filename: "ocado-receipt.pdf", contentType: "application/pdf", sizeBytes: 84210 }],
+    attachments: [
+      { id: "at1", filename: "ocado-receipt.pdf", contentType: "application/pdf", sizeBytes: 84210, quarantineStatus: "clean", quarantineReason: null },
+      { id: "at2", filename: "invoice.pdf.exe", contentType: "application/octet-stream", sizeBytes: 4096, quarantineStatus: "quarantined", quarantineReason: "dangerous_extension" },
+    ],
     draft: null,
   }),
+  getComments: vi.fn(async () => []),
+  addComment: vi.fn(),
+  editComment: vi.fn(),
+  listCollabLinks: vi.fn(async () => []),
+  searchCollabLinkTargets: vi.fn(async () => [
+    { targetType: "asset", targetId: "a-rr", label: "Range Rover Autobiography", subtitle: "Land Rover" },
+  ]),
+  addCollabLink: vi.fn(async () => ({
+    id: "lnk-1",
+    entityType: "email_thread",
+    entityId: "t1",
+    targetType: "asset",
+    targetId: "a-rr",
+    label: "Range Rover Autobiography",
+    role: "related",
+  })),
+  removeCollabLink: vi.fn(async () => ({ ok: true })),
   assignThread: vi.fn(), setThreadStatus: vi.fn(), addThreadComment: vi.fn(), saveDraft: vi.fn(), sendReply: vi.fn(),
   confirmProposal: vi.fn(async () => ({ created: "expense", recordType: "expense", label: "Ocado — logged for approval" })),
   rejectProposal: vi.fn(),
@@ -41,41 +62,82 @@ const renderInbox = () =>
     </QueryClientProvider>,
   );
 
-beforeEach(() => localStorage.setItem("kanzen.token", "t"));
+beforeEach(() => {
+  localStorage.clear();
+  localStorage.setItem("kanzen.token", "t");
+});
 
 describe("Inbox (collaborative)", () => {
   it("W9.1/F25 — selecting a mailbox reveals Sync, which pulls new mail from the source", async () => {
     const { syncInbox } = await import("../services/collabInbox");
     renderInbox();
-    // the Sync button only appears once a specific mailbox is selected (not 'All')
     fireEvent.click((await screen.findAllByTestId("mailbox-tab"))[0]);
     fireEvent.click(screen.getByTestId("inbox-sync"));
     await waitFor(() => expect(syncInbox).toHaveBeenCalledWith("t", "i1"));
   });
 
-  it("lists inboxes + threads, and a thread shows the agent's auto-suggested proposal", async () => {
+  it("lists inboxes + threads, badges quarantined attachments, and confirms a proposal", async () => {
     renderInbox();
     expect(screen.getByRole("heading", { name: "Inbox" })).toBeInTheDocument();
-    expect(await screen.findByText("Groceries")).toBeInTheDocument(); // rail inbox
+    expect(await screen.findByText("Groceries")).toBeInTheDocument();
     const row = await screen.findByTestId("thread-row");
     expect(row).toHaveTextContent("Ocado");
     fireEvent.click(row);
     expect(await screen.findByTestId("thread-detail")).toBeInTheDocument();
     const proposal = await screen.findByTestId("agent-proposal");
     expect(proposal).toHaveTextContent("Log the Ocado receipt");
-    expect(proposal).toHaveTextContent("93% sure"); // the intelligence + confidence
-    // the forwarded receipt is attached
-    expect(await screen.findByTestId("thread-attachments")).toHaveTextContent("ocado-receipt.pdf");
-    // clicking the suggestion opens the review popup with the itemised receipt + total
+    expect(proposal).toHaveTextContent("93% sure");
+
+    // Clean vs quarantined attachment indicators (#39)
+    expect(await screen.findByTestId("attachment-clean")).toHaveTextContent("ocado-receipt.pdf");
+    const quarantined = await screen.findByTestId("attachment-quarantined");
+    expect(quarantined).toHaveTextContent("invoice.pdf.exe");
+    expect(quarantined).toHaveTextContent("quarantined");
+
     fireEvent.click(proposal);
     const modal = await screen.findByTestId("proposal-modal");
-    // wait for the detail to load, then assert the itemised receipt + the F27 reassurance
     expect(await within(modal).findByTestId("proposal-total")).toHaveTextContent("142.50");
     expect(modal).toHaveTextContent("never moves money");
     expect(modal).toHaveTextContent("Whole milk");
-    // confirming from the popup calls through to create the record
     const { confirmProposal } = await import("../services/collabInbox");
     fireEvent.click(within(modal).getByTestId("proposal-confirm"));
     await waitFor(() => expect(confirmProposal).toHaveBeenCalledWith("p1", "t"));
+  });
+
+  it("#39 — shows the Guided Inbox Tour, steps through it, persists dismissal in localStorage, and reopens", async () => {
+    renderInbox();
+    const tour = await screen.findByTestId("inbox-tour");
+    expect(within(tour).getByTestId("inbox-tour-step")).toHaveTextContent("Step 1 of 4");
+
+    fireEvent.click(within(tour).getByTestId("inbox-tour-next"));
+    expect(within(tour).getByTestId("inbox-tour-step")).toHaveTextContent("Step 2 of 4");
+    expect(tour).toHaveTextContent("never auto-committed");
+
+    fireEvent.click(within(tour).getByTestId("inbox-tour-dismiss"));
+    expect(screen.queryByTestId("inbox-tour")).toBeNull();
+    expect(localStorage.getItem(INBOX_TOUR_STORAGE_KEY)).toBe("1");
+
+    fireEvent.click(screen.getByTestId("inbox-tour-reopen"));
+    expect(await screen.findByTestId("inbox-tour")).toBeInTheDocument();
+  });
+
+  it("#39 — <CollabPanel> searches and links authorized records via the generic link picker", async () => {
+    const { addCollabLink } = await import("../services/collabInbox");
+    renderInbox();
+    fireEvent.click(await screen.findByTestId("thread-row"));
+    const panel = await screen.findByTestId("collab-panel");
+
+    fireEvent.click(within(panel).getByTestId("collab-link-open"));
+    const picker = await within(panel).findByTestId("collab-link-picker");
+    const option = await within(picker).findByTestId("collab-link-option");
+    expect(option).toHaveTextContent("Range Rover Autobiography");
+
+    fireEvent.click(option);
+    await waitFor(() =>
+      expect(addCollabLink).toHaveBeenCalledWith(
+        { entityType: "email_thread", entityId: "t1", targetType: "asset", targetId: "a-rr" },
+        "t",
+      ),
+    );
   });
 });

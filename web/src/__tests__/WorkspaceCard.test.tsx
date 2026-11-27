@@ -7,10 +7,16 @@ vi.mock("../services/workspace", () => ({
   getWorkspaceStatus: vi.fn(),
   connectWorkspace: vi.fn(),
   setWorkspaceCalendar: vi.fn(),
+  retryWorkspaceQueues: vi.fn(),
 }));
 
 import { WorkspaceCard } from "../features/integrations/WorkspaceCard";
-import { getWorkspaceStatus, connectWorkspace, setWorkspaceCalendar } from "../services/workspace";
+import {
+  getWorkspaceStatus,
+  connectWorkspace,
+  setWorkspaceCalendar,
+  retryWorkspaceQueues,
+} from "../services/workspace";
 
 const KEY = '{"type":"service_account","client_email":"k@p.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\\nx\\n-----END PRIVATE KEY-----"}';
 
@@ -25,15 +31,16 @@ beforeEach(() => {
   localStorage.setItem("kanzen.token", "t");
   (connectWorkspace as Mock).mockReset();
   (setWorkspaceCalendar as Mock).mockReset();
+  (retryWorkspaceQueues as Mock).mockReset();
 });
 
-describe("F44 — WorkspaceCard", () => {
+describe("F44 / #12 — WorkspaceCard", () => {
   it("shows 'Not connected' and a disabled Connect until a service-account key is pasted", async () => {
     (getWorkspaceStatus as Mock).mockResolvedValue({ connected: false, domain: null, validated: false, validationError: null });
     renderCard();
     expect(await screen.findByText("Not connected")).toBeInTheDocument();
     const btn = screen.getByRole("button", { name: "Connect Workspace" });
-    expect(btn).toBeDisabled(); // nothing filled in yet
+    expect(btn).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText("Workspace domain"), { target: { value: "carter.com" } });
     fireEvent.change(screen.getByLabelText("Service-account email"), { target: { value: "k@p.iam.gserviceaccount.com" } });
@@ -57,15 +64,23 @@ describe("F44 — WorkspaceCard", () => {
         "t",
       ),
     );
-    // the pasted key is wiped from component state once handed off (never lingers in the DOM)
     await waitFor(() => expect(json.value).toBe(""));
   });
 
-  it("shows a validated/connected status when already connected", async () => {
-    (getWorkspaceStatus as Mock).mockResolvedValue({ connected: true, domain: "carter.com", validated: true, validationError: null });
+  it("shows a validated/connected status and provisioned operational mailboxes when connected", async () => {
+    (getWorkspaceStatus as Mock).mockResolvedValue({
+      connected: true,
+      domain: "carter.com",
+      validated: true,
+      validationError: null,
+      encryptedAtRest: true,
+      operationalMailboxes: ["deliveries@carter.com", "accounts@carter.com", "house@carter.com"],
+    });
     renderCard();
     expect(await screen.findByText("Connected · carter.com")).toBeInTheDocument();
     expect(screen.getByText("Service account validated")).toBeInTheDocument();
+    expect(screen.getByText("Encrypted")).toBeInTheDocument();
+    expect(screen.getByText("deliveries@carter.com")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
   });
 
@@ -92,5 +107,50 @@ describe("F44 — WorkspaceCard", () => {
     expect(await screen.findByText("Connected · carter.com")).toBeInTheDocument();
     expect(screen.getByText("hd mismatch")).toBeInTheDocument();
     expect(screen.getByText("Pending")).toBeInTheDocument();
+  });
+
+  it("#12 — surfaces Gmail & Calendar queue health (retrying / dead_letter) and triggers operator retry", async () => {
+    (getWorkspaceStatus as Mock).mockResolvedValue({
+      connected: true,
+      domain: "carter.com",
+      validated: true,
+      validationError: null,
+      queues: {
+        gmail: { pending: 0, retrying: 1, deadLetter: 1, failed: 0 },
+        calendar: { pending: 2, retrying: 0, deadLetter: 0, failed: 0 },
+        items: [
+          {
+            id: "qi-1",
+            queue: "gmail",
+            subjectId: "m-1",
+            op: "send",
+            status: "dead_letter",
+            attempts: 5,
+            maxAttempts: 5,
+            lastError: "429 Quota exceeded",
+            nextAttemptAt: "2026-06-01T12:05:00Z",
+            deadLetteredAt: "2026-06-01T12:05:00Z",
+          },
+        ],
+      },
+    });
+    (retryWorkspaceQueues as Mock).mockResolvedValue({
+      gmailRetried: 1,
+      calendarRetried: 0,
+      queues: {
+        gmail: { pending: 1, retrying: 0, deadLetter: 0, failed: 0 },
+        calendar: { pending: 2, retrying: 0, deadLetter: 0, failed: 0 },
+        items: [],
+      },
+    });
+    renderCard();
+    const qSection = await screen.findByTestId("workspace-queues");
+    expect(within(qSection).getByTestId("gmail-queue-summary")).toHaveTextContent("1 retrying · 1 dead-letter");
+    expect(within(qSection).getByText("429 Quota exceeded")).toBeInTheDocument();
+
+    fireEvent.click(within(qSection).getByTestId("retry-queue-item-qi-1"));
+    await waitFor(() =>
+      expect(retryWorkspaceQueues).toHaveBeenCalledWith({ queue: "all", itemId: "qi-1" }, "t"),
+    );
   });
 });
