@@ -79,11 +79,13 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
   const peopleQ = useQuery({ queryKey: ["people", token], queryFn: () => listPeople(token) });
 
   const mentionable = useMemo(
-    () => (peopleQ.data ?? []).flatMap((p) => (p.userId ? [{ userId: p.userId, name: p.name, colour: p.colour }] : [])),
+    () => (peopleQ.data ?? []).flatMap((p) => (p.userId ? [{ userId: p.userId, name: p.name, colour: p.colour, photoUrl: p.photoUrl ?? null }] : [])),
     [peopleQ.data],
   );
   const usersById = useMemo(() => new Map(mentionable.map((u) => [u.userId, u.name])), [mentionable]);
+  // F47 — userId → identity colour & profile photo URL
   const coloursByUser = useMemo(() => new Map(mentionable.map((u) => [u.userId, u.colour ?? null])), [mentionable]);
+  const photosByUser = useMemo(() => new Map(mentionable.map((u) => [u.userId, u.photoUrl ?? null])), [mentionable]);
 
   const [body, setBody] = useState("");
   const [mentions, setMentions] = useState<string[]>([]);
@@ -245,7 +247,7 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
           {presentUsers.length > 0 && (
             <span {...stylex.props(styles.presence)} data-testid="presence" title={`${presentUsers.length} also viewing`}>
               {presentUsers.slice(0, 3).map((uid) => (
-                <Avatar key={uid} name={usersById.get(uid) ?? "Someone"} size={18} colour={coloursByUser.get(uid) ?? null} />
+                <Avatar key={uid} name={usersById.get(uid) ?? "Someone"} photoUrl={photosByUser.get(uid) ?? null} size={18} colour={coloursByUser.get(uid) ?? null} />
               ))}
               <span {...stylex.props(styles.presenceLabel)}>{presentUsers.length === 1 ? "1 here" : `${presentUsers.length} here`}</span>
             </span>
@@ -332,7 +334,7 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
         const isMine = c.authorId === userId;
         return (
           <div key={c.id} {...stylex.props(styles.row)} data-testid="collab-comment">
-            <Avatar name={c.authorName ?? "Someone"} size={22} colour={coloursByUser.get(c.authorId) ?? null} />
+            <Avatar name={c.authorName ?? "Someone"} photoUrl={photosByUser.get(c.authorId) ?? null} size={22} colour={coloursByUser.get(c.authorId) ?? null} />
             <div {...stylex.props(styles.rowMain)}>
               <div {...stylex.props(styles.meta)}>
                 <span {...stylex.props(styles.author)}>{c.authorName ?? "Someone"}</span>
@@ -360,7 +362,7 @@ export function CollabPanel({ entityType, entityId, title = "Internal notes", he
           <div {...stylex.props(styles.popover)} role="listbox" aria-label="Mention a person" data-testid="mention-picker">
             {filtered.map((p) => (
               <button key={p.userId} type="button" role="option" {...stylex.props(styles.popoverItem)} onClick={() => choosePerson(p)}>
-                <Avatar name={p.name} size={20} colour={p.colour} />
+                <Avatar name={p.name} photoUrl={p.photoUrl} size={20} colour={p.colour} />
                 <span>{p.name}</span>
               </button>
             ))}
