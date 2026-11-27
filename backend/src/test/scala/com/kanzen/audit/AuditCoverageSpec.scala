@@ -192,9 +192,14 @@ object AuditCoverageSpec extends SimpleIOSuite {
     "POST /api/products/{id}/stock",
     // Notifications & Devices & Extensibility
     "POST /api/notifications/{id}/read",
+    "POST /api/notifications/dlq/replay",
+    "DELETE /api/notifications/devices/{token}",
     "POST /api/notification-subscriptions",
     "DELETE /api/notification-subscriptions/{id}",
     "POST /api/devices",
+    // Guarded NL Action Proposals
+    "POST /api/nl/proposals/{id}/confirm",
+    "POST /api/nl/proposals/{id}/dismiss",
     "POST /api/tags",
     "POST /api/tag-links",
     "DELETE /api/tag-links/{tagId}/{entityType}/{entityId}",

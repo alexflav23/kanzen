@@ -731,8 +731,8 @@ object TenantNoLeakIT extends IOSuite {
         expect(bRag.isEmpty) and
         expect.eql(Some(1L), aCount.count) and
         expect.eql(Some(0L), bCount.count) and
-        expect(aRagNl.isRight) and
-        expect(bRagNl.left.exists(_._1.code == 422))
+        expect(aRagNl.exists(r => !r.abstained && r.answer.contains(uniqueToken))) and
+        expect(bRagNl.exists(r => r.abstained && r.citations.isEmpty && !r.answer.contains(uniqueToken)))
   }
 
   test("16. audit, notifications/devices, outbox/realtime & RBAC: zero cross-tenant visibility or mutation") { xa =>

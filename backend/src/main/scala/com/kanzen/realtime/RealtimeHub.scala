@@ -9,6 +9,7 @@ import io.circe.Json
 import io.circe.syntax._
 
 import java.util.UUID
+import scala.collection.immutable.Queue
 import scala.util.Try
 
 /** F48 — one realtime event, derived from an [[EventRepo.OutboxRow]]. `tenantId` scopes every socket delivery to the
@@ -66,9 +67,42 @@ object InProcessTransport {
   def create: IO[InProcessTransport] = Topic[IO, RtEvent].map(new InProcessTransport(_))
 }
 
-final class RealtimeHub(transport: RtTransport, presence: Ref[IO, Map[String, Map[UUID, Int]]]) {
+/** Issue #15 — Local instance hub with bounded `seq` deduplication so self-published outbox rows (emitted by local
+  * `Relay`) are never duplicated when `CrossInstanceRealtimeBridge` scans `event_outbox`.
+  */
+final class RealtimeHub(
+    transport: RtTransport,
+    presence: Ref[IO, Map[String, Map[UUID, Int]]],
+    seenSeqs: Ref[IO, (Set[Long], Queue[Long])]
+) {
+  private val MaxSeenWindow = 4096
 
-  def publish(row: EventRepo.OutboxRow): IO[Unit] = transport.publish(RtEvent.fromRow(row))
+  def this(transport: RtTransport, presence: Ref[IO, Map[String, Map[UUID, Int]]]) =
+    this(transport, presence, Ref.unsafe[IO, (Set[Long], Queue[Long])]((Set.empty, Queue.empty)))
+
+  /** Publish an outbox row at-most-once per `seq > 0` on this JVM instance. Returns `true` if newly published. */
+  def publishOnce(row: EventRepo.OutboxRow): IO[Boolean] =
+    if (row.seq <= 0L) transport.publish(RtEvent.fromRow(row)).as(true)
+    else
+      seenSeqs
+        .modify { case (set, q) =>
+          if (set.contains(row.seq)) ((set, q), false)
+          else {
+            val q1 = q.enqueue(row.seq)
+            val (set2, q2) =
+              if (q1.size > MaxSeenWindow) {
+                val (evicted, rest) = q1.dequeue
+                ((set - evicted) + row.seq, rest)
+              } else (set + row.seq, q1)
+            ((set2, q2), true)
+          }
+        }
+        .flatMap { isNew =>
+          if (isNew) transport.publish(RtEvent.fromRow(row)).as(true)
+          else IO.pure(false)
+        }
+
+  def publish(row: EventRepo.OutboxRow): IO[Unit] = publishOnce(row).void
 
   private def key(tenantId: UUID, entityType: String, entityId: String) = s"$tenantId:$entityType:$entityId"
 
@@ -123,5 +157,6 @@ object RealtimeHub {
     for {
       transport <- InProcessTransport.create
       presence <- Ref[IO].of(Map.empty[String, Map[UUID, Int]])
-    } yield new RealtimeHub(transport, presence)
+      seen <- Ref[IO].of((Set.empty[Long], Queue.empty[Long]))
+    } yield new RealtimeHub(transport, presence, seen)
 }

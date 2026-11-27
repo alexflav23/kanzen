@@ -1,7 +1,9 @@
 package com.kanzen.mail
 
+import cats.data.NonEmptyList
 import cats.effect.IO
 import cats.syntax.all._
+import com.kanzen.obs.Observability
 import com.kanzen.s3.BlobToken
 import doobie._
 import doobie.implicits._
@@ -12,7 +14,7 @@ import java.time.Instant
 import java.util.UUID
 import scala.util.Try
 
-/** One outbound email as recorded in the sandbox (the StubMailer sink). */
+/** One outbound email tracked in `outbound_emails` with delivery state, idempotency, backoff & DLQ metadata (#15). */
 final case class OutboundEmail(
     id: UUID,
     tenantId: Option[UUID],
@@ -20,11 +22,26 @@ final case class OutboundEmail(
     subject: String,
     body: String,
     kind: String,
-    createdAt: Instant
+    createdAt: Instant,
+    status: String = "pending",
+    attempts: Int = 0,
+    maxAttempts: Int = 5,
+    nextAttemptAt: Instant = Instant.EPOCH,
+    providerMessageId: Option[String] = None,
+    idempotencyKey: Option[String] = None,
+    lastError: Option[String] = None
 )
 
 object OutboundEmailRepo {
-  private val cols = fr"id, tenant_id, to_email, subject, body, kind, created_at"
+  private val cols =
+    fr"""id, tenant_id, to_email, subject, body, kind, created_at,
+         status, attempts, max_attempts, next_attempt_at, provider_message_id, idempotency_key, last_error"""
+
+  /** Bounded exponential backoff in seconds: 2s, 4s, 8s, 16s, ..., capped at 300s. */
+  def computeBackoffSeconds(attemptAfterIncrement: Int): Long = {
+    val exp = math.max(0, math.min(attemptAfterIncrement - 1, 8))
+    math.min(300L, (1L << exp) * 2L)
+  }
 
   def record(
       tenantId: Option[UUID],
@@ -33,8 +50,46 @@ object OutboundEmailRepo {
       body: String,
       kind: String
   ): ConnectionIO[UUID] =
-    sql"""insert into outbound_emails (tenant_id, to_email, subject, body, kind)
-          values ($tenantId, $to, $subject, $body, $kind) returning id""".query[UUID].unique
+    recordIdempotent(tenantId, to, subject, body, kind, idempotencyKey = None)
+
+  /** Idempotent enqueue: duplicate calls with the same `(tenantId, idempotencyKey)` return the existing row ID without
+    * creating a second delivery.
+    */
+  def recordIdempotent(
+      tenantId: Option[UUID],
+      to: String,
+      subject: String,
+      body: String,
+      kind: String,
+      idempotencyKey: Option[String],
+      maxAttempts: Int = 5
+  ): ConnectionIO[UUID] =
+    idempotencyKey.map(_.trim).filter(_.nonEmpty) match {
+      case None =>
+        sql"""insert into outbound_emails (tenant_id, to_email, subject, body, kind, max_attempts)
+              values ($tenantId, $to, $subject, $body, $kind, $maxAttempts) returning id""".query[UUID].unique
+      case Some(key) =>
+        val existingQ = tenantId match {
+          case Some(tid) =>
+            sql"select id from outbound_emails where tenant_id = $tid and idempotency_key = $key limit 1"
+              .query[UUID]
+              .option
+          case None =>
+            sql"select id from outbound_emails where tenant_id is null and idempotency_key = $key limit 1"
+              .query[UUID]
+              .option
+        }
+        existingQ.flatMap {
+          case Some(existingId) => existingId.pure[ConnectionIO]
+          case None =>
+            sql"""insert into outbound_emails (tenant_id, to_email, subject, body, kind, idempotency_key, max_attempts)
+                  values ($tenantId, $to, $subject, $body, $kind, $key, $maxAttempts)
+                  on conflict (coalesce(tenant_id, '00000000-0000-0000-0000-000000000000'::uuid), idempotency_key)
+                  where idempotency_key is not null
+                  do update set to_email = outbound_emails.to_email
+                  returning id""".query[UUID].unique
+        }
+    }
 
   /** The most-recent recorded emails (dev outbox viewer); optionally filtered to a recipient. */
   def recent(to: Option[String], limit: Int): ConnectionIO[List[OutboundEmail]] = {
@@ -44,24 +99,74 @@ object OutboundEmailRepo {
       .to[List]
   }
 
-  // ── F46/SES delivery queue ───────────────────────────────────────────────────
+  // ── F46 / #15 SES delivery queue ──────────────────────────────────────────────
   def undelivered(limit: Int): ConnectionIO[List[OutboundEmail]] =
-    (fr"select" ++ cols ++ fr"from outbound_emails where delivered_at is null order by created_at limit $limit")
+    (fr"select" ++ cols ++ fr"""from outbound_emails
+        where status in ('pending', 'retrying') and delivered_at is null and next_attempt_at <= now()
+        order by next_attempt_at, created_at limit $limit""")
       .query[OutboundEmail]
       .to[List]
 
-  def markDelivered(id: UUID): ConnectionIO[Int] =
-    sql"update outbound_emails set delivered_at = now(), attempts = attempts + 1, delivery_error = null where id = $id".update.run
+  def markDelivered(id: UUID, providerMessageId: Option[String] = None): ConnectionIO[Int] =
+    sql"""update outbound_emails
+          set status = 'sent',
+              delivered_at = now(),
+              attempts = attempts + 1,
+              provider_message_id = coalesce($providerMessageId, provider_message_id),
+              delivery_error = null,
+              last_error = null
+          where id = $id and status <> 'sent'""".update.run
+
+  /** Record a failed attempt with bounded exponential backoff, transitioning to `dead_letter` once `max_attempts` is
+    * reached or `retryable == false`. Returns the new status (`retrying` or `dead_letter`).
+    */
+  def markDeliveryFailure(id: UUID, err: String, retryable: Boolean = true): ConnectionIO[String] =
+    sql"select attempts, max_attempts from outbound_emails where id = $id"
+      .query[(Int, Int)]
+      .option
+      .flatMap {
+        case None => "missing".pure[ConnectionIO]
+        case Some((prevAttempts, maxAttempts)) =>
+          val nextAttempts = prevAttempts + 1
+          val isDead = !retryable || nextAttempts >= maxAttempts
+          val nextStatus = if (isDead) "dead_letter" else "retrying"
+          val backoffSec = if (isDead) 0L else computeBackoffSeconds(nextAttempts)
+          sql"""update outbound_emails
+                set status = $nextStatus,
+                    attempts = $nextAttempts,
+                    next_attempt_at = now() + make_interval(secs => ${backoffSec.toDouble}),
+                    delivery_error = $err,
+                    last_error = $err
+                where id = $id""".update.run.as(nextStatus)
+      }
 
   def markDeliveryError(id: UUID, err: String): ConnectionIO[Int] =
-    sql"update outbound_emails set attempts = attempts + 1, delivery_error = $err where id = $id".update.run
+    markDeliveryFailure(id, err, retryable = true).map(st => if (st == "missing") 0 else 1)
+
+  def deadLetters(tenantId: UUID, limit: Int = 100): ConnectionIO[List[OutboundEmail]] =
+    (fr"select" ++ cols ++ fr"""from outbound_emails
+        where tenant_id = $tenantId and status = 'dead_letter'
+        order by created_at desc limit $limit""")
+      .query[OutboundEmail]
+      .to[List]
+
+  def replayDeadLetters(tenantId: UUID, ids: Option[List[UUID]] = None): ConnectionIO[Int] = {
+    val idPred = ids.flatMap(NonEmptyList.fromList) match {
+      case None => Fragment.empty
+      case Some(nel) => fr"and" ++ Fragments.in(fr"id", nel)
+    }
+    (fr"""update outbound_emails
+          set status = 'pending',
+              attempts = 0,
+              next_attempt_at = now(),
+              delivery_error = null,
+              last_error = null
+          where tenant_id = $tenantId and status = 'dead_letter'""" ++ idPred).update.run
+  }
 }
 
 /** F46/SES — the platform mail seam: verification magic-links, notifications, digests all send through this one
-  * interface. [[StubMailer]] records every message in `outbound_emails` (the dev environment reads it back to complete
-  * flows without a live SES); the real `SesMailer` swaps in behind this trait once the operator verifies the SES domain
-  * — every producer is already wired correctly, so that's a drop-in. (Mirrors the
-  * [[com.kanzen.workspace.WorkspaceAuth]] stub-seam pattern.)
+  * interface.
   */
 trait Mailer {
   def send(tenantId: Option[UUID], to: String, subject: String, body: String, kind: String): IO[Unit]
@@ -72,21 +177,20 @@ final class StubMailer(xa: Transactor[IO]) extends Mailer {
     OutboundEmailRepo.record(tenantId, to, subject, body, kind).transact(xa).void
 }
 
-/** F46/SES — the actual *delivery* seam (distinct from recording): hands a recorded email to the transport. The
-  * [[StubEmailTransport]] is a no-op success (the sandbox treats "recorded" as "delivered"); the real
-  * `SesEmailTransport` calls SES once the operator verifies the domain. A [[MailDeliveryWorker]] drains the undelivered
-  * queue through it.
-  */
+/** F46 / #15 — delivery seam (SAM-compatible for single-method test stubs). */
 trait EmailTransport {
   def deliver(email: OutboundEmail): IO[Unit]
+  def deliverWithReceipt(email: OutboundEmail): IO[Option[String]] = deliver(email).as(None)
 }
 
 object StubEmailTransport extends EmailTransport {
-  def deliver(email: OutboundEmail): IO[Unit] = IO.unit // sandbox: recording IS delivery; SES swaps in here
+  def deliver(email: OutboundEmail): IO[Unit] = IO.unit
+  override def deliverWithReceipt(email: OutboundEmail): IO[Option[String]] =
+    IO.pure(Some(s"stub-ses-${email.id}"))
 }
 
-/** Drains the undelivered `outbound_emails` queue through the [[EmailTransport]] seam, marking each delivered (or
-  * recording the delivery error for retry). Idempotent + at-least-once. Runs alongside the relay in `Main`.
+/** Drains due `outbound_emails` rows through [[EmailTransport]] with idempotency, bounded backoff, DLQ transition, and
+  * Prometheus metrics (#15).
   */
 object MailDeliveryWorker {
   import scala.concurrent.duration._
@@ -95,9 +199,31 @@ object MailDeliveryWorker {
     OutboundEmailRepo.undelivered(100).transact(xa).flatMap { pending =>
       pending
         .traverse_ { e =>
-          transport.deliver(e).attempt.flatMap {
-            case Right(_) => OutboundEmailRepo.markDelivered(e.id).transact(xa).void
-            case Left(err) => OutboundEmailRepo.markDeliveryError(e.id, err.getMessage).transact(xa).void
+          transport.deliverWithReceipt(e).attempt.flatMap {
+            case Right(providerMsgId) =>
+              OutboundEmailRepo
+                .markDelivered(e.id, providerMsgId)
+                .transact(xa)
+                .flatTap { updated =>
+                  IO(if (updated > 0) Observability.recordDelivery("email", "sent"))
+                }
+                .void
+            case Left(err) =>
+              val retryable = err match {
+                case EmailTransportException(_, _, r) => r
+                case _ => true
+              }
+              val msg = Option(err.getMessage).getOrElse(err.getClass.getSimpleName)
+              OutboundEmailRepo
+                .markDeliveryFailure(e.id, msg, retryable)
+                .transact(xa)
+                .flatTap { nextSt =>
+                  IO {
+                    if (nextSt == "dead_letter") Observability.recordDelivery("email", "dead_letter")
+                    else if (nextSt == "retrying") Observability.recordDelivery("email", "retry")
+                  }
+                }
+                .void
           }
         }
         .as(pending.size)
@@ -107,10 +233,7 @@ object MailDeliveryWorker {
     (drainOnce(xa, transport).attempt *> IO.sleep(every)).foreverM
 }
 
-/** F46 — the email-verification magic-link capability token (HMAC-SHA256, the same primitive as the blob/feed
-  * capability URLs). Encodes `tenantId:userId`; verifying it advances the tenant's `verify_email` onboarding step.
-  * 7-day TTL.
-  */
+/** F46 — the email-verification magic-link capability token (HMAC-SHA256). 7-day TTL. */
 object VerifyToken {
   private val prefix = "verify"
   private val ttlSeconds = 7L * 24 * 3600
