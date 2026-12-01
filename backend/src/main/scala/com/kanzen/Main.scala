@@ -65,15 +65,30 @@ object Main extends IOApp.Simple {
           _ <- Observability.enforceProdSafety(cfg.env, sys.env.get("KANZEN_DEMO_MODE"))
           n <- Database.runMigrations(cfg.db.url, cfg.db.user, cfg.db.password)
           _ <- log.info(s"Flyway: $n migration(s) applied")
+          bootEnv <- IO.blocking(com.kanzen.api.OAuthBroker.readEnv())
+          cognitoIssuer = Option(cfg.cognito.issuer)
+            .filter(_.nonEmpty)
+            .orElse(bootEnv.get("COGNITO_ISSUER").map(_.trim).filter(_.nonEmpty))
+            .getOrElse("")
+          cognitoAudience = Option(cfg.cognito.audience)
+            .filter(_.nonEmpty)
+            .orElse(bootEnv.get("COGNITO_AUDIENCE").map(_.trim).filter(_.nonEmpty))
+            .orElse(bootEnv.get("COGNITO_CLIENT_ID").map(_.trim).filter(_.nonEmpty))
+            .getOrElse("")
+          cognitoJwksUri = Option(cfg.cognito.jwksUri)
+            .filter(_.nonEmpty)
+            .orElse(bootEnv.get("COGNITO_JWKS_URI").map(_.trim).filter(_.nonEmpty))
+            .getOrElse("")
+          primaryDevAudience = cognitoAudience.split(',').map(_.trim).find(_.nonEmpty).getOrElse("")
           demoEnabled = cfg.env != "prod" && (cfg.env == "local" || sys.env.get("KANZEN_DEMO_MODE").contains("true"))
           dev <-
             if (demoEnabled)
-              DevAuth.generate(cfg.cognito.issuer, cfg.cognito.audience).map(Some(_))
+              DevAuth.generate(cognitoIssuer, primaryDevAudience).map(Some(_))
             else IO.pure(None)
           _ <- dev.traverse_(_ => log.warn("DEMO AUTH ENABLED — POST /api/dev/token mints demo JWTs"))
           cognitoJwks <-
-            if (cfg.cognito.jwksUri.nonEmpty)
-              log.info(s"Cognito JWKS: ${cfg.cognito.jwksUri}") *> HttpJwks.http(cfg.cognito.jwksUri).widen[Jwks]
+            if (cognitoJwksUri.nonEmpty)
+              log.info(s"Cognito JWKS: $cognitoJwksUri") *> HttpJwks.http(cognitoJwksUri).widen[Jwks]
             else IO.pure(Jwks.empty)
           googleJwks <- HttpJwks.http("https://www.googleapis.com/oauth2/v3/certs").widen[Jwks]
           appleJwks <- HttpJwks.http("https://appleid.apple.com/auth/keys").widen[Jwks]
@@ -104,13 +119,13 @@ object Main extends IOApp.Simple {
                 Observability.enforceProdSafety(cfg.env, sys.env.get("KANZEN_DEMO_MODE"), Some(xa)) *>
                   RealtimeHub.create.flatMap { hub =>
                     val effectiveIssuer =
-                      if (cfg.cognito.issuer.nonEmpty)
-                        s"${cfg.cognito.issuer},https://accounts.google.com,accounts.google.com,https://appleid.apple.com"
+                      if (cognitoIssuer.nonEmpty)
+                        s"$cognitoIssuer,https://accounts.google.com,accounts.google.com,https://appleid.apple.com"
                       else ""
                     val auth = Auth(
                       jwks,
                       effectiveIssuer,
-                      cfg.cognito.audience,
+                      cognitoAudience,
                       Principals.resolver(xa),
                       com.kanzen.api.OAuthBroker.dynamicAudiences
                     )

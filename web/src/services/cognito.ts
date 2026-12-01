@@ -176,7 +176,35 @@ export async function buildHostedAuthorizeUrl(
   const challenge = base64Url(new Uint8Array(digest));
   const redirectUri = `${window.location.origin}/auth/callback`;
 
-  // 1. AWS Cognito Hosted UI (supports Google, SignInWithApple, and any OIDC/SAML IdP)
+  // 1. Direct Google OAuth 2.0 -> actual https://accounts.google.com/o/oauth2/v2/auth (zero intermediate redirect hop)
+  if ((!provider || provider === "Google") && runtimeCfg.googleClientId) {
+    const ctx: OAuthFlowContext = {
+      state,
+      mode: opts?.mode ?? "signin",
+      strategy: "google_direct",
+      provider: "Google",
+      returnTo: opts?.returnTo,
+      inviteToken: opts?.inviteToken,
+      displayLabel: opts?.displayLabel,
+    };
+    sessionStorage.setItem(PKCE_VERIFIER_KEY, verifier);
+    sessionStorage.setItem(OAUTH_STATE_KEY, JSON.stringify(ctx));
+
+    const params = new URLSearchParams({
+      client_id: runtimeCfg.googleClientId,
+      redirect_uri: redirectUri,
+      response_type: "code",
+      scope: "openid email profile",
+      prompt: "select_account",
+      access_type: "online",
+      code_challenge_method: "S256",
+      code_challenge: challenge,
+      state,
+    });
+    return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+  }
+
+  // 2. AWS Cognito Hosted UI (supports Google, SignInWithApple, and any OIDC/SAML IdP)
   if (runtimeCfg.cognitoHostedDomain && runtimeCfg.cognitoClientId) {
     const base = runtimeCfg.cognitoHostedDomain.startsWith("http")
       ? runtimeCfg.cognitoHostedDomain
@@ -207,34 +235,6 @@ export async function buildHostedAuthorizeUrl(
     });
     if (provider && provider !== "COGNITO") params.set("identity_provider", provider);
     return `${base.replace(/\/$/, "")}/oauth2/authorize?${params.toString()}`;
-  }
-
-  // 2. Direct Google OAuth 2.0 -> actual https://accounts.google.com/o/oauth2/v2/auth
-  if ((!provider || provider === "Google") && runtimeCfg.googleClientId) {
-    const ctx: OAuthFlowContext = {
-      state,
-      mode: opts?.mode ?? "signin",
-      strategy: "google_direct",
-      provider: "Google",
-      returnTo: opts?.returnTo,
-      inviteToken: opts?.inviteToken,
-      displayLabel: opts?.displayLabel,
-    };
-    sessionStorage.setItem(PKCE_VERIFIER_KEY, verifier);
-    sessionStorage.setItem(OAUTH_STATE_KEY, JSON.stringify(ctx));
-
-    const params = new URLSearchParams({
-      client_id: runtimeCfg.googleClientId,
-      redirect_uri: redirectUri,
-      response_type: "code",
-      scope: "openid email profile",
-      prompt: "select_account",
-      access_type: "online",
-      code_challenge_method: "S256",
-      code_challenge: challenge,
-      state,
-    });
-    return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
   }
 
   // 3. Direct Sign in with Apple -> actual https://appleid.apple.com/auth/authorize
